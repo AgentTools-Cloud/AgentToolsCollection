@@ -408,8 +408,8 @@ async def search(
             "error": "no_filter",
             "message": (
                 "Provide at least one of: intent, category, chain, "
-                "has_mcp=true, min_confidence. The directory has 2000+ "
-                "services — pick a starting point."
+                "has_mcp=true, min_confidence. The directory has "
+                f"{_x402_indexed_text()} — pick a starting point."
             ),
         }
     top_k = max(1, min(int(top_k), 25))
@@ -552,6 +552,20 @@ async def list_categories(ctx: Context | None = None) -> dict[str, Any]:
     out = {"items": cats, "count": len(cats)}
     _log_call("list_categories", ctx=ctx, result_n=out["count"])
     return out
+
+
+def _x402_indexed_text() -> str:
+    """Current x402 listing count from the daily stats snapshot (cached by
+    stats.latest); falls back to wording without a number."""
+    from . import stats as directory_stats_mod
+    try:
+        snap = directory_stats_mod.latest(_open) or {}
+        n = int(snap["kpis"]["x402"]["indexed"])
+        if n > 0:
+            return f"{n:,} x402 services"
+    except Exception:
+        pass
+    return "many x402 services"
 
 
 @discover_mcp.tool(annotations=_READ_ONLY)
