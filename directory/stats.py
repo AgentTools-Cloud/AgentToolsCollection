@@ -839,10 +839,14 @@ def public_snapshot(snap):
         out["topics"] = t
     if out.get("search_demand"):
         out["search_demand"] = searches_view(out, full=False)
+    if (out.get("earners") or {}).get("top"):
+        from .stats_insights import EARNERS_PUBLIC
+        out["earners"] = {**out["earners"], "top": out["earners"]["top"][:EARNERS_PUBLIC]}
     out["access_tier"] = {
         "full": False,
         "shortened": {"topics.detail.*.top": f"{PUBLIC_TOP_PER_KIND} per protocol (10 with an account)",
-                      "search_demand.top/unmet": f"{PUBLIC_SEARCH_TERMS} terms (up to {FULL_SEARCH_TERMS} with an account)"},
+                      "search_demand.top/unmet": f"{PUBLIC_SEARCH_TERMS} terms (up to {FULL_SEARCH_TERMS} with an account)",
+                      "earners.top": "5 sellers (25 with an account)"},
         "how": "add ?full=1 and sign in, or send Authorization: Bearer <key> (free: POST /api/v1/keys)",
     }
     return out
@@ -1148,6 +1152,8 @@ def compute(conn, now: int | None = None) -> dict:
         snap["adoption"] = popularity.adoption_stats(conn)
     except Exception:  # noqa: BLE001 - optional section
         snap["adoption"] = {"available": False}
+    from . import stats_insights
+    snap.update(stats_insights.compute_all(conn, now))
     kpis = headline_kpis(f, snap["readiness"])
     snap["ready_beyond_funnel"] = {kind: kpis[kind]["ready"] - f[kind][4]["count"] for kind in KINDS}
     try:

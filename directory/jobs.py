@@ -920,6 +920,11 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> in
         except Exception as e:
             log.warning("post-readiness rescore failed: %r", e)
         try:
+            from . import bot_traffic
+            log.info("bot traffic: %s", bot_traffic.cmd_bot_traffic(db.writer))
+        except Exception as e:
+            log.warning("bot traffic rollup failed: %r", e)
+        try:
             cmd_stats_snapshot()
         except Exception as e:
             log.warning("stats snapshot failed: %r", e)
@@ -1377,6 +1382,34 @@ def _apply_mcp_official(c, official, now) -> None:
             db.mark_official(c, "mcp_servers", sid, values)
 
 
+def _record_tool_changes(c, tool_sets, now) -> None:
+    """History rows when a server's advertised tools change (names, or their
+    descriptions under the same names), before the new list is written."""
+    import hashlib
+    for sid, names, text in tool_sets:
+        row = c.execute("SELECT tools_json, tools_text FROM mcp_servers WHERE id=?", (sid,)).fetchone()
+        if row is None or not row["tools_json"]:
+            continue                      # first capture: nothing to compare with
+        try:
+            old = sorted({str(t.get("name") or "") for t in json.loads(row["tools_json"])
+                          if isinstance(t, dict)})
+        except (TypeError, ValueError):
+            continue
+        if old != names:
+            added = [n for n in names if n not in old]
+            removed = [n for n in old if n not in names]
+            c.execute("INSERT INTO listing_changes(kind, listing_id, field, old_value, new_value, "
+                      "source, changed_at) VALUES ('mcp', ?, 'tools', ?, ?, 'official:mcp-probe', ?)",
+                      (sid, ("removed: " + ", ".join(removed))[:2000] if removed else None,
+                       ("added: " + ", ".join(added))[:2000] if added else None, now))
+        elif text is not None and (row["tools_text"] or "") != text:
+            digest = lambda v: hashlib.sha256((v or "").encode()).hexdigest()[:16]
+            c.execute("INSERT INTO listing_changes(kind, listing_id, field, old_value, new_value, "
+                      "source, changed_at) VALUES ('mcp', ?, 'tool_descriptions', ?, ?, "
+                      "'official:mcp-probe', ?)",
+                      (sid, digest(row["tools_text"]), digest(text), now))
+
+
 def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False) -> int:
     """Liveness-probe indexed MCP servers via an `initialize` request."""
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
@@ -1437,13 +1470,17 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False) -
                 disc_at = now
             except Exception:  # noqa: BLE001 - never stop the health run
                 log.exception("mcp auth discovery failed for id=%s", r["id"])
+        info = res.get("server_info")
         upd = (h, now, res["latency_ms"], res["http_status"],
                conf, res.get("tool_count"), tools_json, tools_text,
                scan.verdict, scan.score, safety_reasons,
                _protocol_version(res, r["protocol_version"]), last_ok, disc, disc_at,
+               json.dumps(info, ensure_ascii=False, sort_keys=True)[:2000] if info else None,
                r["id"])
+        names = sorted({str(t.get("name") or "") for t in tools if isinstance(t, dict)}) \
+            if isinstance(tools, list) else None
         return r["id"], h, conf, (res["latency_ms"], res["http_status"]), scan, upd, \
-            _mcp_official(res)
+            (_mcp_official(res), names, tools_text)
 
     # Concurrent probes (network-I/O bound). 16 workers keeps this VPS — which
     # is shared with other sites — responsive; sqlite writes stay single-thread.
@@ -1454,11 +1491,14 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False) -
         updates = []
         hist = []
         official = []
+        tool_sets = []
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for sid, h, conf, (lat, sc), scan, upd, off in ex.map(_probe, batch):
+            for sid, h, conf, (lat, sc), scan, upd, (off, names, ttext) in ex.map(_probe, batch):
                 updates.append(upd)
                 if off:
                     official.append((sid, off))
+                if names is not None:
+                    tool_sets.append((sid, names, ttext))
                 hist.append((sid, now, h, lat, sc))
                 n_ok += h == "ok"; n_deg += h == "degraded"; n_down += h == "down"
                 n_conf += conf == "pass"
@@ -1468,10 +1508,11 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False) -
                                 sid, scan.verdict, scan.score,
                                 ",".join(f.rule for f in scan.reasons))
 
-        def op(updates=updates, hist=hist, official=official):
+        def op(updates=updates, hist=hist, official=official, tool_sets=tool_sets):
             with db.writer() as c:
                 db.set_change_source(c, "official:mcp-probe")
                 _apply_mcp_official(c, official, now)
+                _record_tool_changes(c, tool_sets, now)
                 c.executemany(
                     "UPDATE mcp_servers SET health=?, health_checked=?, latency_ms=?, "
                     "http_status=?, conformance=?, tool_count=?, "
@@ -1481,7 +1522,8 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False) -
                     "protocol_version=COALESCE(?, protocol_version), "
                     "last_success_at=COALESCE(?, last_success_at), "
                     "auth_discovery_json=COALESCE(?, auth_discovery_json), "
-                    "auth_discovery_checked=COALESCE(?, auth_discovery_checked) WHERE id=?",
+                    "auth_discovery_checked=COALESCE(?, auth_discovery_checked), "
+                    "server_info=COALESCE(?, server_info) WHERE id=?",
                     updates,
                 )
                 c.executemany(
@@ -1740,7 +1782,8 @@ def onchain_measure(work, rate=1.2, after_chain=None) -> dict:
                 results[(chain, pt)] = {"tx": got["tx"], "payers": got["payers"],
                                         "payer_ids": got.get("payer_ids"),
                                         "raw_tx": got.get("raw_tx"),
-                                        "ok": True, "capped": False}
+                                        "ok": True, "capped": False,
+                                        **{k: got[k] for k in crawlers.PATTERN_KEYS if k in got}}
             log.info("onchain: bulk sweep covered %d %s addresses", len(batch), chain)
         else:
             log.warning("onchain: bulk sweep for %s incomplete; "
@@ -2871,6 +2914,7 @@ def main(argv=None) -> int:
     sub.add_parser("health-a2a")
     sub.add_parser("readiness")
     sub.add_parser("stats-snapshot")
+    sub.add_parser("bot-traffic")
     sub.add_parser("stats-backfill")
     p_hist = sub.add_parser("history-rollup")
     p_hist.add_argument("--backfill", action="store_true")
@@ -2997,6 +3041,10 @@ def main(argv=None) -> int:
         return cmd_readiness()
     if args.cmd == "stats-snapshot":
         return cmd_stats_snapshot()
+    if args.cmd == "bot-traffic":
+        from . import bot_traffic
+        print(json.dumps(bot_traffic.cmd_bot_traffic(db.writer)))
+        return 0
     if args.cmd == "stats-backfill":
         return cmd_stats_backfill()
     if args.cmd == "history-rollup":

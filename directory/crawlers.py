@@ -9,6 +9,7 @@ import random
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timezone
@@ -1561,6 +1562,47 @@ def _rpc(client, url, method, params):
     return payload["result"]
 
 
+# Distinct payment amounts kept per address; beyond this, amounts count as "other" (-1).
+_AMOUNT_KINDS = 64
+# Pattern keys a bulk result carries besides tx / payers (see pattern_fields).
+PATTERN_KEYS = ("daily", "max_window_tx", "amount_sum_usd", "amounts", "first_paid_at")
+
+
+def merge_pattern(parts: list[dict]) -> dict:
+    """Combine pattern keys of one address from several block slices."""
+    daily, amounts = Counter(), Counter()
+    out = {"max_window_tx": 0, "amount_sum_usd": 0.0}
+    first = None
+    for r in parts:
+        daily.update(r.get("daily") or {})
+        amounts.update({k: int(n) for k, n in (r.get("amounts") or {}).items()})
+        out["max_window_tx"] = max(out["max_window_tx"], int(r.get("max_window_tx") or 0))
+        out["amount_sum_usd"] += float(r.get("amount_sum_usd") or 0)
+        f = r.get("first_paid_at")
+        if f and (first is None or f < first):
+            first = f
+    out["daily"] = dict(daily)
+    out["amounts"] = dict(amounts)
+    out["amount_sum_usd"] = round(out["amount_sum_usd"], 6)
+    if first:
+        out["first_paid_at"] = first
+    return out
+
+
+def pattern_fields(res: dict) -> dict:
+    """payto_activity pattern columns from one address result (merged or not)."""
+    tx = int(res.get("tx") or 0)
+    amounts = {int(k): int(n) for k, n in (res.get("amounts") or {}).items()}
+    top = max((n for k, n in amounts.items() if k != -1), default=0)
+    return {"daily_json": json.dumps(dict(sorted((res.get("daily") or {}).items())),
+                                     separators=(",", ":")),
+            "max_window_tx": int(res.get("max_window_tx") or 0),
+            "amount_sum_usd": res.get("amount_sum_usd"),
+            "distinct_amounts": len([k for k in amounts if k != -1]) + (1 if -1 in amounts else 0),
+            "top_amount_share": round(top / tx, 4) if tx else None,
+            "first_paid_at": res.get("first_paid_at")}
+
+
 def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_range=None):
     """Count EIP-3009 USDC payments per address over the window in one sweep.
 
@@ -1585,6 +1627,14 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
 
     wanted = sorted({a.lower() for a in paytos if a})
     counts = {a: {"tx": 0, "raw": 0, "payers": set()} for a in wanted}
+    # Payment patterns (EIP-3009 payments only): per UTC day, per block
+    # window, amounts (up to _AMOUNT_KINDS distinct values, then "other") and
+    # the earliest payment block.
+    days_ctr = {a: Counter() for a in wanted}
+    window_ctr: Counter = Counter()
+    amounts = {a: Counter() for a in wanted}
+    amount_sum = Counter()
+    first_block = {}
     topic_to_addr = {_topic_addr(a): a for a in wanted}
 
     try:
@@ -1594,6 +1644,7 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
             head = (int(block_range[1]) if block_range else
                     int(_rpc(c, rpc_url, "eth_blockNumber", []), 16))
             # Measure the chain's real block time; a stale constant would skew the 30-day window.
+            t_head = time.time()
             try:
                 probe = min(head, 100000)
                 t_head = int(_rpc(c, rpc_url, "eth_getBlockByNumber", [hex(head), False])["timestamp"], 16)
@@ -1741,6 +1792,23 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                                 if authorized:
                                     counts[addr]["tx"] += 1
                                     counts[addr]["payers"].add(tp[1].lower())
+                                    try:
+                                        blk = int(entry.get("blockNumber") or "0x0", 16)
+                                        amt = int(entry.get("data") or "0x0", 16)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    day = time.strftime("%Y-%m-%d", time.gmtime(
+                                        t_head - (head - blk) * block_secs))
+                                    days_ctr[addr][day] += 1
+                                    window_ctr[(addr, (blk - start) // block_window)] += 1
+                                    amount_sum[addr] += amt
+                                    a_ctr = amounts[addr]
+                                    if amt in a_ctr or len(a_ctr) < _AMOUNT_KINDS:
+                                        a_ctr[amt] += 1
+                                    else:
+                                        a_ctr[-1] += 1
+                                    if blk and (addr not in first_block or blk < first_block[addr]):
+                                        first_block[addr] = blk
                             done += 1
                             if done % 200 == 0:
                                 log.info("onchain bulk %s: %d/%d windows",
@@ -1757,9 +1825,21 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
     kept = sum(v["tx"] for v in counts.values())
     log.info("onchain bulk %s: %d transfers in, %d with an EIP-3009 authorization",
              chain, raw, kept)
-    return ({a: {"tx": v["tx"], "payers": len(v["payers"]), "raw_tx": v["raw"],
-                 "payer_ids": sorted(v["payers"])}
-             for a, v in counts.items()}, True)
+    max_window = Counter()
+    for (addr, _w), n in window_ctr.items():
+        if n > max_window[addr]:
+            max_window[addr] = n
+    out = {}
+    for a, v in counts.items():
+        r = {"tx": v["tx"], "payers": len(v["payers"]), "raw_tx": v["raw"],
+             "payer_ids": sorted(v["payers"]),
+             "daily": dict(days_ctr[a]), "max_window_tx": max_window.get(a, 0),
+             "amount_sum_usd": round(amount_sum[a] / 1e6, 6),
+             "amounts": {str(k): n for k, n in amounts[a].items()}}
+        if a in first_block:
+            r["first_paid_at"] = int(t_head - (head - first_block[a]) * block_secs)
+        out[a] = r
+    return out, True
 
 
 # ---------------------------------------------------------------------------

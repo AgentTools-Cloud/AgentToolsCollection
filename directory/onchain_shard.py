@@ -91,13 +91,17 @@ def merge(plan_path: str, outs: list[str], write: bool = True) -> dict:
         key = a.lower()
         tx = raw = 0
         payers: set = set()
+        parts = []
         for res in got.values():
             r = res.get(key) or {}
             tx += int(r.get("tx") or 0)
             raw += int(r.get("raw_tx") or 0)
             payers.update(r.get("payer_ids") or [])
+            parts.append(r)
         merged[(doc["chain"], a)] = {"tx": tx, "payers": len(payers), "raw_tx": raw,
                                      "ok": True}
+        if any("daily" in r for r in parts):
+            merged[(doc["chain"], a)].update(crawlers.merge_pattern(parts))
     paid = sum(1 for v in merged.values() if v["tx"])
     print(f"merged {len(merged)} addresses, {paid} with payments, "
           f"{sum(v['tx'] for v in merged.values())} payments, "

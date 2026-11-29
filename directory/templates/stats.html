@@ -214,6 +214,13 @@
       {% if snap.adoption and snap.adoption.available %}<a href="#adoption">11 Adoption</a>{% endif %}
       {% if view in ('all', 'mcp') and snap.code_only and snap.code_only.mcp and snap.code_only.mcp.by_source %}<a href="#code-only">12 Code-only</a>{% endif %}
       {% if view == 'all' %}<a href="#searches">13 Searches</a>{% endif %}
+      {% if view in ('all', 'x402') %}<a href="#earners">14 Who gets paid</a><a href="#pricing">15 Price by topic</a>{% endif %}
+      <a href="#peers">16 Compare peers</a>
+      <a href="#hosting">17 Hosting</a>
+      <a href="#lifespan">18 Lifespan</a>
+      {% if view in ('all', 'mcp') %}<a href="#risers">19 Rising projects</a>{% endif %}
+      {% if view == 'all' %}<a href="#crawlers">20 Who reads us</a>{% endif %}
+      {% if view in ('all', 'x402') %}<a href="#patterns">21 Payment patterns</a>{% endif %}
       <a href="/stats/reports">Monthly reports</a>
       <a href="#method">Methodology</a>
       <a href="#cite">Cite</a>
@@ -648,6 +655,145 @@
   </section>
   {% endif %}
 
+  {# ---- 14–21 Analyses (stats_insights.py) ---- #}
+  {% macro collecting(s, what) -%}
+  <p class="text-sm text-slate-500 mt-4">{{ what }}{% if s and s.collecting_since %} Collecting since {{ s.collecting_since }}{% if s.days_needed %}; shown once {{ s.days_needed }} days are in{% endif %}.{% else %} Collection has started; this section fills in once enough days are in.{% endif %}</p>
+  {%- endmacro %}
+
+  {% if view in ('all', 'x402') %}
+  {% set e = snap.earners or {} %}
+  <section id="earners">
+    {{ section_head('14', 'Who gets paid', ((e.sellers|num) ~ ' x402 seller wallets received EIP-3009 USDC payments in the last 30 days.') if e.available else 'Paid x402 sellers, by paying wallets.', 'One row per payTo wallet, ranked by the number of distinct wallets that paid it in the last 30 days (USDC with an EIP-3009 authorization). A wallet several listings advertise counts once; the row names its best-scored listing. Revenue is a floor: payments times the cheapest call price among those listings.') }}
+    {% if e.available %}
+    <dl class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-5">
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">Paid seller wallets</dt><dd class="text-xl font-bold mono">{{ e.sellers|num }}</dd></div>
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">Revenue floor, 30 days</dt><dd class="text-xl font-bold mono">${{ '{:,.0f}'.format(e.revenue_floor_total_usd or 0) }}</dd></div>
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">Share of the top 10</dt><dd class="text-xl font-bold mono">{{ e.revenue_floor_top10_pct if e.revenue_floor_top10_pct is not none else '–' }}{% if e.revenue_floor_top10_pct is not none %}%{% endif %}</dd></div>
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">Listings behind them</dt><dd class="text-xl font-bold mono">{{ e.listings|num }}</dd></div>
+    </dl>
+    <div class="grid grid-cols-1 gap-4 mt-4 lg:grid-cols-3">
+      <div class="svc-card p-5 lg:col-span-2 overflow-x-auto">
+        <h3 class="text-sm font-semibold text-slate-800">Most paying wallets</h3>
+        <table class="st-table w-full text-sm mt-2"><thead><tr><th scope="col">Seller (best-scored listing)</th><th scope="col" class="num">Paying wallets</th><th scope="col" class="num">Payments</th><th scope="col" class="num" title="Payments per paying wallet; very high values often mean a few wallets testing">Per wallet</th><th scope="col" class="num">Cheapest call</th><th scope="col" class="num">Revenue floor</th></tr></thead><tbody>
+        {% for r in e.top[:5] %}<tr><td><a href="/services/{{ r.slug }}" class="text-blue-700 hover:underline">{{ r.name }}</a>{% if r.listings > 1 %} <span class="text-xs text-slate-500">+{{ r.listings - 1 }} listing{{ 's' if r.listings > 2 }}</span>{% endif %}</td><td class="num mono">{{ r.payers|num }}</td><td class="num mono">{{ r.payments|num }}</td><td class="num mono text-slate-500">{{ r.payments_per_payer }}</td><td class="num mono">{% if r.cheapest_usd %}${{ '%g'|format(r.cheapest_usd) }}{% else %}–{% endif %}</td><td class="num mono">{% if r.revenue_floor_usd is not none %}${{ '{:,.2f}'.format(r.revenue_floor_usd) }}{% else %}–{% endif %}</td></tr>{% endfor %}
+        </tbody></table>
+        {% if (e.top or [])|length > 5 %}<p class="text-xs text-slate-500 mt-3">Top 5 shown. The top 25 are in <a href="/stats.json" class="underline decoration-dotted">the JSON</a> with an account: <a href="/auth/signin?next=%2Fstats%23earners" rel="nofollow" class="text-blue-700 hover:underline">sign in</a>, or send a free key (<code>POST /api/v1/keys</code>) as <code>Authorization: Bearer</code> and add <code>?full=1</code>.</p>{% endif %}
+      </div>
+      <div class="svc-card p-5">{{ bar_table(e.payer_bands, 'Paying wallets per seller', '#059669') }}
+        <p class="text-xs text-slate-500 mt-3">Count wallets, not payments: a few wallets can send many payments, and some heavy APIs look like load tests or a seller paying itself.</p></div>
+    </div>
+    {% else %}{{ collecting(e, 'No paid x402 API measured yet.') }}{% endif %}
+    {{ card_foot('On-chain job and latest 402 challenge.', 'earners') }}
+  </section>
+
+  {% set pt = snap.pricing_topics or {} %}
+  <section id="pricing">
+    {{ section_head('15', 'Price by topic', 'What a call costs in each topic.', 'Cheapest-call price of reachable x402 APIs with a live 402 challenge, by topic word in the name or description. A topic needs at least ' ~ (pt.min_listings or 20) ~ ' priced APIs to be shown.') }}
+    {% if pt.available %}
+    <div class="svc-card p-5 mt-5 overflow-x-auto">
+      <table class="st-table w-full text-sm"><thead><tr><th scope="col">Topic</th><th scope="col" class="num">Priced APIs</th><th scope="col" class="num">25th pct</th><th scope="col" class="num">Median</th><th scope="col" class="num">75th pct</th><th scope="col" class="num">≤ 1 cent</th></tr></thead><tbody>
+      {% for r in pt.rows %}<tr><td class="mono text-xs">{{ r.topic }}</td><td class="num mono">{{ r.n|num }}</td><td class="num mono">${{ '%g'|format(r.p25) }}</td><td class="num mono font-semibold">${{ '%g'|format(r.p50) }}</td><td class="num mono">${{ '%g'|format(r.p75) }}</td><td class="num mono text-slate-500">{{ r.le_1c_pct }}%</td></tr>{% endfor %}
+      </tbody></table>
+    </div>
+    {% else %}{{ collecting(pt, 'Not enough priced APIs per topic yet.') }}{% endif %}
+    {{ card_foot('Reachable x402 APIs, latest 402 challenge.', 'pricing') }}
+  </section>
+  {% endif %}
+
+  {% set pr = snap.peers or {} %}
+  <section id="peers">
+    {{ section_head('16', 'Compare peers', 'How listings in the same topic compare.', 'For each topic and protocol with at least ' ~ (pr.min_listings or 20) ~ ' reachable listings: median response time, share with every probe OK over 30 days, share graded A or B, and for MCP the median number of tools and the share that declares how to authenticate.') }}
+    {% if pr.available %}
+    <div class="svc-card p-5 mt-5 overflow-x-auto max-h-[36rem] overflow-y-auto">
+      <table class="st-table w-full text-sm"><thead class="sticky top-0 bg-white"><tr><th scope="col">Topic</th><th scope="col">Protocol</th><th scope="col" class="num">Reachable</th><th scope="col" class="num">Median ms</th><th scope="col" class="num" title="Share of listings with every probe OK in 30 days">Uptime 100%</th><th scope="col" class="num">Grade A/B</th><th scope="col" class="num">Median tools</th><th scope="col" class="num">Auth declared</th></tr></thead><tbody>
+      {% for r in pr.rows if view == 'all' or r.kind == view %}<tr><td class="mono text-xs"><a href="/stats/topics/{{ r.topic }}" class="hover:underline">{{ r.topic }}</a></td><td class="text-xs text-slate-600">{{ kind_label[r.kind] }}</td><td class="num mono">{{ r.n|num }}</td><td class="num mono">{{ r.latency_p50_ms|num if r.latency_p50_ms is not none else '–' }}</td><td class="num mono">{{ r.uptime_100_pct ~ '%' if r.uptime_100_pct is not none else '–' }}</td><td class="num mono">{{ r.ready_ab_pct }}%</td><td class="num mono">{{ r.tools_median if r.tools_median is not none else '–' }}</td><td class="num mono">{{ (r.auth_declared_pct ~ '%') if r.auth_declared_pct is not none else '–' }}</td></tr>{% endfor %}
+      </tbody></table>
+    </div>
+    {% else %}{{ collecting(pr, 'Not enough listings per topic yet.') }}{% endif %}
+    {{ card_foot('Reachable listings; uptime over 30 days of daily probes.', 'peers') }}
+  </section>
+
+  {% set ho = snap.hosting or {} %}
+  <section id="hosting">
+    {{ section_head('17', 'Hosting', 'Where agent tools run, and how well.', 'The platform is read from the endpoint host name (for example *.workers.dev is Cloudflare Workers); a custom domain in front of a platform counts as own domain. Platforms with fewer than ' ~ (ho.min_listings or 20) ~ ' listings are left out.') }}
+    {% if ho.available %}
+    <div class="grid grid-cols-1 gap-4 mt-5 {{ 'lg:grid-cols-3' if view == 'all' else '' }}">
+      {% for kind in kinds if view == 'all' or kind == view %}{% if ho[kind] %}
+      <div class="svc-card p-5 overflow-x-auto"><h3 class="text-sm font-semibold text-slate-800">{{ kind_label[kind] }}</h3>
+        <table class="st-table w-full text-sm mt-2"><thead><tr><th scope="col">Platform</th><th scope="col" class="num">Listings</th><th scope="col" class="num">Reachable</th><th scope="col" class="num">Median ms</th><th scope="col" class="num" title="Share of listings with every probe OK in 30 days">Uptime 100%</th></tr></thead><tbody>
+        {% for r in ho[kind][:12] %}<tr><td class="text-xs">{{ r.platform }}</td><td class="num mono">{{ r.n|num }}</td><td class="num mono">{{ r.reachable_pct }}%</td><td class="num mono">{{ r.latency_p50_ms|num if r.latency_p50_ms is not none else '–' }}</td><td class="num mono">{{ r.uptime_100_pct ~ '%' if r.uptime_100_pct is not none else '–' }}</td></tr>{% endfor %}
+        </tbody></table></div>
+      {% endif %}{% endfor %}
+    </div>
+    {% else %}{{ collecting(ho, 'Not enough listings per platform yet.') }}{% endif %}
+    {{ card_foot('All listings; reachability from the latest probe.', 'hosting') }}
+  </section>
+
+  {% set ls = snap.lifespan or {} %}
+  <section id="lifespan">
+    {{ section_head('18', 'Lifespan', 'Are listings still up months after we first saw them?', 'Listings grouped by the month any source first showed them to us: the share reachable now, and the share down for more than 14 days. A protocol needs ' ~ (ls.min_history_days or 60) ~ ' days of daily probes before its cohorts say much; shorter histories are marked.') }}
+    <div class="grid grid-cols-1 gap-4 mt-5 {{ 'lg:grid-cols-3' if view == 'all' else '' }}">
+      {% for kind in kinds if view == 'all' or kind == view %}{% set k = ls[kind] or {} %}
+      <div class="svc-card p-5 overflow-x-auto"><h3 class="text-sm font-semibold text-slate-800">{{ kind_label[kind] }}</h3>
+        <p class="text-xs text-slate-500 mt-1">Daily probes since {{ k.history_since }} ({{ k.history_days }} days){% if not k.enough_history %}: too short to read as lifespan yet{% endif %}.</p>
+        {% if k.cohorts %}<table class="st-table w-full text-sm mt-2"><thead><tr><th scope="col">First seen</th><th scope="col" class="num">Listings</th><th scope="col" class="num">Reachable now</th><th scope="col" class="num">Down &gt;14 days</th></tr></thead><tbody>
+        {% for r in k.cohorts %}<tr><td class="mono text-xs">{{ r.month }}</td><td class="num mono">{{ r.n|num }}</td><td class="num mono">{{ r.reachable_pct }}%</td><td class="num mono text-slate-500">{{ r.down_over_14d_pct }}%</td></tr>{% endfor %}
+        </tbody></table>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {{ card_foot('First seen from listing sources; state from the latest probe.', 'lifespan') }}
+  </section>
+
+  {% if view in ('all', 'mcp') %}
+  {% set rs = snap.risers or {} %}
+  <section id="risers">
+    {{ section_head('19', 'Rising projects', ('Open-source MCP projects that gained the most GitHub stars in ' ~ rs.days ~ ' days.') if rs.available else 'Open-source MCP projects gaining GitHub stars.', 'Stars on the repositories linked from MCP listings, compared with ' ~ (rs.days or 14) ~ ' days earlier. Stars are read once a day.') }}
+    {% if rs.available %}
+    <div class="svc-card p-5 mt-5 overflow-x-auto">
+      <p class="text-xs text-slate-500">{{ rs.from }} → {{ rs.to }}: {{ rs.repos_gaining|num }} of {{ rs.repos_tracked|num }} repositories gained stars.</p>
+      <table class="st-table w-full text-sm mt-2"><thead><tr><th scope="col">Repository</th><th scope="col" class="num">Stars</th><th scope="col" class="num">Gained</th><th scope="col" class="num">Growth</th></tr></thead><tbody>
+      {% for r in rs.top %}<tr><td class="mono text-xs"><a href="https://github.com/{{ r.repo }}" rel="nofollow noopener" class="hover:underline">{{ r.repo }}</a></td><td class="num mono">{{ r.stars|num }}</td><td class="num mono font-semibold">+{{ r.gained|num }}</td><td class="num mono text-slate-500">{{ (r.gained_pct ~ '%') if r.gained_pct is not none else '–' }}</td></tr>{% endfor %}
+      </tbody></table>
+    </div>
+    {% else %}{{ collecting(rs, 'Star history is still short.') }}{% endif %}
+    {{ card_foot('GitHub repositories linked from MCP listings.', 'risers') }}
+  </section>
+  {% endif %}
+
+  {% if view == 'all' %}
+  {% set cr = snap.crawlers or {} %}
+  <section id="crawlers">
+    {{ section_head('20', 'Who reads the directory', ((cr.requests|num) ~ ' requests to agent-tools.cloud in ' ~ cr.days_covered ~ ' days, by kind of client.') if cr.available else 'Crawlers, AI assistants and scripts reading agent-tools.cloud.', 'Requests to agent-tools.cloud grouped by the user agent family: AI training and search crawlers, AI assistants fetching a page for a user, search engines, SEO tools, scripts and SDKs, and other named clients. Only the family and a daily count are kept; no IP address or path.') }}
+    {% if cr.available %}
+    <div class="grid grid-cols-1 gap-4 mt-5 md:grid-cols-2">
+      <div class="svc-card p-5">{{ bar_table(cr.by_category, 'Kind of client', '#7c3aed', count_head='Requests') }}</div>
+      <div class="svc-card p-5 overflow-x-auto"><h3 class="text-sm font-semibold text-slate-800">Busiest named clients</h3>
+        <table class="st-table w-full text-sm mt-2"><thead><tr><th scope="col">Client</th><th scope="col">Kind</th><th scope="col" class="num">Requests</th></tr></thead><tbody>
+        {% for r in cr.top[:15] %}<tr><td class="mono text-xs">{{ r.agent }}</td><td class="text-xs text-slate-500">{{ r.category }}</td><td class="num mono">{{ r.requests|num }}</td></tr>{% endfor %}
+        </tbody></table></div>
+    </div>
+    {% else %}{{ collecting(cr, 'Daily counts started on 29 November 2026.') }}{% endif %}
+    {{ card_foot('agent-tools.cloud access logs, complete UTC days.', 'crawlers') }}
+  </section>
+  {% endif %}
+
+  {% if view in ('all', 'x402') %}
+  {% set pp = snap.payment_patterns or {} %}
+  <section id="patterns">
+    {{ section_head('21', 'Payment patterns', 'How real the payments look.', 'Per paid address: on how many days payments arrived, whether half or more came within one ~3-minute block window, whether 95% or more were the same amount, and whether a handful of wallets sent thousands of payments. These patterns describe the payments; they do not prove that a seller paid itself.') }}
+    {% if pp.available %}
+    <dl class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-5">
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">Paid addresses</dt><dd class="text-xl font-bold mono">{{ pp.addresses|num }}</dd></div>
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">Median active days (of 30)</dt><dd class="text-xl font-bold mono">{{ pp.active_days_median }}</dd></div>
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">Half in one burst</dt><dd class="text-xl font-bold mono">{{ pp.half_in_one_window_pct }}%</dd></div>
+      <div class="svc-card p-4"><dt class="text-xs text-slate-500">≤ 3 wallets, ≥ 1,000 payments</dt><dd class="text-xl font-bold mono">{{ pp.few_payers_many_payments_pct }}%</dd></div>
+    </dl>
+    {% else %}{{ collecting(pp, 'Per-day payment series are being collected from the on-chain job.') }}{% endif %}
+    {{ card_foot('On-chain job, Base and other EVM chains with a bulk log sweep.', 'patterns') }}
+  </section>
+  {% endif %}
+
   <section id="method" class="border-t border-slate-200 pt-10">
     <div class="st-kicker">Scope &amp; limits</div>
     <h2 class="text-xl font-bold tracking-tight mt-2">Methodology</h2>
@@ -657,6 +803,14 @@
       <p id="method-sources"><strong>Sources.</strong> Duplicates across sources are merged by endpoint; each source a listing came from is kept.</p>
       <p id="method-protocols"><strong>Protocols.</strong> Versions are what the listing reports or declares; we do not infer them from behaviour. A2A signatures are verified against the key the card points to on its own site.</p>
       <p id="method-readiness"><strong>Readiness.</strong> Criteria and weights are on the <a href="/about#readiness" class="text-blue-600 hover:underline">About page</a>. Points earned from live probes decay after 30 days without a fresh one.</p>
+      <p id="method-earners"><strong>Who gets paid.</strong> Paying wallets and payments come from the on-chain job: USDC transfers into the listing's payTo addresses that carry an EIP-3009 authorization, last 30 days. Revenue floor = payments &times; the cheapest call price from the latest 402 challenge; real revenue is higher when calls cost more than the cheapest one. Solana is not measured.</p>
+      <p id="method-pricing"><strong>Price by topic.</strong> Topic words are matched in the name and description as in the Topics section; an API can count under several topics, and descriptions that list more than five topics are left out.</p>
+      <p id="method-peers"><strong>Compare peers.</strong> Uptime is the share of OK probes over 30 days for listings with at least five probes; probes a host refused (429, or a 403 we were not let through) are left out.</p>
+      <p id="method-hosting"><strong>Hosting.</strong> Platform from the endpoint host suffix only; we do not resolve DNS or look behind a CDN.</p>
+      <p id="method-lifespan"><strong>Lifespan.</strong> First seen is the earliest date any source showed us the listing. Daily probes started on 14 Aug 2026 for x402, 13 Oct for MCP and 11 Nov for A2A.</p>
+      <p id="method-risers"><strong>Rising projects.</strong> GitHub stars are read once a day for repositories linked from MCP listings; the gain compares the latest day with the day {{ (snap.risers or {}).days or 14 }} days earlier.</p>
+      <p id="method-crawlers"><strong>Who reads the directory.</strong> Counted from our nginx access logs by user agent family, one row per UTC day. A user agent can be faked; the counts show what clients say they are.</p>
+      <p id="method-patterns"><strong>Payment patterns.</strong> From the bulk log sweep of each chain: payments per UTC day, the busiest 1,000-block window, the most common amount and the earliest payment seen. Collected since 29 Nov 2026.</p>
       <p id="method-reliability"><strong>Reliability.</strong> One probe per listing per day from one server; latency includes our network path and is not a provider SLA.</p>
       <p id="method-x402"><strong>x402.</strong> Price per API is the lowest amount its payment terms ask for one call, in USD (USDC read at par). The x402 version is counted only where our resource probe recorded it. Settlement network falls back to the chains a listing declares when the challenge does not name one.</p>
       <p id="method-access"><strong>Access.</strong> Declared by the listing or its card; not tested with credentials.</p>

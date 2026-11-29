@@ -841,6 +841,18 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             "ALTER TABLE services ADD COLUMN official_fields TEXT",
             "ALTER TABLE mcp_servers ADD COLUMN official_fields TEXT",
             "ALTER TABLE a2a_agents ADD COLUMN official_fields TEXT",
+            # Payment patterns per payTo address (bulk on-chain sweep, 2026-11-29):
+            # per-UTC-day payments, the busiest block window, amounts and the
+            # earliest payment seen; pattern_since = first run that stored them.
+            "ALTER TABLE payto_activity ADD COLUMN daily_json TEXT",
+            "ALTER TABLE payto_activity ADD COLUMN max_window_tx INTEGER",
+            "ALTER TABLE payto_activity ADD COLUMN amount_sum_usd REAL",
+            "ALTER TABLE payto_activity ADD COLUMN distinct_amounts INTEGER",
+            "ALTER TABLE payto_activity ADD COLUMN top_amount_share REAL",
+            "ALTER TABLE payto_activity ADD COLUMN first_paid_at INTEGER",
+            "ALTER TABLE payto_activity ADD COLUMN pattern_since INTEGER",
+            # What the MCP server says about itself in initialize (serverInfo).
+            "ALTER TABLE mcp_servers ADD COLUMN server_info TEXT",
             # Seller-declared call interfaces (x402 bazaar extension), keyed by
             # exact URL; written by the CDP crawl and our own 402 probes only.
             "ALTER TABLE services ADD COLUMN declared TEXT",
@@ -5242,6 +5254,18 @@ def record_payto_activity(conn: sqlite3.Connection, results: dict, ts: int) -> i
              int(res.get("tx") or 0) if measured else None,
              int(res.get("payers") or 0) if measured else None,
              res.get("raw_tx"), int(measured), ts))
+        if measured and "daily" in res:
+            from .crawlers import pattern_fields
+            f = pattern_fields(res)
+            conn.execute(
+                "UPDATE payto_activity SET daily_json=?, max_window_tx=?, amount_sum_usd=?, "
+                "distinct_amounts=?, top_amount_share=?, "
+                "first_paid_at=CASE WHEN ? IS NULL THEN first_paid_at "
+                "WHEN first_paid_at IS NULL OR ? < first_paid_at THEN ? ELSE first_paid_at END, "
+                "pattern_since=COALESCE(pattern_since, ?) WHERE chain=? AND address=?",
+                (f["daily_json"], f["max_window_tx"], f["amount_sum_usd"], f["distinct_amounts"],
+                 f["top_amount_share"], f["first_paid_at"], f["first_paid_at"], f["first_paid_at"],
+                 ts, chain, addr))
         n += 1
     return n
 
