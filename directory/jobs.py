@@ -2083,12 +2083,13 @@ def cmd_shared_hosts(min_paths: int = db.SHARED_HOST_MIN_PATHS) -> int:
 def cmd_retire(kind: str, slug: str, reason: str, actor: str,
                requested_by: str | None = None,
                request_email: str | None = None,
-               submission_id: int | None = None) -> int:
+               submission_id: int | None = None, *,
+               reason_code: str) -> int:
     def op():
         with db.writer() as conn:
             return db.retire_listing(
                 conn, kind, slug, reason, actor, requested_by,
-                request_email, submission_id)
+                request_email, submission_id, reason_code=reason_code)
     row = db.with_retry(op)
     print(json.dumps({"status": "retired", "kind": kind, "slug": slug,
                       "retired_at": row["retired_at"]}, ensure_ascii=False))
@@ -2137,7 +2138,8 @@ def cmd_retire_stale_tunnels(days: int = TUNNEL_STALE_DAYS, dry_run: bool = Fals
             def op(batch=targets[start:start + 100]):
                 with db.writer(immediate=True) as conn:
                     for kind, slug in batch:
-                        db.retire_listing(conn, kind, slug, reason, "auto:stale-tunnel")
+                        db.retire_listing(conn, kind, slug, reason, "auto:stale-tunnel",
+                                          reason_code="tunnel_unstable")
             db.with_retry(op)
         for kind, _ in targets:
             retired[kind] = retired.get(kind, 0) + 1
@@ -2927,7 +2929,9 @@ def main(argv=None) -> int:
     p_retire = sub.add_parser("retire")
     p_retire.add_argument("kind", choices=("x402", "mcp", "a2a"))
     p_retire.add_argument("slug")
-    p_retire.add_argument("--reason", required=True)
+    p_retire.add_argument("--reason", required=True,
+                          help="public note shown on the listing's 410 page")
+    p_retire.add_argument("--reason-code", required=True, choices=sorted(db.RETIREMENT_REASONS))
     p_retire.add_argument("--actor", default="staff-cli")
     p_retire.add_argument("--requested-by", default=None)
     p_retire.add_argument("--request-email", default=None)
@@ -3062,7 +3066,7 @@ def main(argv=None) -> int:
     if args.cmd == "retire":
         return cmd_retire(args.kind, args.slug, args.reason, args.actor,
                           args.requested_by, args.request_email,
-                          args.submission_id)
+                          args.submission_id, reason_code=args.reason_code)
     if args.cmd == "privacy-purge":
         return cmd_privacy_purge(
             args.kind, args.slug, args.reason, args.actor,

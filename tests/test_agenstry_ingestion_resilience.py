@@ -144,7 +144,7 @@ class AgenstryIngestionResilienceTest(unittest.TestCase):
         )
         with db.writer() as conn:
             self.real_upsert(conn, row)
-            db.retire_listing(conn, "a2a", row["slug"], "fixture retirement", "test")
+            db.retire_listing(conn, "a2a", row["slug"], "fixture retirement", "test", reason_code="other")
         result = self.crawl(cards)
         self.assertEqual(result["inserted"], 2)
         self.assertEqual(result["rejected"], 1)

@@ -269,6 +269,7 @@ def _retired_response(request: Request, kind: str, slug: str):
             retired["replacement"] = directory_auth.owner_lifecycle.replacement(conn, kind, retired)
     if retired is None:
         return None
+    retired["reason_label"] = db.RETIREMENT_REASONS.get(retired.get("reason_code") or "")
     retired["retired_display"] = time.strftime(
         "%Y-%m-%d %H:%M UTC", time.gmtime(retired["retired_at"]))
     return TEMPLATES.TemplateResponse(
@@ -1135,7 +1136,8 @@ def api_service(slug: str):
             retired = db.get_retired_listing(c, "x402", slug)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
-                "status": "retired", "slug": slug, "reason": retired["reason"]})
+                "status": "retired", "slug": slug, "reason": retired["reason"],
+                "reason_code": retired.get("reason_code")})
         raise HTTPException(404, "service not found")
     from . import paid_verify
     card = cards.build_service_card(svc)
@@ -1284,7 +1286,8 @@ def api_a2a_agent(slug: str):
             retired = db.get_retired_listing(c, "a2a", slug)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
-                "status": "retired", "slug": slug, "reason": retired["reason"]})
+                "status": "retired", "slug": slug, "reason": retired["reason"],
+                "reason_code": retired.get("reason_code")})
         raise HTTPException(status_code=404, detail="A2A agent not found")
     return directory_a2a.public_agent(row)
 
@@ -1412,7 +1415,8 @@ def api_mcp_server(slug: str):
             retired = db.get_retired_listing(c, "mcp", slug)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
-                "status": "retired", "slug": slug, "reason": retired["reason"]})
+                "status": "retired", "slug": slug, "reason": retired["reason"],
+                "reason_code": retired.get("reason_code")})
         raise HTTPException(status_code=404, detail="MCP server not found")
     return cards.build_service_card(row)
 

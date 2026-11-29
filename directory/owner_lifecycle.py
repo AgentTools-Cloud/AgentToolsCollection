@@ -262,7 +262,7 @@ def _no_merge_dependants(conn, kind, listing_id):
         raise LifecycleBlocked("merge_target_in_use")
 
 
-def _withdraw(conn, kind, current, user_id, reason):
+def _withdraw(conn, kind, current, user_id, reason, reason_code):
     _assert_unshared_identity(conn, kind, current)
     _no_merge_dependants(conn, kind, current["id"])
     sources = _source_identities(conn, kind, current)
@@ -270,7 +270,8 @@ def _withdraw(conn, kind, current, user_id, reason):
         "SELECT * FROM %s WHERE kind=? AND listing_id=?" % table, (kind, current["id"]))]
         for table in ("wellknown_endpoint_sources", "listing_endpoint_observations",
                       "listing_endpoint_transitions", "source_endpoint_warnings")}
-    retired = db.retire_listing(conn, kind, current["slug"], reason, "owner:%s" % user_id)
+    retired = db.retire_listing(conn, kind, current["slug"], reason, "owner:%s" % user_id,
+                                reason_code=reason_code)
     snapshot = json.loads(retired["snapshot"])
     snapshot["source_history"] = history
     conn.execute("UPDATE retired_listings SET snapshot=? WHERE id=?",
@@ -304,7 +305,8 @@ def retire(kind, slug, user_id, version, request_id, credential_id=None):
             current, retired, _owner = _load(conn, kind, slug, user_id)
             if retired or fingerprint(current) != version:
                 raise LifecycleBlocked("listing_changed")
-            retired = _withdraw(conn, kind, current, user_id, "Withdrawn by verified operator")
+            retired = _withdraw(conn, kind, current, user_id, "Withdrawn by verified operator",
+                                "owner_withdrawn")
             result = {"kind": kind, "slug": slug, "status": "retired", "request_id": request_id}
             _record(conn, request_id, user_id, "retire", kind, current, version, result,
                     retirement_id=retired["id"])
@@ -354,7 +356,8 @@ def merge(kind, slug, user_id, version, request_id, target_slug, target_version,
                     or fingerprint(current_target) != target_version
                     or not 0 <= time.time() - observation["checked_at"] <= 60):
                 raise LifecycleBlocked("listing_changed")
-            retired = _withdraw(conn, kind, source, user_id, "Replaced by verified operator")
+            retired = _withdraw(conn, kind, source, user_id, "Replaced by verified operator",
+                                "superseded")
             conn.execute("INSERT INTO owner_listing_merges(retirement_id,kind,source_slug,target_slug,"
                          "target_id,user_id,created_at) VALUES(?,?,?,?,?,?,?)",
                          (retired["id"], kind, slug, target_slug, current_target["id"], user_id, int(time.time())))

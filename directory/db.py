@@ -504,6 +504,7 @@ CREATE TABLE IF NOT EXISTS retired_listings (
   original_url   TEXT,
   normalized_url TEXT,
   reason         TEXT NOT NULL,
+  reason_code    TEXT NOT NULL DEFAULT 'other',
   requested_by   TEXT,
   request_email  TEXT,
   submission_id  INTEGER,
@@ -922,6 +923,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         _migrate_services_fts_resources(c)
         _migrate_fold_sources(c)
         ensure_change_history(c)
+        _migrate_retirement_reason_codes(c)
         from . import collisions
 
         collisions.ensure_schema(c)
@@ -1040,6 +1042,17 @@ def listing_changes(conn, kind: str, listing_id: int, limit: int = 20) -> list[d
         (kind, int(listing_id), int(limit))).fetchall()
     return [{"field": r[0], "old": r[1], "new": r[2], "source": r[3], "at": r[4]}
             for r in rows]
+
+
+def _migrate_retirement_reason_codes(c: sqlite3.Connection) -> None:
+    """Add retired_listings.reason_code and classify existing rows once."""
+    cols = {r[1] for r in c.execute("PRAGMA table_info(retired_listings)")}
+    if "reason_code" in cols:
+        return
+    c.execute("ALTER TABLE retired_listings ADD COLUMN reason_code TEXT NOT NULL DEFAULT 'other'")
+    rows = c.execute("SELECT id, reason, retired_by FROM retired_listings").fetchall()
+    c.executemany("UPDATE retired_listings SET reason_code=? WHERE id=?",
+                  [(_legacy_retirement_code(r[1], r[2]), r[0]) for r in rows])
 
 
 def _migrate_mcp_fts_tools(c: sqlite3.Connection) -> None:
@@ -2572,6 +2585,53 @@ class PrivacySuppressedListingError(RetiredListingError):
         })
 
 
+# Why a listing was retired. The code is what reports and filters use; the
+# free-text reason stays as the public note. Add a code here before using it.
+RETIREMENT_REASONS = {
+    "tunnel_unstable": "Temporary tunnel address that changes on restart or is no longer reachable",
+    "duplicate": "Duplicate of another listing for the same service",
+    "superseded": "Replaced by another listing for the same service (new address or owner replacement)",
+    "owner_withdrawn": "Withdrawn by its verified operator",
+    "owner_removal_request": "Removed at the operator's request",
+    "service_discontinued": "The service was shut down or no longer serves requests",
+    "not_a_service": "Not a callable service of this kind",
+    "other": "Other",
+}
+
+
+def retirement_reason_code(code) -> str:
+    code = str(code or "").strip()
+    if code not in RETIREMENT_REASONS:
+        raise ValueError("unknown retirement reason code: %r (one of %s)"
+                         % (code, ", ".join(RETIREMENT_REASONS)))
+    return code
+
+
+def _legacy_retirement_code(reason: str, actor: str) -> str:
+    """Code for a retirement recorded before codes existed (one-time backfill)."""
+    text = (reason or "").lower()
+    actor = (actor or "").lower()
+    if "migration" in text:
+        return "superseded"
+    if actor.startswith("auto:stale-tunnel") or "tunnel" in text or "hostc.app" in text:
+        return "tunnel_unstable"
+    if text.startswith("withdrawn by verified operator"):
+        return "owner_withdrawn"
+    if text == "owner_removal_request" or "requested removal" in text and "retired" not in text:
+        return "owner_removal_request"
+    if ("discontinued" in text or "maintenance" in text or "has been retired" in text
+            or "no longer serve" in text or "is disabled" in text):
+        return "service_discontinued"
+    if "not a separate" in text:
+        return "not_a_service"
+    if ("replaced by" in text or "superseded by" in text and "duplicate" not in text
+            or "migration" in text or "now runs at" in text):
+        return "superseded"
+    if "duplicate" in text or "obsolete" in text or "listing removed; the direct" in text:
+        return "duplicate"
+    return "other"
+
+
 _RETIREMENT_TABLES = {
     "x402": ("services", ("url", "mcp_url")),
     "mcp": ("mcp_servers", ("endpoint_url",)),
@@ -3407,7 +3467,11 @@ def _listing_snapshot(conn, kind: str, row) -> dict:
 def record_retirement_snapshot(conn, kind: str, snapshot: dict, reason: str,
                                actor: str, requested_by: str | None = None,
                                request_email: str | None = None,
-                               submission_id: int | None = None) -> dict:
+                               submission_id: int | None = None, *,
+                               reason_code: str) -> dict:
+    reason_code = retirement_reason_code(reason_code)
+    # A process that started before the column existed still records the code.
+    _migrate_retirement_reason_codes(conn)
     row = dict(snapshot.get("row") or {})
     slug = str(row.get("slug") or "").strip()
     if kind not in _RETIREMENT_TABLES or not slug:
@@ -3418,18 +3482,19 @@ def record_retirement_snapshot(conn, kind: str, snapshot: dict, reason: str,
     now = int(time.time())
     conn.execute(
         "INSERT INTO retired_listings(kind,slug,name,original_url,normalized_url,"
-        "reason,requested_by,request_email,submission_id,snapshot,status,"
+        "reason,reason_code,requested_by,request_email,submission_id,snapshot,status,"
         "retired_at,retired_by,restored_at,restored_by) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?, 'active',?,?,NULL,NULL) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?, 'active',?,?,NULL,NULL) "
         "ON CONFLICT(kind,slug) DO UPDATE SET "
         "name=excluded.name,original_url=excluded.original_url,"
         "normalized_url=excluded.normalized_url,reason=excluded.reason,"
+        "reason_code=excluded.reason_code,"
         "requested_by=excluded.requested_by,request_email=excluded.request_email,"
         "submission_id=excluded.submission_id,snapshot=excluded.snapshot,"
         "status='active',retired_at=excluded.retired_at,retired_by=excluded.retired_by,"
         "restored_at=NULL,restored_by=NULL",
         (kind, slug, row.get("name"), original_url, normalized_url, reason,
-         requested_by, request_email, submission_id,
+         reason_code, requested_by, request_email, submission_id,
          json.dumps(snapshot, ensure_ascii=False, default=str), now, actor))
     retirement_id = conn.execute(
         "SELECT id FROM retired_listings WHERE kind=? AND slug=?",
@@ -3454,7 +3519,9 @@ def record_retirement_snapshot(conn, kind: str, snapshot: dict, reason: str,
 def retire_listing(conn, kind: str, slug: str, reason: str, actor: str,
                    requested_by: str | None = None,
                    request_email: str | None = None,
-                   submission_id: int | None = None) -> dict:
+                   submission_id: int | None = None, *,
+                   reason_code: str) -> dict:
+    reason_code = retirement_reason_code(reason_code)
     if kind not in _RETIREMENT_TABLES:
         raise ValueError("unknown listing kind: %s" % kind)
     table = _RETIREMENT_TABLES[kind][0]
@@ -3467,7 +3534,7 @@ def retire_listing(conn, kind: str, slug: str, reason: str, actor: str,
     snapshot = _listing_snapshot(conn, kind, row)
     retired = record_retirement_snapshot(
         conn, kind, snapshot, reason, actor, requested_by, request_email,
-        submission_id)
+        submission_id, reason_code=reason_code)
     listing_id = int(row["id"])
     conn.execute("DELETE FROM listing_sources WHERE kind=? AND listing_id=?",
                  (kind, listing_id))

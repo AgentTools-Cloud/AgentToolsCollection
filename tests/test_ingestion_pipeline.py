@@ -433,7 +433,7 @@ class IngestionBatchTests(TemporaryDatabaseTestCase):
                 retired = _row(kind, f"{kind}-retired")
                 self.seed(kind, retired)
                 with db.writer() as conn:
-                    db.retire_listing(conn, kind, retired["slug"], "fixture retirement", "test")
+                    db.retire_listing(conn, kind, retired["slug"], "fixture retirement", "test", reason_code="other")
                 invalid = dict(retired)
                 invalid["url" if kind == "x402" else "endpoint_url"] = "https://api.example/{PRIVATE}"
                 rows = [_row(kind, f"{kind}-safe-before"), invalid, _row(kind, f"{kind}-safe-after")]
@@ -1035,7 +1035,7 @@ class WellknownBindingTests(TemporaryDatabaseTestCase):
                 self.bind(kind, row)
                 self.assertEqual(len(self.bindings(kind)), 1)
                 with db.writer() as conn:
-                    db.retire_listing(conn, kind, row["slug"], "fixture retirement", "test")
+                    db.retire_listing(conn, kind, row["slug"], "fixture retirement", "test", reason_code="other")
                 self.assertEqual(self.bindings(kind), [])
                 self.assert_result(self.ingest_wellknown(kind, [row]), rejected=1)
                 self.assertEqual(self.listings(kind), [])

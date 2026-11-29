@@ -1351,7 +1351,7 @@ class OwnerLifecycleTests(OwnershipFixture):
 
     def test_staff_retirement_cannot_be_restored_through_owner_entry(self):
         with db.writer() as conn:
-            db.retire_listing(conn, "x402", "owned-lifecycle", "staff decision", "staff")
+            db.retire_listing(conn, "x402", "owned-lifecycle", "staff decision", "staff", reason_code="other")
         with self.assertRaises(lifecycle.LifecycleBlocked) as caught:
             self.state()
         self.assertEqual(caught.exception.code, "staff_review_required")

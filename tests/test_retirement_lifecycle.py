@@ -56,7 +56,7 @@ with db.writer() as c:
 
 for kind in ("x402","mcp","a2a"):
  with db.writer() as c:
-  row=db.retire_listing(c,kind,fixtures[kind]["slug"],"operator request","test-admin",request_email="owner@example.com")
+  row=db.retire_listing(c,kind,fixtures[kind]["slug"],"operator request","test-admin",request_email="owner@example.com", reason_code="owner_removal_request")
  check(kind+" active tombstone",row["status"]=="active")
  route={"x402":"/services/","mcp":"/mcp/servers/","a2a":"/a2a/agents/"}[kind]+fixtures[kind]["slug"]
  response=client.get(route)

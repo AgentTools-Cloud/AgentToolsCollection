@@ -70,7 +70,7 @@ class CatalogIngestionTests(TemporaryDatabaseTestCase):
         row = self.catalog("retired")
         self.seed("mcp", row)
         with db.writer() as conn:
-            db.retire_listing(conn, "mcp", row["slug"], "fixture", "test")
+            db.retire_listing(conn, "mcp", row["slug"], "fixture", "test", reason_code="other")
         self.assert_result(self.ingest("mcp", [row], source="smithery"), rejected=1)
         self.assertEqual(self.issues(), [])
         other = self.catalog("suppressed")

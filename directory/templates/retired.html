@@ -11,7 +11,7 @@
   <p class="mt-4 text-sm">Primary listing: <a class="text-blue-600 hover:underline break-words" href="{{ retired.replacement.url }}">{{ retired.replacement.name }}</a></p>
   {% endif %}
   <dl class="mt-8 grid gap-4 text-sm">
-    <div><dt class="font-semibold text-slate-900">Reason</dt><dd class="mt-1 text-slate-600">{{ retired.reason }}</dd></div>
+    <div><dt class="font-semibold text-slate-900">Reason</dt><dd class="mt-1 text-slate-600">{{ retired.reason_label or retired.reason }}{% if retired.reason_label and retired.reason and retired.reason != retired.reason_code %}<span class="block mt-1">{{ retired.reason }}</span>{% endif %}</dd></div>
     {% if retired.original_url %}<div><dt class="font-semibold text-slate-900">Former endpoint</dt><dd class="mt-1 mono break-all text-slate-600">{{ retired.original_url }}</dd></div>{% endif %}
     <div><dt class="font-semibold text-slate-900">Retired</dt><dd class="mt-1 text-slate-600">{{ retired.retired_display }}</dd></div>
   </dl>
