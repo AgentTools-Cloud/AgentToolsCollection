@@ -403,8 +403,9 @@ def _active_rows(conn, now):
         grouped = {}
         for row in db.visible_source_endpoint_warnings(conn):
             current_context = row.get('current_context', True)
-            status = 'active' if row['resolved_at'] is None else 'resolved'
-            group = (row['kind'], row['change_type'], status, current_context)
+            confirmed = bool(row.get('confirmed_at'))
+            status = 'active' if row['resolved_at'] is None and not confirmed else 'resolved'
+            group = (row['kind'], row['change_type'], status, current_context, confirmed)
             if group not in grouped:
                 grouped[group] = {'first_seen': row['first_seen'], 'last_seen': row['last_seen'],
                                   'occurrences': 0, 'pairs': 0}
@@ -413,12 +414,13 @@ def _active_rows(conn, now):
             counts['last_seen'] = max(counts['last_seen'], row['last_seen'])
             counts['occurrences'] += row['occurrences']
             counts['pairs'] += 1
-        for (kind, change, status, current_context), counts in grouped.items():
-            key = json.dumps(['source', kind, change, status, current_context])
+        for (kind, change, status, current_context, confirmed), counts in grouped.items():
+            key = json.dumps(['source', kind, change, status, current_context] + (['confirmed'] if confirmed else []))
             result.append({'id': hashlib.sha256(key.encode()).hexdigest(),
                            'category': 'source', 'severity': 'warning', 'status': status,
                            'title': f'{kind} · 来源端点失配',
-                           'summary': ('Wellknown 旧关联保留历史；' if current_context else
+                           'summary': ('协议审查已确认当前地址，来源仍登记旧地址，无需处理；' if confirmed else
+                                       'Wellknown 旧关联保留历史；' if current_context else
                                        '历史端点差异记录；当前主条目后续另有变化；')
                                       + f'差异类型 {safe_text(change, 60)}；关联对 {counts["pairs"]}。'
                                       '不代表发布者主动迁移，也不证明旧地址已下线。'

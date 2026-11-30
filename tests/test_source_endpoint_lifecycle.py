@@ -130,6 +130,22 @@ class SourceLifecycleTests(TemporaryDatabaseTestCase):
                 self.assertNotIn(row['source_id'], serialized)
                 self.assertEqual(self.listings(kind)[0]['endpoint_url'], updated['endpoint_url'])
 
+    def test_review_confirmed_current_address_settles_warning(self):
+        row, alias, lid, _ = self.fixture(label='confirmed')
+        updated, _ = self.refresh('mcp', row, 'https://confirmed-new.example/mcp')
+        review = ("INSERT INTO agent_reviews (kind,listing_id,endpoint,mode,action,created_at) "
+                  "VALUES('mcp',?,?,'offline',?,?)")
+        with db.writer() as conn:
+            self.assertIsNone(lifecycle.visible_warning_rows(conn)[0]['confirmed_at'])
+            conn.execute(review, (lid, row['endpoint_url'], 'keep', 100))  # the old address
+            conn.execute(review, (lid, updated['endpoint_url'], 'retire', 150))
+            conn.execute(review, (lid + 1, updated['endpoint_url'], 'keep', 175))  # another listing
+            self.assertIsNone(lifecycle.visible_warning_rows(conn)[0]['confirmed_at'])
+            conn.execute('DELETE FROM agent_reviews WHERE listing_id=? AND endpoint=?', (lid, updated['endpoint_url']))
+            conn.execute(review, (lid, updated['endpoint_url'], 'keep', 200))
+            self.assertEqual(lifecycle.visible_warning_rows(conn)[0]['confirmed_at'], 200)
+        self.assertEqual(self.ingest_wellknown('mcp', [alias])['stale'], 1)
+
     def test_stale_replay_skips_without_updating_primary_or_claiming_success(self):
         row, alias, lid, _ = self.fixture()
         self.refresh('mcp', row, 'https://new.example/mcp')

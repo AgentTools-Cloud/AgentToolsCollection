@@ -347,6 +347,7 @@ def bootstrap_prior_binding(conn, kind, prior, identity_hash, endpoint_hash):
 def visible_warning_rows(conn):
     from . import db
     result = []
+    reviewed = conn.execute("SELECT 1 FROM sqlite_master WHERE name='agent_reviews'").fetchone() is not None
     for warning in conn.execute('SELECT * FROM source_endpoint_warnings ORDER BY first_seen,warning_key'):
         kind = warning['kind']
         target = conn.execute(f'SELECT * FROM {table(kind)} WHERE id=?', (warning['listing_id'],)).fetchone()
@@ -368,6 +369,12 @@ def visible_warning_rows(conn):
             continue
         item = dict(warning)
         item['current_context'] = digest(db._exact_endpoint(target['endpoint_url'] or '')) == warning['current_endpoint_hash']
+        # The protocol review confirmed the listing's current address: a source that still names the old
+        # one needs no action (2026-11-30).
+        item['confirmed_at'] = conn.execute(
+            "SELECT MAX(created_at) FROM agent_reviews WHERE kind=? AND listing_id=? AND endpoint=? "
+            "AND action IN ('keep','fix_address')",
+            (kind, target['id'], target['endpoint_url'] or '')).fetchone()[0] if reviewed else None
         # Names may contain untrusted URLs/credentials: expose only the listing
         # ID and stable internal detail route, never upstream query metadata.
         item['detail_path'] = ('/mcp/servers/' if kind == 'mcp' else '/a2a/agents/') + target['slug']

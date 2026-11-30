@@ -353,3 +353,16 @@ class InternalNoticeTests(TemporaryDatabaseTestCase):
         raw = json.dumps(source)
         for reference in ('987654321', 'c' * 12, 'd' * 12, 'b' * 64):
             self.assertNotIn(reference, raw)
+
+    def test_source_warning_with_review_confirmed_address_is_settled(self):
+        warning = {'kind': 'a2a', 'listing_id': 5, 'change_type': 'path', 'warning_key': 'b' * 64,
+                   'old_endpoint_hash': 'c' * 64, 'current_endpoint_hash': 'd' * 64, 'resolved_at': None,
+                   'first_seen': 1, 'last_seen': 2, 'occurrences': 3, 'current_context': True}
+        warnings = [dict(warning, confirmed_at=None), dict(warning, warning_key='e' * 64, confirmed_at=9)]
+        with patch.object(db, 'visible_source_endpoint_warnings', return_value=warnings):
+            feed = self.feed()
+        source = {row['status']: row for row in feed['notices'] if row['category'] == 'source'}
+        self.assertEqual(sorted(source), ['active', 'resolved'])
+        self.assertTrue(source['resolved']['summary'].startswith('协议审查已确认当前地址'))
+        self.assertTrue(source['active']['summary'].startswith('Wellknown 旧关联保留历史'))
+        self.assertEqual(source['resolved']['data'], {'warning_pairs': 1})
