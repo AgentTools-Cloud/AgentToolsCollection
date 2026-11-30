@@ -2832,29 +2832,59 @@ def _add_privacy_suppression(conn, kind: str, match_type: str, value: str,
     ).fetchone()[0]
 
 
+# An operator asking to be removed means the address stays off the directory in
+# every form; other retirements only stop their own kind from re-adding the row.
+_ADDRESS_BLOCKS_EVERY_KIND = ("owner_removal_request", "owner_withdrawn")
+
+
 def find_active_retirement(conn, kind: str, slug: str | None = None,
                            urls=()):
     if kind not in _RETIREMENT_TABLES:
         raise ValueError("unknown listing kind: %s" % kind)
+    if slug:
+        row = conn.execute(
+            "SELECT * FROM retired_listings WHERE status='active' AND kind=? "
+            "AND lower(slug)=lower(?) ORDER BY retired_at DESC LIMIT 1",
+            (kind, str(slug).strip())).fetchone()
+        if row is not None:
+            return row
     normalized = sorted({key for value in urls
                          if (key := _canonical_endpoint(str(value or "")))})
-    clauses = []
-    params: list = []
-    if slug:
-        clauses.append("(r.kind=? AND lower(r.slug)=lower(?))")
-        params.extend((kind, str(slug).strip()))
-    if normalized:
-        marks = ",".join("?" * len(normalized))
-        clauses.append(
-            "EXISTS (SELECT 1 FROM retired_listing_urls u "
-            "WHERE u.retirement_id=r.id AND u.normalized_url IN (%s))" % marks)
-        params.extend(normalized)
-    if not clauses:
+    if not normalized:
         return None
-    return conn.execute(
-        "SELECT r.* FROM retired_listings r WHERE r.status='active' "
-        "AND (%s) ORDER BY r.retired_at DESC LIMIT 1"
-        % " OR ".join(clauses), params).fetchone()
+    marks = ",".join("?" * len(normalized))
+    every_kind = ",".join("?" * len(_ADDRESS_BLOCKS_EVERY_KIND))
+    candidates = conn.execute(
+        "SELECT r.id, r.reason_code FROM retired_listings r WHERE r.status='active' "
+        "AND (r.kind=? OR r.reason_code IN (%s)) AND EXISTS (SELECT 1 FROM "
+        "retired_listing_urls u WHERE u.retirement_id=r.id AND u.normalized_url IN (%s)) "
+        "ORDER BY r.retired_at DESC" % (every_kind, marks),
+        [kind, *_ADDRESS_BLOCKS_EVERY_KIND, *normalized]).fetchall()
+    for retirement_id, reason_code in candidates:
+        if reason_code not in _ADDRESS_BLOCKS_EVERY_KIND:
+            matched = [url for (url,) in conn.execute(
+                "SELECT normalized_url FROM retired_listing_urls WHERE retirement_id=? "
+                "AND normalized_url IN (%s)" % marks, [retirement_id, *normalized])]
+            # A duplicate's or superseded listing's address that a live listing
+            # still uses belongs to that listing; blocking it freezes the survivor.
+            if all(_url_in_live_use(conn, kind, url) for url in matched):
+                continue
+        return conn.execute("SELECT * FROM retired_listings WHERE id=?",
+                            (retirement_id,)).fetchone()
+    return None
+
+
+def _url_in_live_use(conn, kind: str, url: str) -> bool:
+    table, columns = _RETIREMENT_TABLES[kind]
+    for column in columns:
+        if conn.execute("SELECT 1 FROM %s WHERE %s=? LIMIT 1" % (table, column),
+                        (url,)).fetchone():
+            return True
+    # Rows stored before write-time canonicalization.
+    where = " OR ".join("%s LIKE ? COLLATE NOCASE" % column for column in columns)
+    rows = conn.execute("SELECT %s FROM %s WHERE %s" % (", ".join(columns), table, where),
+                        [_endpoint_authority(url) + "%"] * len(columns))
+    return any(_canonical_endpoint(value or "") == url for row in rows for value in row)
 
 
 def get_retired_listing(conn, kind: str, slug: str):
