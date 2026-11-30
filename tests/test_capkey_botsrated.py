@@ -146,12 +146,35 @@ class CapkeyTests(unittest.TestCase):
                     capkey.fetch_capkey_mcp()
                 self.assertEqual({row["source_id"] for row in caught.exception.items}, {"1", "2"})
                 self.assertIn("full catalog unavailable", caught.exception.reason)
+                self.assertIn("Capkey search covered 2 of 3 live items", caught.exception.reason)
             else:
                 rows = capkey.fetch_capkey_mcp()
                 self.assertEqual({row["source_id"] for row in rows}, {"1", "2", "3"})
                 self.assertTrue(all(row["_partial_metadata"] for row in rows))
                 self.assertTrue(all(row["transport"] is None for row in rows))
-        self.assertEqual(requested, ["/api/v1/search", "/api/v1/search", "/api/v1/catalog.json"])
+        # The second pass (another sort order) adds nothing new, so the catalog is tried.
+        self.assertEqual(requested, ["/api/v1/search"] * 4 + ["/api/v1/catalog.json"])
+
+    def test_search_passes_until_every_live_item_is_seen(self):
+        requested = []
+
+        def item(identifier):
+            return {"id": identifier, "kind": "MCP", "badge": "live", "isTemplate": False,
+                    "name": "Fixture %d" % identifier, "url": "https://api.example/%d/mcp" % identifier}
+
+        def handler(request):
+            sort, page = request.url.params["sort"], int(request.url.params["page"])
+            requested.append((sort, page))
+            pages = {"score": ([1, 2], [2]), "name": ([3, 1], [2])}[sort]
+            return capkey.httpx.Response(200, json={"total": 3, "page": page, "pageSize": 2,
+                                                     "items": [item(i) for i in pages[page - 1]]})
+
+        client = capkey.httpx.Client(transport=capkey.httpx.MockTransport(handler))
+        with patch.object(capkey.httpx, "Client", return_value=client), \
+                patch.object(capkey, "PAGE_LIMIT", 2), patch.object(capkey.time, "sleep"):
+            rows = capkey.fetch_capkey_mcp()
+        self.assertEqual(sorted(row["source_id"] for row in rows), ["1", "2", "3"])
+        self.assertEqual(requested, [("score", 1), ("score", 2), ("name", 1), ("name", 2)])
 
     def test_complete_catalog_recovers_duplicate_search_page(self):
         self.fallback_catalog()

@@ -23,6 +23,9 @@ PAGE_LIMIT = 50
 MAX_PAGES = 500
 MAX_PAGE_BYTES = 1024 * 1024
 MAX_SECONDS = 300
+SEARCH_SECONDS = 900
+SORTS = ("score", "name", "newest")
+MAX_PASSES = 8
 PAGE_DELAY = 0.2
 MAX_CATALOG_BYTES = 512 * 1024 * 1024
 MAX_CATALOG_RECORDS = 200000
@@ -85,7 +88,7 @@ def _row(item: dict, *, public_search: bool = False) -> dict | None:
     return row
 
 
-def _request_page(client, page: int, deadline: float) -> dict:
+def _request_page(client, page: int, deadline: float, sort: str = "score") -> dict:
     for attempt in range(3):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -93,7 +96,7 @@ def _request_page(client, page: int, deadline: float) -> dict:
         response = None
         try:
             with client.stream("GET", SEARCH_URL, params={
-                    "kind": "mcp", "badge": "live", "sort": "score",
+                    "kind": "mcp", "badge": "live", "sort": sort,
                     "page": page, "limit": PAGE_LIMIT},
                     timeout=httpx.Timeout(min(remaining, 30.0), connect=min(remaining, 10.0))) as response:
                 response.raise_for_status()
@@ -124,46 +127,54 @@ def _request_page(client, page: int, deadline: float) -> dict:
 
 
 def _fetch_search_pages() -> list[dict]:
+    """Capkey orders search results differently on every request (2026-11-30: one pass by score saw
+    about 5,500 of 8,924 live items, the rest of its pages were repeats), so repeats are skipped and
+    further passes use other sort orders until every live item was seen, a pass adds nothing new,
+    or the deadline."""
     rows = []
     seen = set()
     total = None
-    deadline = time.monotonic() + MAX_SECONDS
+    deadline = time.monotonic() + SEARCH_SECONDS
     with httpx.Client(
         timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
         follow_redirects=True,
         headers={"User-Agent": UA, "Accept": "application/json"},
     ) as client:
         try:
-            for page in range(1, MAX_PAGES + 1):
-                payload = _request_page(client, page, deadline)
-                current_total = payload.get("total")
-                if (type(current_total) is not int or not 0 <= current_total <= PAGE_LIMIT * MAX_PAGES
-                        or payload.get("page") != page or payload.get("pageSize") != PAGE_LIMIT):
-                    raise RuntimeError("Capkey pagination metadata is invalid")
-                if total is None:
+            for attempt in range(MAX_PASSES):
+                found_before = len(seen)
+                for page in range(1, MAX_PAGES + 1):
+                    payload = _request_page(client, page, deadline, SORTS[attempt % len(SORTS)])
+                    current_total = payload.get("total")
+                    if (type(current_total) is not int or not 0 <= current_total <= PAGE_LIMIT * MAX_PAGES
+                            or payload.get("page") != page or payload.get("pageSize") != PAGE_LIMIT):
+                        raise RuntimeError("Capkey pagination metadata is invalid")
                     total = current_total
-                elif current_total != total:
-                    raise RuntimeError("Capkey live catalog changed during pagination")
-                pages = max(1, (total + PAGE_LIMIT - 1) // PAGE_LIMIT)
-                expected_size = max(0, min(PAGE_LIMIT, total - (page - 1) * PAGE_LIMIT))
-                if len(payload["items"]) != expected_size:
-                    raise RuntimeError("Capkey page is incomplete")
-                for item in payload["items"]:
-                    identifier = str(item.get("id") or "") if isinstance(item, dict) else ""
-                    if not identifier or identifier in seen:
-                        raise RuntimeError("Capkey page has missing or duplicate identities")
-                    seen.add(identifier)
-                    row = _row(item, public_search=True)
-                    if row is not None:
-                        rows.append(row)
-                if page >= pages:
+                    pages = max(1, (total + PAGE_LIMIT - 1) // PAGE_LIMIT)
+                    expected_size = max(0, min(PAGE_LIMIT, total - (page - 1) * PAGE_LIMIT))
+                    if len(payload["items"]) != expected_size:
+                        raise RuntimeError("Capkey page is incomplete")
+                    for item in payload["items"]:
+                        identifier = str(item.get("id") or "") if isinstance(item, dict) else ""
+                        if not identifier:
+                            raise RuntimeError("Capkey page has an item without identity")
+                        if identifier in seen:
+                            continue
+                        seen.add(identifier)
+                        row = _row(item, public_search=True)
+                        if row is not None:
+                            rows.append(row)
+                    if page >= pages:
+                        break
+                    time.sleep(min(PAGE_DELAY, max(0.0, deadline - time.monotonic())))
+                if len(seen) >= total or len(seen) == found_before:
                     break
-                time.sleep(min(PAGE_DELAY, max(0.0, deadline - time.monotonic())))
-            if len(seen) != total:
-                raise RuntimeError("Capkey catalog traversal is incomplete")
+            if len(seen) < total:
+                raise RuntimeError("search passes ended")
         except Exception as exc:
             if rows:
-                raise PartialCrawl(rows, f"Capkey pagination incomplete: {exc}") from exc
+                raise PartialCrawl(rows, "Capkey search covered %d of %d live items (%s)"
+                                   % (len(seen), total, exc)) from exc
             raise
     log.info(
         "capkey mcp: %d public live MCP items -> %d concrete endpoints",
@@ -289,6 +300,6 @@ def fetch_capkey_mcp() -> list[dict]:
         except Exception as catalog_error:
             if isinstance(search_error, PartialCrawl):
                 raise PartialCrawl(search_error.items,
-                                   "Capkey search remains incomplete; full catalog unavailable: "
-                                   + type(catalog_error).__name__) from catalog_error
+                                   "%s; full catalog unavailable: %s"
+                                   % (search_error.reason, type(catalog_error).__name__)) from catalog_error
             raise RuntimeError("Capkey public search and full catalog unavailable") from catalog_error
