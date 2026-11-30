@@ -764,23 +764,23 @@ def decide(verdict, problem, row, has_mcp_listing, kind="a2a"):
     if kind != "a2a":
         if v == kind and confident:
             return "keep"
-        if not confident or problem or v not in (kind + "_other_address", "not_" + kind, "discontinued"):
-            return "undecidable"
         if row.get("owner_verified") or row.get("owner_edited"):
             return "owner"
+        if not confident or problem or v not in (kind + "_other_address", "not_" + kind, "discontinued"):
+            return "undecidable"
         if v == kind + "_other_address":
             return "fix_address"
         return "retire_discontinued" if v == "discontinued" else "retire"
     if v == "a2a" and confident:
         return "keep"
+    if row.get("owner_verified") or row.get("owner_edited"):
+        return "owner"  # claimed listings are left to their owners: recorded only, never changed or queued
     if v == "mcp_only" and problem == "mcp_address_not_confirmed":
         # Still not an A2A agent. The MCP intake lists the server only if it answers initialize;
         # otherwise the case goes to Notice instead of being retired.
         problem = None
     if not confident or problem or v not in ("a2a_other_address", "mcp_only", "not_a2a"):
         return "undecidable"
-    if row.get("owner_verified") or row.get("owner_edited"):
-        return "owner"
     if v == "a2a_other_address":
         return "fix_address"
     if v == "mcp_only" and verdict.get("mcp_address") and not has_mcp_listing:
@@ -924,8 +924,8 @@ def run(kind="a2a", limit=300, workers=4, skip_long_dead=False):
                  json.dumps(result["evidence"], ensure_ascii=False, default=str), result["problem"],
                  "program" if program else model, PROMPT_VERSIONS[kind], result["usage"]["prompt_tokens"],
                  result["usage"]["completion_tokens"], int(time.time())))
-            if action in ("undecidable", "owner"):
-                notices.queue_review(conn, kind, row["id"], "owner" if action == "owner" else "manual",
+            if action == "undecidable":
+                notices.queue_review(conn, kind, row["id"], "manual",
                                      verdict=(result["second"] or {}).get("verdict"),
                                      confidence=(result["second"] or {}).get("confidence"),
                                      reason=(result["second"] or {}).get("reason"), model=model,
@@ -942,7 +942,7 @@ def run(kind="a2a", limit=300, workers=4, skip_long_dead=False):
                       f"本次审查 {reviewed} 条（程序确认 {counts['program']}）：保留 {counts['keep']}，"
                       f"改地址 {counts['fix_address']}，补收 MCP 后下架 {counts['retire_add_mcp']}，"
                       f"下架 {counts['retire'] + counts['retire_discontinued']}，"
-                      f"进 Notice {counts['undecidable'] + counts['owner']}，失败 {counts['errors']}。"
+                      f"进 Notice {counts['undecidable']}，已认领不处理 {counts['owner']}，失败 {counts['errors']}。"
                       "影子模式：除进 Notice 外未改任何条目。",
                       event_key=notices.routine_day_key("agent_review_" + kind),
                       data={k: v for k, v in counts.items()})

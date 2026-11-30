@@ -74,6 +74,18 @@ class AgentReviewTests(TemporaryDatabaseTestCase):
         self.assertEqual(json.loads(self.query("SELECT data_json FROM internal_notices WHERE category='agent_review'")
                                     [0]["data_json"])["undecidable"], 1)
 
+    def test_claimed_listing_is_recorded_but_never_queued(self):
+        with db.writer() as conn:
+            conn.execute("UPDATE a2a_agents SET owner_verified=1 WHERE id=?", (self.lid,))
+        before = self.query("SELECT * FROM a2a_agents WHERE id=?", (self.lid,))
+        result, _ = self.run_with(
+            reply({"verdict": "not_a2a", "confidence": "high", "reason": "x"}),
+            reply({"verdict": "undecidable", "confidence": "low", "agree": False, "reason": "unclear"}))
+        self.assertEqual(result["owner"], 1)
+        self.assertEqual(self.query("SELECT action FROM agent_reviews")[0]["action"], "owner")
+        self.assertEqual(self.query("SELECT * FROM listing_reviews"), [])
+        self.assertEqual(self.query("SELECT * FROM a2a_agents WHERE id=?", (self.lid,)), before)
+
     def test_unprobed_other_address_is_not_trusted(self):
         result, _ = self.run_with(
             reply({"verdict": "a2a", "confidence": "high", "reason": "ok"}),
@@ -100,6 +112,10 @@ class AgentReviewTests(TemporaryDatabaseTestCase):
                                              "address_not_probed", row, False), "undecidable")
         self.assertEqual(agent_review.decide({"verdict": "not_a2a", "confidence": "high"}, None,
                                              {"owner_verified": 1}, False), "owner")
+        self.assertEqual(agent_review.decide({"verdict": "not_a2a", "confidence": "low"}, None,
+                                             {"owner_edited": '["description"]'}, False), "owner")
+        self.assertEqual(agent_review.decide({"verdict": "a2a", "confidence": "high"}, None,
+                                             {"owner_verified": 1}, False), "keep")
         self.assertEqual(agent_review.decide(None, None, row, False), "undecidable")
 
     def test_decide_maps_mcp_and_x402_verdicts(self):
@@ -114,6 +130,7 @@ class AgentReviewTests(TemporaryDatabaseTestCase):
             self.assertEqual(d(kind + "_other_address", problem="address_not_confirmed"), "undecidable")
             self.assertEqual(d("not_" + kind, conf="low"), "undecidable")
             self.assertEqual(d("not_" + kind, r={"owner_verified": 1}), "owner")
+            self.assertEqual(d("not_" + kind, conf="low", r={"owner_verified": 1}), "owner")
             self.assertEqual(d("a2a"), "undecidable")
 
 
