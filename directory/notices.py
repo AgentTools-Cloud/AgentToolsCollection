@@ -36,6 +36,39 @@ ROUTINE_DAILY = {
     'mail_accepted': 'SMTP 已接收；对方邮箱是否送达尚未验证。按北京日汇总，观察次数即当日已接收封数。',
 }
 MAIL_PRIVACY_NOTE = ' 不抄送/密送自己，内部只记录发送结果；不复制收件地址或邮件正文。'
+# Listings a reviewer (model or rule) could not settle. Only counts per kind and
+# action leave this host; listing ids and reasons stay in listing_reviews.
+REVIEW_ACTIONS = {
+    'manual': ('warning', '协议核验待人工确认', '模型判不准或证据不足'),
+    'owner': ('warning', '协议核验需联系所有者', '已认领条目，模型建议改地址或下架'),
+    'recheck': ('info', '协议核验暂无法确认', '要鉴权、限流或连不上，之后复查'),
+}
+
+
+def queue_review(conn, kind, listing_id, action, *, verdict=None, confidence=None, reason=None,
+                 model=None, prompt_version=None, now=None):
+    """Queue (or re-open) one listing for review; False when the listing is gone."""
+    if kind not in KINDS or action not in REVIEW_ACTIONS:
+        raise ValueError('Invalid review')
+    if conn.execute(f'SELECT 1 FROM {KINDS[kind]} WHERE id=?', (listing_id,)).fetchone() is None:
+        return False
+    now = int(time.time()) if now is None else int(now)
+    conn.execute(
+        'INSERT INTO listing_reviews (kind,listing_id,action,verdict,confidence,reason,model,prompt_version,'
+        'created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,listing_id) DO UPDATE SET '
+        'action=excluded.action,verdict=excluded.verdict,confidence=excluded.confidence,'
+        'reason=excluded.reason,model=excluded.model,prompt_version=excluded.prompt_version,'
+        'updated_at=excluded.updated_at,resolved_at=NULL,resolution=NULL',
+        (kind, listing_id, action, verdict, confidence, str(reason or '')[:300] or None, model,
+         prompt_version, now, now))
+    return True
+
+
+def resolve_review(conn, kind, listing_id, resolution, now=None):
+    now = int(time.time()) if now is None else int(now)
+    return conn.execute('UPDATE listing_reviews SET resolved_at=?,resolution=? '
+                        'WHERE kind=? AND listing_id=? AND resolved_at IS NULL',
+                        (now, str(resolution)[:200], kind, listing_id)).rowcount
 
 
 def routine_day_key(name, now=None):
@@ -392,6 +425,18 @@ def _active_rows(conn, now):
                                       '条目编号与端点指纹仅保留在来源主机。',
                            'first_seen': counts['first_seen'], 'last_seen': counts['last_seen'],
                            'occurrences': counts['occurrences'], 'data': {'warning_pairs': counts['pairs']}})
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='listing_reviews'").fetchone():
+        for row in conn.execute('SELECT kind,action,COUNT(*) n,MIN(created_at) first_seen,'
+                                'MAX(updated_at) last_seen FROM listing_reviews '
+                                'WHERE resolved_at IS NULL GROUP BY kind,action'):
+            severity, label, what = REVIEW_ACTIONS.get(row['action'], ('warning', '待确认', '待确认'))
+            key = json.dumps(['review', row['kind'], row['action']])
+            result.append({'id': hashlib.sha256(key.encode()).hexdigest(), 'category': 'review',
+                           'severity': severity, 'status': 'active',
+                           'title': f'{row["kind"]} · {label}',
+                           'summary': f'{what}，共 {row["n"]} 条。条目编号和理由仅保留在来源主机。',
+                           'first_seen': row['first_seen'], 'last_seen': row['last_seen'],
+                           'occurrences': row['n'], 'data': {'listings': row['n']}})
     disk = conn.execute("SELECT * FROM internal_notices WHERE category='disk' "
                         'ORDER BY last_seen DESC,id DESC LIMIT 1').fetchone()
     if disk is not None and disk['last_seen'] >= now - DISK_REPORT_ACTIVE_DAYS * 86400:

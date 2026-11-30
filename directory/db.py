@@ -130,6 +130,13 @@ CREATE TABLE IF NOT EXISTS internal_notices (
     first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, occurrences INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_internal_notice_time ON internal_notices(last_seen,id);
+CREATE TABLE IF NOT EXISTS listing_reviews (
+    kind TEXT NOT NULL, listing_id INTEGER NOT NULL, action TEXT NOT NULL,
+    verdict TEXT, confidence TEXT, reason TEXT, model TEXT, prompt_version TEXT,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    resolved_at INTEGER, resolution TEXT,
+    PRIMARY KEY(kind, listing_id)
+);
 CREATE TABLE IF NOT EXISTS meta (
   key        TEXT PRIMARY KEY,
   value      TEXT,
@@ -769,6 +776,9 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             c.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_internal_notice_delete "
                       f"AFTER DELETE ON {table} BEGIN DELETE FROM internal_notices "
                       f"WHERE listing_kind='{kind}' AND listing_id=old.id; END")
+            c.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_listing_review_delete "
+                      f"AFTER DELETE ON {table} BEGIN DELETE FROM listing_reviews "
+                      f"WHERE kind='{kind}' AND listing_id=old.id; END")
         c.execute('CREATE TRIGGER IF NOT EXISTS submission_internal_notice_delete '
                   'AFTER DELETE ON submissions BEGIN DELETE FROM internal_notices '
                   'WHERE submission_id=old.id; END')

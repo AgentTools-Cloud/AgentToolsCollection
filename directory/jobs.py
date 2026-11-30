@@ -2361,6 +2361,39 @@ def cmd_retirements(status: str | None = "active") -> int:
     return 0
 
 
+def cmd_review_load(path: str) -> int:
+    """Queue listings for review from JSON lines (kind, listing_id, action, verdict, ...)."""
+    from . import notices
+    items = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+
+    def op():
+        queued = skipped = 0
+        with db.writer() as conn:
+            for it in items:
+                ok = notices.queue_review(
+                    conn, it["kind"], int(it["listing_id"]), it["action"],
+                    verdict=it.get("verdict"), confidence=it.get("confidence"),
+                    reason=it.get("reason"), model=it.get("model"),
+                    prompt_version=it.get("prompt_version"))
+                queued += ok
+                skipped += not ok
+        return queued, skipped
+    queued, skipped = db.with_retry(op)
+    print(json.dumps({"queued": queued, "skipped_missing": skipped}))
+    return 0
+
+
+def cmd_review_resolve(kind: str, listing_id: int, resolution: str) -> int:
+    from . import notices
+
+    def op():
+        with db.writer() as conn:
+            return notices.resolve_review(conn, kind, listing_id, resolution)
+    changed = db.with_retry(op)
+    print(json.dumps({"resolved": changed, "kind": kind, "listing_id": listing_id}))
+    return 0 if changed else 1
+
+
 def cmd_stats() -> int:
     with db.connect(read_only=True) as c:
         s = db.stats(c)
@@ -2959,6 +2992,12 @@ def main(argv=None) -> int:
     p_retired = sub.add_parser("retirements")
     p_retired.add_argument("--status", choices=("active", "restored", "all"),
                            default="active")
+    p_review_load = sub.add_parser("review-load")
+    p_review_load.add_argument("path")
+    p_review_resolve = sub.add_parser("review-resolve")
+    p_review_resolve.add_argument("kind", choices=("x402", "mcp", "a2a"))
+    p_review_resolve.add_argument("listing_id", type=int)
+    p_review_resolve.add_argument("--resolution", required=True)
     p_migrations = sub.add_parser("owner-migrations")
     p_migrations.add_argument("--close", default=None)
     p_migrations.add_argument("--expect-version", default=None)
@@ -3082,6 +3121,10 @@ def main(argv=None) -> int:
         return cmd_restore(args.kind, args.slug, args.actor, args.note)
     if args.cmd == "retirements":
         return cmd_retirements(None if args.status == "all" else args.status)
+    if args.cmd == "review-load":
+        return cmd_review_load(args.path)
+    if args.cmd == "review-resolve":
+        return cmd_review_resolve(args.kind, args.listing_id, args.resolution)
     if args.cmd == "owner-migrations":
         return cmd_owner_migrations(args.close, args.expect_version, args.resolution)
     if args.cmd == "submissions":
