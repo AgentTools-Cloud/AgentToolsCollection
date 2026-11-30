@@ -120,6 +120,9 @@ def _parse_awesome_md(text, source_tag):
 # our directory is host-level, so we aggregate by host.
 CDP_BAZAAR_V2 = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources"
 
+_SOLANA_MAINNET_CAIP2 = "solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp"
+SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
 # Stablecoins need an explicit chain/contract registration before an atomic
 # amount can be treated as USD. Tickers in untrusted metadata are display-only.
 _BAZAAR_STABLECOINS = {
@@ -135,6 +138,7 @@ _BAZAAR_STABLECOINS = {
         ("USDC", 6),
     ("eip155:196", "0x779ded0c9e1022225f8e0630b35a9b54be713736"):
         ("USDT0", 6),  # X Layer
+    (_SOLANA_MAINNET_CAIP2, SOLANA_USDC_MINT): ("USDC", 6),
 }
 
 _STABLECOIN_NETWORKS = {
@@ -146,11 +150,14 @@ _STABLECOIN_NETWORKS = {
 
 
 def _stablecoin_metadata(accept: dict) -> tuple[str, int] | None:
-    asset = str(accept.get("asset") or "").lower()
+    asset = str(accept.get("asset") or "")
     network = str(accept.get("network") or accept.get("chain") or "").lower()
     if network.isdecimal():
         network = f"eip155:{int(network)}"
     network = _STABLECOIN_NETWORKS.get(network, network)
+    # EVM addresses are case-insensitive. Solana mints use case-sensitive base58.
+    if network.startswith("eip155:"):
+        asset = asset.lower()
     return _BAZAAR_STABLECOINS.get((network, asset))
 
 
@@ -1176,8 +1183,7 @@ EVM_USDC_INDEXERS = {
     "arc":        ("", "0x3600000000000000000000000000000000000000"),
 }
 
-# Solana USDC mint; counted through Helius getTransfersByAddress.
-SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+# Solana USDC transfers are counted through Helius getTransfersByAddress.
 HELIUS_RPC_URL = "https://mainnet.helius-rpc.com/"
 
 # payment.accepts[].network identifier -> chain key above.
@@ -1198,7 +1204,7 @@ _NETWORK_CHAIN = {
     "celo": "celo", "eip155:42220": "celo", "42220": "celo",
     "arc": "arc", "eip155:5042": "arc", "5042": "arc",
     "solana": "solana", "solana-mainnet": "solana", "solana:mainnet": "solana",
-    "solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp": "solana",
+    _SOLANA_MAINNET_CAIP2: "solana",
 }
 
 # Back-compat alias (kept for any external import).
@@ -2047,7 +2053,7 @@ _LEGACY_EVM_IDS = {
 }
 _SOLANA_MAINNETS = frozenset({
     "solana", "solana:mainnet",
-    "solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp",
+    _SOLANA_MAINNET_CAIP2,
 })
 _SUI_MAINNETS = frozenset({"sui", "sui:mainnet", "mainnet.sui"})
 
