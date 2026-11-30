@@ -179,10 +179,34 @@ def _deliver_external(to_email: str, subject: str, text: str, markup: str,
     return {"status": status, "reason": reason, "event_id": event_id, "message_id": message_id}
 
 
-def _approval_html(service_name: str, service_url: str, verified_line: str | None) -> str:
+def _approval_notes(submitted_url: str | None, checked_url: str | None,
+                    joined_listing: str | None) -> tuple[list[str], bool]:
+    """Sentences for a submission verified through another URL or added to an
+    existing listing; the flag says whether the submitted URL itself was checked."""
+    notes = []
+    other = bool(submitted_url and checked_url
+                 and submitted_url.strip().rstrip("/") != checked_url.strip().rstrip("/"))
+    if joined_listing:
+        notes.append(f'Your origin was already listed as "{joined_listing}", so this submission '
+                     "was added to that listing.")
+    if other:
+        notes.append(f"Our unpaid check could not confirm {submitted_url} itself, so it confirmed "
+                     f"your origin through {checked_url}, which returned a valid x402 payment "
+                     "requirement. If that route needs POST, add a public JSON probe_body (up to "
+                     "16 KiB) to its entry in /.well-known/x402 so we can check it directly.")
+    return notes, not other
+
+
+def _approval_html(service_name: str, service_url: str, verified_line: str | None,
+                   notes: list[str] = (), submitted_checked: bool = True) -> str:
     safe_name = html.escape(str(service_name), quote=True)
     safe_url = html.escape(str(service_url), quote=True)
     safe_verified = html.escape(str(verified_line), quote=True) if verified_line else ""
+    intro_end = ("We verified your endpoint and it&rsquo;s now indexed." if submitted_checked
+                 else "It&rsquo;s now indexed.")
+    notes_html = "".join(
+        f'\n          <p style="margin:0 0 16px 0;font-size:14px;line-height:1.6;color:{SLATE};">'
+        f"{html.escape(note)}</p>" for note in notes)
     verified_card = ""
     if safe_verified:
         verified_card = f"""
@@ -229,8 +253,8 @@ def _approval_html(service_name: str, service_url: str, verified_line: str | Non
           </h1>
           <p style="margin:0 0 20px 0;font-size:15px;line-height:1.6;color:{SLATE};">
             Thanks for submitting <strong style="color:{INK};">{safe_name}</strong> to the
-            Agent&nbsp;Tools x402 directory. We verified your endpoint and it&rsquo;s now indexed.
-          </p>
+            Agent&nbsp;Tools x402 directory. {intro_end}
+          </p>{notes_html}
 {verified_card}
           <!-- CTA -->
           <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 26px 0;">
@@ -273,6 +297,10 @@ def send_approval_email(
     service_name: str,
     slug: str,
     verified_line: str | None = None,
+    *,
+    submitted_url: str | None = None,
+    checked_url: str | None = None,
+    joined_listing: str | None = None,
 ) -> bool:
     """Notify a submitter that their service was approved and listed."""
     if not to_email or "@" not in to_email:
@@ -280,7 +308,15 @@ def send_approval_email(
         return False
     service_url = f"{SITE}/services/{slug}"
     subject = "You're listed on Agent Tools (x402 directory)"
-    vline = f"\nWe verified your endpoint ({verified_line}) and it's" if verified_line else "\nYour service is"
+    notes, submitted_checked = _approval_notes(submitted_url, checked_url, joined_listing)
+    head = "".join("\n\n" + note for note in notes)
+    if verified_line and submitted_checked:
+        tail = f"We verified your endpoint ({verified_line}) and it's"
+    elif verified_line:
+        tail = f"Verified endpoint: {verified_line}\n\nYour service is"
+    else:
+        tail = "Your service is"
+    vline = head + "\n\n" + tail if head else "\n" + tail
     text = (
         "You're listed on Agent Tools\n\n"
         f'Thanks for submitting "{service_name}" to the Agent Tools x402 directory.'
@@ -291,7 +327,7 @@ def send_approval_email(
         "- Wrong price/description/category? Just reply to this email.\n\n"
         "Agent Tools - agent-tools.cloud\n"
     )
-    html = _approval_html(service_name, service_url, verified_line)
+    html = _approval_html(service_name, service_url, verified_line, notes, submitted_checked)
     return _send(to_email, subject, text, html)
 
 

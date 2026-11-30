@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from directory import db, fold_origin, jobs
+from directory import db, fold_origin, jobs, mailer
 
 ORIGIN = "https://seller.example"
 PAY = "0x719227f384b66BFEF00093D6d8d32fA9dC2B40e7"
@@ -115,6 +115,47 @@ class FoldOnApprove(_TempDB):
         self.approve("/v1/a")
         self.approve("/v1/a", origin="https://other.example")
         self.assertEqual(len(self.q("SELECT id FROM services")), 2)
+
+    def test_submission_checked_through_another_path_is_explained(self):
+        self.approve("/v1/a")
+        with db.writer() as c:
+            sid = db.create_submission(c, {"url": ORIGIN + "/v1/csv", "name": "CSV Check",
+                                            "description": "Checks CSV files",
+                                            "contact": "op@seller.example"})
+        with patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}), \
+                patch.object(jobs.crawlers, "check_health", return_value="ok"), \
+                patch.object(jobs.mailer, "send_approval_email", return_value=True) as mail, \
+                patch.object(jobs, "_claim_approval_email", return_value=True):
+            jobs._approve(sid, verdict={"verified_url": ORIGIN + "/v1/pdf", "payment": payment()})
+        kw = mail.call_args.kwargs
+        self.assertEqual((kw["submitted_url"], kw["checked_url"], kw["joined_listing"]),
+                         (ORIGIN + "/v1/csv", ORIGIN + "/v1/pdf", "/v1/a"))
+        text = self.q("SELECT resources_text FROM services")[0]["resources_text"]
+        self.assertIn("v1 csv | Checks CSV files", text)
+        self.assertNotIn("v1 pdf | Checks CSV files", text)
+
+
+class ApprovalEmailWording(unittest.TestCase):
+    def send(self, **kw):
+        with patch.object(mailer, "_send", return_value=True) as send:
+            mailer.send_approval_email("op@seller.example", "CSV Check", "seller-sub1", **kw)
+        return send.call_args.args[2], send.call_args.args[3]
+
+    def test_other_checked_path_and_joined_listing_are_explained(self):
+        text, markup = self.send(verified_line=ORIGIN + "/v1/pdf", submitted_url=ORIGIN + "/v1/csv",
+                                 checked_url=ORIGIN + "/v1/pdf", joined_listing="Seller tools")
+        for body in (text, markup):
+            self.assertIn("already listed as ", body)
+            self.assertIn("could not confirm " + ORIGIN + "/v1/csv itself", body)
+            self.assertNotIn("We verified your endpoint", body)
+        self.assertIn("Verified endpoint: " + ORIGIN + "/v1/pdf", text)
+
+    def test_plain_approval_is_unchanged(self):
+        text, markup = self.send(verified_line=ORIGIN + "/v1/a", submitted_url=ORIGIN + "/v1/a",
+                                 checked_url=ORIGIN + "/v1/a")
+        self.assertIn("We verified your endpoint (%s/v1/a) and it's now indexed:" % ORIGIN, text)
+        self.assertIn("We verified your endpoint and it&rsquo;s now indexed.", markup)
+        self.assertNotIn("could not confirm", text)
 
 
 if __name__ == "__main__":

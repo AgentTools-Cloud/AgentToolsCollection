@@ -2590,7 +2590,7 @@ def _approve(sub_id: int, note: str | None = None,
         "resource_samples": res_info.get("resource_samples"),
         # Descriptor text, plus the submitter's own description of this path.
         "resources_text": db.resources_text(
-            [{"url": url, "description": p.get("description") or name}])
+            [{"url": submitted_url, "description": p.get("description") or name}])
             if not res_info.get("resources_text") else res_info["resources_text"],
         "call_info": {
             "resource_count": res_info.get("resource_count"),
@@ -2628,14 +2628,15 @@ def _approve(sub_id: int, note: str | None = None,
                     # Keep this path's own wording searchable on the listing.
                     merged = db.resources_text(
                         [ln for ln in (same.get("resources_text") or "").splitlines()]
-                        + [{"url": url, "description": p.get("description") or name}])
+                        + [{"url": submitted_url, "description": p.get("description") or name}])
                     wc.execute("UPDATE services SET resources_text=? WHERE id=?",
                                (merged, int(same["id"])))
                     db.mark_submission(
                         wc, sub_id, "approved",
                         note=((note + "; ") if note else "")
                         + "folded into %s (same origin and payTo)" % same["slug"])
-                    return {"created": False, "slug": same["slug"]}
+                    return {"created": False, "slug": same["slug"],
+                            "joined": same.get("name") or same["slug"]}
             created, _sid = db.upsert_service(wc, service)
             db.mark_submission(wc, sub_id, "approved", note=note)
             # upsert_service folds a submission into the row already holding
@@ -2695,7 +2696,9 @@ def _approve(sub_id: int, note: str | None = None,
             bits.append(f"${pmin}")
         verified_line = "  \u00b7  ".join(bits)
         if _claim_approval_email(contact, url):
-            mailer.send_approval_email(contact, name, service["slug"], verified_line)
+            mailer.send_approval_email(contact, name, service["slug"], verified_line,
+                                       submitted_url=submitted_url, checked_url=url,
+                                       joined_listing=outcome.get("joined"))
         else:
             log.info("approve #%d: listing email suppressed (already sent to "
                      "this contact or site within %ds)", sub_id,
