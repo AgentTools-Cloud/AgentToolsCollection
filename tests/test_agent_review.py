@@ -101,3 +101,76 @@ class AgentReviewTests(TemporaryDatabaseTestCase):
         self.assertEqual(agent_review.decide({"verdict": "not_a2a", "confidence": "high"}, None,
                                              {"owner_verified": 1}, False), "owner")
         self.assertEqual(agent_review.decide(None, None, row, False), "undecidable")
+
+    def test_decide_maps_mcp_and_x402_verdicts(self):
+        row = {"owner_verified": None, "owner_edited": None}
+        for kind in ("mcp", "x402"):
+            d = lambda v, conf="high", problem=None, r=row: agent_review.decide(
+                {"verdict": v, "confidence": conf}, problem, r, False, kind)
+            self.assertEqual(d(kind), "keep")
+            self.assertEqual(d("not_" + kind), "retire")
+            self.assertEqual(d("discontinued"), "retire_discontinued")
+            self.assertEqual(d(kind + "_other_address"), "fix_address")
+            self.assertEqual(d(kind + "_other_address", problem="address_not_confirmed"), "undecidable")
+            self.assertEqual(d("not_" + kind, conf="low"), "undecidable")
+            self.assertEqual(d("not_" + kind, r={"owner_verified": 1}), "owner")
+            self.assertEqual(d("a2a"), "undecidable")
+
+
+def mcp_request(method, url, **kw):
+    """mcp-ok answers initialize; mcp-gone answers 404 with an HTML page."""
+    out = {"url": url, "http": 200, "ct": "application/json"}
+    if "mcp-ok" in url and method == "POST":
+        return out, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "ok"}}})
+    return dict(out, http=404, ct="text/html"), "<html>gone</html>"
+
+
+class McpX402ReviewTests(TemporaryDatabaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.ok = self.seed("mcp", _row("mcp", "mcp-ok"))
+        self.gone = self.seed("mcp", _row("mcp", "mcp-gone"), down_since=1)
+        self.paid = self.seed("x402", _row("x402", "paid"))
+        self.free = self.seed("x402", _row("x402", "free"))
+        self.enterContext(patch.object(agent_review, "_request", side_effect=mcp_request))
+        self.enterContext(patch.object(agent_review, "config", return_value=("https://gw.example", "k", "m")))
+
+    def test_mcp_answering_initialize_is_kept_without_a_model(self):
+        chat = self.enterContext(patch.object(agent_review, "_chat", side_effect=[
+            reply({"verdict": "discontinued", "confidence": "high", "reason": "gone"}),
+            reply({"verdict": "discontinued", "confidence": "high", "agree": True, "reason": "gone"})]))
+        result = agent_review.run("mcp", limit=10, workers=1)
+        self.assertEqual((result["program"], result["keep"], result["retire_discontinued"]), (1, 1, 1))
+        self.assertEqual(chat.call_count, 2)  # only the listing that does not answer goes to the model
+        rows = {r["listing_id"]: r for r in self.query("SELECT * FROM agent_reviews WHERE kind='mcp'")}
+        self.assertEqual((rows[self.ok]["model"], rows[self.ok]["action"]), ("program", "keep"))
+        self.assertEqual((rows[self.gone]["model"], rows[self.gone]["action"]), ("m", "retire_discontinued"))
+        self.assertIn("days_down", json.loads(rows[self.gone]["evidence_json"])["HEALTH"])
+        self.assertEqual(agent_review.run("mcp", limit=10, workers=1)["selected"], 0)
+
+    def test_long_dead_can_be_left_for_later_and_catalog_entries_are_not_reviewed(self):
+        with db.writer() as conn:
+            conn.execute("UPDATE mcp_servers SET endpoint_url=NULL, kind='catalog' WHERE id=?", (self.ok,))
+        chat = self.enterContext(patch.object(agent_review, "_chat", side_effect=AssertionError("no model")))
+        result = agent_review.run("mcp", limit=10, workers=1, skip_long_dead=True)
+        self.assertEqual((result["selected"], result["long_dead_skipped"], chat.call_count), (0, 1, 0))
+
+    def test_x402_verified_kept_and_unconfirmed_other_address_goes_to_notice(self):
+        def verify(url, well_known=None):
+            return {"status": "verified" if "paid" in url else "rejected", "evidence": ["checked " + url]}
+        self.enterContext(patch.object(agent_review.crawlers, "verify_x402", side_effect=verify))
+        call = {"id": "c1", "type": "function",
+                "function": {"name": "probe_x402", "arguments": json.dumps({"url": "https://free.example/v2"})}}
+        self.enterContext(patch.object(agent_review, "_chat", side_effect=[
+            reply({"verdict": "x402_other_address", "confidence": "medium", "reason": "?"}),
+            reply(tool_calls=[call]),
+            reply({"verdict": "x402_other_address", "confidence": "high", "address": "https://free.example/v3",
+                   "agree": False, "reason": "moved"})]))
+        result = agent_review.run("x402", limit=10, workers=1)
+        self.assertEqual((result["program"], result["keep"], result["undecidable"]), (1, 1, 1))
+        row = self.query("SELECT * FROM agent_reviews WHERE kind='x402' AND listing_id=?", (self.free,))[0]
+        self.assertEqual(row["problem"], "address_not_confirmed")
+        self.assertEqual(json.loads(row["trace_json"])[0]["result"]["status"], "rejected")
+        self.assertEqual([(r["kind"], r["listing_id"]) for r in self.query("SELECT * FROM listing_reviews")],
+                         [("x402", self.free)])
