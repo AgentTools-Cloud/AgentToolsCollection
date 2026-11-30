@@ -6,11 +6,17 @@ import idna
 import re
 import socket
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 import httpx
 
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".home", ".lan")
+# Hosts that only record that a request arrived (SSRF/blind-request probes).
+_CALLBACK_DOMAINS = ("oast.me", "oast.fun", "oast.pro", "oast.live", "oast.site", "oast.online",
+                     "oastify.com", "interact.sh", "interactsh.com", "burpcollaborator.net",
+                     "canarytokens.com", "requestcatcher.com", "webhook.site")
+_EMBEDDED_IP = re.compile(r"(?:^|[.-])(\d{1,3})[.-](\d{1,3})[.-](\d{1,3})[.-](\d{1,3})\.(?:nip|sslip|xip)\.io$")
 
 
 class UnsafeURL(ValueError):
@@ -36,6 +42,42 @@ def normalize_hostname(value: str) -> str:
     if host == "localhost" or host.endswith(_BLOCKED_SUFFIXES):
         raise UnsafeURL("local hostnames are not accepted")
     return host
+
+
+def static_block_reason(url: str) -> str | None:
+    """Why a listing address is refused without a DNS lookup, or None.
+
+    Catches loopback/private/link-local hosts however the IP is spelled
+    (dotted, decimal, hex, nip.io-style names) and known test-callback hosts.
+    Public IP literals are left to the other rules.
+    """
+    try:
+        host = (urlsplit(str(url)).hostname or "").strip().rstrip(".").lower()
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if host == "localhost" or host.endswith(_BLOCKED_SUFFIXES):
+        return "local_endpoint"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            address = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            address = None
+    if address is not None:
+        return None if address.is_global else "non_public_endpoint"
+    embedded = _EMBEDDED_IP.search(host)
+    if embedded:
+        try:
+            if not ipaddress.ip_address(".".join(embedded.groups())).is_global:
+                return "non_public_endpoint"
+        except ValueError:
+            pass
+    if any(host == d or host.endswith("." + d) for d in _CALLBACK_DOMAINS):
+        return "test_callback_endpoint"
+    return None
 
 
 def resolve_public(host: str, port: int) -> list[str]:

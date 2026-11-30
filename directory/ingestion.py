@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import idna
 
-from . import db
+from . import db, public_http
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +84,9 @@ def validate_endpoint(value):
         raise db.MetadataValidationError('invalid_http_authority') from None
     if not db._exact_endpoint(value):
         raise db.MetadataValidationError('invalid_endpoint')
+    blocked = public_http.static_block_reason(value)
+    if blocked:
+        raise db.MetadataValidationError(blocked)
 
 
 def _capture_claim_invite(conn, kind, source, listing_id, original):
