@@ -137,6 +137,13 @@ CREATE TABLE IF NOT EXISTS listing_reviews (
     resolved_at INTEGER, resolution TEXT,
     PRIMARY KEY(kind, listing_id)
 );
+CREATE TABLE IF NOT EXISTS agent_reviews (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, listing_id INTEGER NOT NULL, endpoint TEXT NOT NULL,
+    mode TEXT NOT NULL, action TEXT NOT NULL, verdict TEXT,
+    first_json TEXT, second_json TEXT, trace_json TEXT, evidence_json TEXT, problem TEXT,
+    model TEXT, prompt_version TEXT, tokens_in INTEGER, tokens_out INTEGER, created_at INTEGER NOT NULL,
+    UNIQUE(kind, listing_id, endpoint)
+);
 CREATE TABLE IF NOT EXISTS meta (
   key        TEXT PRIMARY KEY,
   value      TEXT,
@@ -778,6 +785,9 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
                       f"WHERE listing_kind='{kind}' AND listing_id=old.id; END")
             c.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_listing_review_delete "
                       f"AFTER DELETE ON {table} BEGIN DELETE FROM listing_reviews "
+                      f"WHERE kind='{kind}' AND listing_id=old.id; END")
+            c.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_agent_review_delete "
+                      f"AFTER DELETE ON {table} BEGIN DELETE FROM agent_reviews "
                       f"WHERE kind='{kind}' AND listing_id=old.id; END")
         c.execute('CREATE TRIGGER IF NOT EXISTS submission_internal_notice_delete '
                   'AFTER DELETE ON submissions BEGIN DELETE FROM internal_notices '
