@@ -73,24 +73,34 @@ class PlainTextTests(TemporaryDatabaseTestCase):
                                      "url": "https://mirror.example/pay", "source": "x402scan",
                                      "source_id": "plain:hidden"})
 
+    def plan(self):
+        with closing(db.connect(read_only=True)) as conn:
+            return plain_text_cleanup.plan(conn)
+
     def test_cleanup_decodes_stored_text_once_and_skips_owner_edits(self):
         with db.writer() as conn:
-            conn.execute("UPDATE services SET name='A &amp; B', description='x &amp;amp; y', "
+            conn.execute("UPDATE services SET name='A &amp;amp; B', description='x &amp;amp; y', "
                          "owner_edited=? WHERE id=?", (json.dumps(["description"]), self.x402))
             conn.execute("UPDATE mcp_servers SET description='Caf&eacute;' WHERE id=?", (self.mcp,))
-        with closing(db.connect(read_only=True)) as conn:
-            items = plain_text_cleanup.plan(conn)
+        items = self.plan()
         self.assertEqual(sorted((t, i, sorted(new)) for t, i, _old, new in items),
                          [("mcp_servers", self.mcp, ["description"]), ("services", self.x402, ["name"])])
         with db.writer() as conn:
             conn.execute("UPDATE mcp_servers SET description='changed meanwhile' WHERE id=?", (self.mcp,))
         with db.writer() as conn:
             self.assertEqual(plain_text_cleanup.apply(conn, items), 1)
-        self.assertEqual(self.text("services", self.x402), ("A & B", "x &amp;amp; y"))
+        self.assertEqual(self.text("services", self.x402), ("A &amp; B", "x &amp;amp; y"))
         self.assertEqual(self.text("mcp_servers", self.mcp)[1], "changed meanwhile")
+        self.assertEqual(self.plan(), [])
+        with db.writer() as conn:
+            db.set_change_source(conn, "source:x402scan")  # a crawl on old code stores the title again
+            conn.execute("UPDATE services SET name='A &amp;amp; B' WHERE id=?", (self.x402,))
+        with db.writer() as conn:
+            self.assertEqual(plain_text_cleanup.apply(conn, self.plan()), 1)
+        self.assertEqual(self.text("services", self.x402)[0], "A &amp; B")
+        self.assertEqual(self.plan(), [])
         with closing(db.connect(read_only=True)) as conn:
-            self.assertEqual(plain_text_cleanup.plan(conn), [])
             change = conn.execute("SELECT old_value, new_value, source FROM listing_changes "
                                   "WHERE kind='x402' AND listing_id=? AND field='name' "
                                   "ORDER BY id DESC LIMIT 1", (self.x402,)).fetchone()
-        self.assertEqual(tuple(change), ("A &amp; B", "A & B", plain_text_cleanup.SOURCE))
+        self.assertEqual(tuple(change), ("A &amp;amp; B", "A &amp; B", plain_text_cleanup.SOURCE))
