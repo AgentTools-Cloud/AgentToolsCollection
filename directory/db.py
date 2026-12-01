@@ -1639,7 +1639,7 @@ def resolve_folded_slug(conn, kind: str, slug: str):
 
 
 def visible_source_endpoint_warnings(conn) -> list[dict]:
-    """Privacy-gated rendering data for read-only watchdog observations."""
+    """Takedown-gated rendering data for read-only watchdog observations."""
     from .source_lifecycle import visible_warning_rows
     return visible_warning_rows(conn)
 
