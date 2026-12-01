@@ -90,6 +90,9 @@ def validate_endpoint(value):
     # 2026-12-01: listings are host names; our checks never reach a bare IP (submissions already refuse one).
     if public_http.ip_literal(parsed.hostname) is not None:
         raise db.MetadataValidationError('ip_address_endpoint')
+    from .crawlers import is_rejected_tunnel_host
+    if is_rejected_tunnel_host(value):
+        raise db.MetadataValidationError('temporary_tunnel')
 
 
 def _capture_claim_invite(conn, kind, source, listing_id, original):

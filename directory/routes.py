@@ -1625,6 +1625,9 @@ def _existing_submission_response(existing, pending):
 async def _require_public_url(url: str) -> None:
     if directory_public_http.static_block_reason(url):
         raise _unsafe_url_error("URL points at a local, private or test-callback host")
+    if directory_crawlers.is_rejected_tunnel_host(url):
+        raise HTTPException(422, {"error": "temporary_tunnel",
+                                  "message": directory_crawlers.TEMPORARY_TUNNEL_MESSAGE})
     try:
         await run_in_threadpool(directory_public_http.validate_url, url)
     except directory_public_http.UnsafeURL as exc:
