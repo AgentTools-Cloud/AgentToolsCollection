@@ -74,22 +74,22 @@ class RemoteEndpointTests(unittest.TestCase):
         self.assertEqual(crawlers._remote_endpoint("https://mcp.amap.com/mcp?key=<YOUR_KEY>"),
                          ("https://mcp.amap.com/mcp", True))
 
-    def test_path_or_host_placeholder_is_rejected(self):
-        self.assertIsNone(crawlers._remote_endpoint("https://{tenant}.example.com/mcp"))
-        self.assertIsNone(crawlers._remote_endpoint("https://x.example.com/mcp/<ID>/sse"))
-        self.assertIsNone(crawlers._remote_endpoint("https://x.example.com/${PATH}"))
+    def test_path_or_host_placeholder_goes_to_the_review(self):
+        # 2026-12-01: whether a placeholder address is listable is the intake review's call.
+        for u in ("https://{tenant}.example.com/mcp", "https://x.example.com/mcp/<ID>/sse",
+                  "https://x.example.com/${PATH}"):
+            self.assertEqual(crawlers._remote_endpoint(u), (u, False), u)
 
-    def test_bare_ip_and_non_http_rejected(self):
-        self.assertIsNone(crawlers._remote_endpoint("http://39.99.229.0:80/sse"))
+    def test_non_http_rejected_bare_ip_goes_to_the_review(self):
+        self.assertEqual(crawlers._remote_endpoint("http://39.99.229.0:80/sse"),
+                         ("http://39.99.229.0:80/sse", False))
         self.assertIsNone(crawlers._remote_endpoint("stdio://x"))
         self.assertIsNone(crawlers._remote_endpoint(None))
 
-    def test_local_and_intranet_hosts_rejected(self):
-        for u in ("http://localhost:8000/mcp", "http://LOCALHOST/sse",
-                  "http://api.localhost/mcp", "http://my-box.local:3000/mcp",
-                  "http://mcp-server:8080/mcp", "https://svc.internal/mcp",
-                  "https://example.com/mcp"):
-            self.assertIsNone(crawlers._remote_endpoint(u), u)
+    def test_local_and_intranet_hosts_go_to_the_review(self):
+        for u in ("http://localhost:8000/mcp", "http://api.localhost/mcp", "http://my-box.local:3000/mcp",
+                  "http://mcp-server:8080/mcp", "https://svc.internal/mcp", "https://example.com/mcp"):
+            self.assertEqual(crawlers._remote_endpoint(u), (u, False), u)
         self.assertEqual(crawlers._remote_endpoint("https://mcp.amap.com/sse"),
                          ("https://mcp.amap.com/sse", False))
 
@@ -103,7 +103,9 @@ class RemoteEndpointTests(unittest.TestCase):
         self.assertEqual(
             crawlers._remote_endpoint("https://bizveris.kuaicha365.com/mcp?source=modelscope"),
             ("https://bizveris.kuaicha365.com/mcp?source=modelscope", False))
-        self.assertIsNone(crawlers._remote_endpoint("https://u:p@mcp.example.cn/mcp"))
+        # user:password@ is never republished either: dropped, and the endpoint marked keyed.
+        self.assertEqual(crawlers._remote_endpoint("https://u:p@mcp.example.cn/mcp"),
+                         ("https://mcp.example.cn/mcp", True))
 
     def test_plain_url_kept(self):
         self.assertEqual(crawlers._remote_endpoint("https://xsct.ai/mcp#frag"),
@@ -235,7 +237,8 @@ class DockerCatalogTests(unittest.TestCase):
         with patch.object(crawlers.httpx, "Client", return_value=_GetClient(_Resp(200, content=blob))):
             rows = crawlers.fetch_docker_mcp()
         by = {r["source_id"]: r for r in rows}
-        self.assertEqual(set(by), {"ais", "apify", "gh"})
+        # 2026-12-01: a placeholder address is no longer dropped here; intake judges it.
+        self.assertEqual(set(by), {"ais", "apify", "gh", "tmpl"})
         self.assertEqual(by["ais"]["transport"], "sse")
         self.assertEqual(by["ais"]["tags"], ["boating"])
         self.assertIsNone(by["ais"]["auth_method"])

@@ -1,8 +1,11 @@
-"""Listing addresses that point at local/private hosts or test-callback hosts are refused (offline only)."""
+"""Address facts (2026-12-01): no fixed rule refuses an address at intake; the review judges it
+from these facts. static_block_reason still keeps our own probes off local, private and
+test-callback hosts (offline only)."""
 
 import unittest
+from unittest.mock import patch
 
-from directory import db, ingestion, public_http
+from directory import crawlers, ingestion, intake_gate, public_http
 
 
 class StaticBlockReasonTests(unittest.TestCase):
@@ -33,30 +36,29 @@ class StaticBlockReasonTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIsNone(public_http.static_block_reason(url))
 
-    def test_ingestion_rejects_with_reason_code(self):
-        with self.assertRaises(db.MetadataValidationError) as caught:
-            ingestion.validate_endpoint("http://127.0.0.1.nip.io/")
-        self.assertEqual(str(caught.exception), "non_public_endpoint")
-        with self.assertRaises(db.MetadataValidationError) as caught:
-            ingestion.validate_endpoint("https://x.oast.live/")
-        self.assertEqual(str(caught.exception), "test_callback_endpoint")
-        ingestion.validate_endpoint("https://example.com/a2a")
 
-    def test_ingestion_rejects_public_ip_addresses(self):
-        for url in ("http://8.8.8.8:8402/api", "https://45.134.38.53/a2a/v1", "http://134744072/mcp",
-                    "http://0x08080808/mcp"):
+class IntakeAddressTests(unittest.TestCase):
+    def test_no_fixed_rule_refuses_an_address(self):
+        for url in ("http://127.0.0.1.nip.io/", "https://x.oast.live/", "http://8.8.8.8:8402/api",
+                    "http://134744072/mcp", "http://10.0.0.2/mcp",
+                    "https://wrpxx-159-89-4-32.free.pinggy.net/x", "https://1a2b3c.lhr.life/mcp"):
             with self.subTest(url=url):
-                with self.assertRaises(db.MetadataValidationError) as caught:
-                    ingestion.validate_endpoint(url)
-                self.assertEqual(str(caught.exception), "ip_address_endpoint")
-        with self.assertRaises(db.MetadataValidationError):
-            ingestion.validate_endpoint("https://[2001:4860:4860::8888]/mcp")
-        with self.assertRaises(db.MetadataValidationError) as caught:
-            ingestion.validate_endpoint("http://10.0.0.2/mcp")
-        self.assertEqual(str(caught.exception), "non_public_endpoint")
-        for url in ("http://18-220-76-66.nip.io/mcp", "https://api.8x8.com/mcp", "https://1password.com/mcp"):
-            with self.subTest(url=url):
-                ingestion.validate_endpoint(url)
+                self.assertIsNone(ingestion.validate_endpoint(url))
+
+    def test_the_review_gets_the_facts(self):
+        with patch.object(crawlers, "_host_safety", return_value="public"):
+            self.assertEqual(intake_gate.address_facts("http://8.8.8.8:8402/api"),
+                             {"host": "8.8.8.8", "ip_literal": True, "ip_is_public": True,
+                              "directory_probe_refused": "ip_literal_host"})
+            self.assertEqual(intake_gate.address_facts("https://webhook.site/b1d9b39a"),
+                             {"host": "webhook.site", "dns": "resolves to public addresses",
+                              "directory_probe_refused": "test_callback_endpoint"})
+            self.assertEqual(intake_gate.address_facts("https://mcp.example.org/mcp"),
+                             {"host": "mcp.example.org", "dns": "resolves to public addresses"})
+        self.assertEqual(intake_gate.address_facts("http://10.0.0.2/mcp")["directory_probe_refused"],
+                         "non_public_endpoint")
+        with patch.object(crawlers, "_host_safety", return_value="unresolvable"):
+            self.assertEqual(intake_gate.address_facts("https://gone.example.net/mcp")["dns"], "does not resolve")
 
 
 if __name__ == "__main__":

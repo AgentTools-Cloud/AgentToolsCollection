@@ -131,11 +131,11 @@ def store(category, severity, title, summary, *, event_key=None, listing_kind=No
                 # A disk report is a rolling status: a later run the same day
                 # replaces its numbers and severity instead of only bumping the count.
                 # GitHub issue/PR rows are rolling too: open -> closed must show.
-                "severity=CASE WHEN category IN ('disk','github') AND excluded.last_seen>=last_seen "
+                "severity=CASE WHEN category IN ('disk','github','intake_review') AND excluded.last_seen>=last_seen "
                 'THEN excluded.severity ELSE severity END,'
-                "summary=CASE WHEN category IN ('disk','github') AND excluded.last_seen>=last_seen "
+                "summary=CASE WHEN category IN ('disk','github','intake_review') AND excluded.last_seen>=last_seen "
                 'THEN excluded.summary ELSE summary END,'
-                "data_json=CASE WHEN category IN ('disk','github') AND excluded.last_seen>=last_seen "
+                "data_json=CASE WHEN category IN ('disk','github','intake_review') AND excluded.last_seen>=last_seen "
                 'THEN excluded.data_json ELSE data_json END,'
                 "title=CASE WHEN category='github' AND excluded.last_seen>=last_seen "
                 'THEN excluded.title ELSE title END',
@@ -341,7 +341,7 @@ def _history(conn, now):
                              'a2a': 'A2A 提交'}.get(row['listing_kind'], '提交事件')
         if row['submission_id'] is not None:
             state = submitted['status']
-            if state not in ('pending', 'approved', 'rejected', 'uncertain', 'error'):
+            if state not in ('pending', 'queued', 'approved', 'rejected', 'uncertain', 'error'):
                 state = 'recorded'
             item['summary'] += f' 原提交当前状态：{state}。'
         result.append(item)
@@ -437,6 +437,19 @@ def _active_rows(conn, now):
                            'severity': severity, 'status': 'active',
                            'title': f'{row["kind"]} · {label}',
                            'summary': f'{what}，共 {row["n"]} 条。条目编号和理由仅保留在来源主机。',
+                           'first_seen': row['first_seen'], 'last_seen': row['last_seen'],
+                           'occurrences': row['n'], 'data': {'listings': row['n']}})
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='intake_candidates'").fetchone():
+        # Proposals the pre-write review could not settle: not written until a person decides
+        # (jobs intake-list / intake-resolve). Addresses and reasons stay on this host.
+        for row in conn.execute("SELECT kind,COUNT(*) n,MIN(first_seen) first_seen,MAX(last_seen) last_seen "
+                                "FROM intake_candidates WHERE state='manual' GROUP BY kind"):
+            key = json.dumps(['intake', row['kind'], 'manual'])
+            result.append({'id': hashlib.sha256(key.encode()).hexdigest(), 'category': 'review',
+                           'severity': 'warning', 'status': 'active',
+                           'title': f'{row["kind"]} · 收录前审查待人工确认',
+                           'summary': f'模型判不准，没有写库，共 {row["n"]} 条。在来源主机上用 jobs intake-list 查看、'
+                                      'jobs intake-resolve 处理；地址和理由只留在来源主机。',
                            'first_seen': row['first_seen'], 'last_seen': row['last_seen'],
                            'occurrences': row['n'], 'data': {'listings': row['n']}})
     disk = conn.execute("SELECT * FROM internal_notices WHERE category='disk' "

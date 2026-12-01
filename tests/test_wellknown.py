@@ -175,22 +175,23 @@ class WellknownCrawlerTests(unittest.TestCase):
                 page_delay=0,
             )
 
-    def test_only_public_concrete_http_endpoints_are_accepted(self):
+    def test_only_http_addresses_are_taken_the_review_judges_the_rest(self):
+        # 2026-12-01: local, IP, template and code-host addresses go to the intake review.
         accepted = [
             "https://api.example.com/mcp",
             "http://8.8.8.8/mcp",
+            "https://api.example.com/{env_id}/mcp",
+            "http://localhost:8000/mcp",
+            "http://127.0.0.1/mcp",
+            "http://service.local/mcp",
+            "https://github.com/acme/server",
         ]
         rejected = [
             "npm:@scope/server",
             "pypi:example",
-            "https://api.example.com/{env_id}/mcp",
-            "https://api.example.com/${TENANT}/mcp",
-            "http://localhost:8000/mcp",
-            "http://127.0.0.1/mcp",
-            "http://10.0.0.2/mcp",
-            "http://service.local/mcp",
-            "https://github.com/acme/server",
-            "https://www.npmjs.com/package/example",
+            "https://api.example.com/a b",
+            "/mcp",
+            None,
         ]
         for endpoint in accepted:
             self.assertTrue(wellknown._is_online_endpoint(endpoint), endpoint)

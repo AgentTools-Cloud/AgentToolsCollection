@@ -29,7 +29,7 @@ class CatalogIngestionTests(TemporaryDatabaseTestCase):
         cases = [self.catalog("untyped", kind=None),
                  self.catalog("callable", kind="callable"),
                  self.catalog("empty", endpoint_url=""),
-                 self.catalog("template", endpoint_url="https://api.example/{TENANT}"),
+                 self.catalog("template", endpoint_url="https://api_bad.example/{TENANT}"),
                  self.catalog("method", endpoint_url="POST /mcp")]
         self.assert_result(self.ingest("mcp", cases, source="smithery"), rejected=5)
         self.assertEqual(self.listings("mcp"), [])

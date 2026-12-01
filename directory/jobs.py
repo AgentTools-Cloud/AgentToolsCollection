@@ -78,7 +78,7 @@ def cmd_init() -> int:
             for row in seed:
                 row.setdefault("source", "manual")
                 row.setdefault("source_id", row.get("slug") or row["url"])
-                created, _ = db.upsert_service(c, dict(row))
+                created, _ = db.upsert_service(c, dict(row, _intake_approved=True))
                 added += int(created)
         log.info("seeded %d new services (file has %d)", added, len(seed))
     return 0
@@ -211,7 +211,7 @@ def _ingest_rows(kind, source, items, upsert, batch_size=100):
             break
         for key in ('added', 'updated', 'rejected'):
             total[key] += result[key]
-        for key in ('stale', 'warnings'):
+        for key in ('stale', 'warnings', 'held'):
             if key in result:
                 total[key] = total.get(key, 0) + result[key]
         if result.get('warnings'):
@@ -263,7 +263,7 @@ def _run_one(name):
 
     def upsert(conn, row):
         if not crawlers._url_acceptable(row.get('url') or ''):
-            raise db.MetadataValidationError('non_discoverable_endpoint')
+            raise db.MetadataValidationError('retired_or_invalid_endpoint')
         return db.upsert_service(conn, row)
     result = _ingest_rows('x402', name, items, upsert, batch_size=50)
     added, updated = result['added'], result['updated']
@@ -2652,7 +2652,14 @@ def _approve(sub_id: int, note: str | None = None,
                         + "folded into %s (same origin and payTo)" % same["slug"])
                     return {"created": False, "slug": same["slug"],
                             "joined": same.get("name") or same["slug"]}
-            created, _sid = db.upsert_service(wc, service)
+            try:
+                created, _sid = db.upsert_service(wc, service)
+            except db.IntakeHeld as held:
+                # Verified, but new listings wait for the intake review; it finishes this
+                # approval (intake_gate.write_candidate) when it approves.
+                db.mark_submission(wc, sub_id, "queued", note=(
+                    ((note + "; ") if note else "") + "intake review #%d" % held.candidate_id))
+                return {"held": held.candidate_id}
             db.mark_submission(wc, sub_id, "approved", note=note)
             # upsert_service folds a submission into the row already holding
             # this endpoint without renaming it, so the "-subNNN" slug built
@@ -2666,6 +2673,9 @@ def _approve(sub_id: int, note: str | None = None,
     if outcome.get("owner_locked"):
         log.warning("approve #%d refused: verified owner controls endpoint", sub_id)
         return {"owner_locked": True, "name": name, "url": url}
+    if outcome.get("held"):
+        log.info("approve #%d: queued for intake review #%d", sub_id, outcome["held"])
+        return {"held": outcome["held"], "name": name, "url": url}
     created = outcome["created"]
     service["slug"] = outcome.get("slug") or service["slug"]
     if (verdict or {}).get("declared"):
@@ -2784,8 +2794,6 @@ def review_submission(sub_id: int, note_prefix: str = "auto-review", notify_pend
     well_known = p.get("well_known") or p.get("well_known_url")
     if not url:
         verdict = {"status": "rejected", "evidence": ["submission has no url"]}
-    elif any(crawlers.is_rejected_tunnel_host(u) for u in (url, p.get("mcp_url"))):
-        verdict = {"status": "rejected", "evidence": [crawlers.TEMPORARY_TUNNEL_MESSAGE]}
     else:
         try:
             verdict = crawlers.verify_x402(url, well_known)
@@ -2829,6 +2837,9 @@ def review_submission(sub_id: int, note_prefix: str = "auto-review", notify_pend
         if res and res.get("owner_locked"):
             return {"status": "owner_locked", "submission_id": sub_id,
                     "evidence": ["Verified owner controls this endpoint"]}
+        if res and res.get("held"):
+            return {"status": "queued_for_review", "submission_id": sub_id,
+                    "evidence": evidence}
         if res:
             return {"status": "listed", "submission_id": sub_id,
                     "slug": res["slug"], "evidence": evidence}
@@ -3024,6 +3035,22 @@ def main(argv=None) -> int:
     p_agent_review.add_argument("--workers", type=int, default=4)
     p_agent_review.add_argument("--skip-long-dead", action="store_true",
                                 help="leave listings down for over 30 days for a later run")
+    p_intake_gate = sub.add_parser("intake-gate", help="hold new listings for the agent review (on/off)")
+    p_intake_gate.add_argument("state", choices=("on", "off", "status"))
+    p_intake_review = sub.add_parser("intake-review", help="review held proposals before they are written")
+    p_intake_review.add_argument("--limit", type=int, default=300)
+    p_intake_review.add_argument("--workers", type=int, default=4)
+    p_intake_list = sub.add_parser("intake-list")
+    p_intake_list.add_argument("--state", default="manual")
+    p_intake_list.add_argument("--limit", type=int, default=50)
+    p_intake_resolve = sub.add_parser("intake-resolve")
+    p_intake_resolve.add_argument("candidate_id", type=int)
+    p_intake_resolve_how = p_intake_resolve.add_mutually_exclusive_group(required=True)
+    p_intake_resolve_how.add_argument("--write", action="store_true")
+    p_intake_resolve_how.add_argument("--reject", action="store_true")
+    p_intake_resolve.add_argument("--address", default=None, help="write it at this address instead")
+    p_intake_resolve.add_argument("--reason", default=None)
+    p_intake_resolve.add_argument("--rule", default=None)
     p_migrations = sub.add_parser("owner-migrations")
     p_migrations.add_argument("--close", default=None)
     p_migrations.add_argument("--expect-version", default=None)
@@ -3157,6 +3184,9 @@ def main(argv=None) -> int:
                                   skip_long_dead=args.skip_long_dead)
         print(json.dumps(result, sort_keys=True))
         return 0
+    if args.cmd in ("intake-gate", "intake-review", "intake-list", "intake-resolve"):
+        from . import intake_gate
+        return intake_gate.cli(args)
     if args.cmd == "owner-migrations":
         return cmd_owner_migrations(args.close, args.expect_version, args.resolution)
     if args.cmd == "submissions":

@@ -3,7 +3,7 @@
 {% block content %}
 <section class="mb-6 max-w-2xl">
   <h1 class="text-3xl md:text-4xl font-extrabold tracking-tight">Submit to the directory</h1>
-  <p class="text-slate-500 mt-2">Pick what you're listing. Each type is verified differently — x402 services are payment-probed, MCP servers are health-probed, and A2A agents are read from their Agent Card.</p>
+  <p class="text-slate-500 mt-2">Pick what you're listing. Each type is verified differently — x402 services are payment-probed, MCP servers are health-probed, and A2A agents are read from their Agent Card. New listings go live once our review has checked them.</p>
 </section>
 
 {% set active = active_type or 'x402' %}
@@ -16,7 +16,7 @@
 
   <!-- ============ x402 ============ -->
   <form id="form-x402" class="submit-panel svc-card p-6 space-y-4" onsubmit="return submitX402(event)">
-    <p class="text-sm text-slate-500 -mt-1">A paid HTTP API that answers <span class="mono">402 Payment Required</span> with x402 payment details. We auto-verify and list it immediately on success.</p>
+    <p class="text-sm text-slate-500 -mt-1">A paid HTTP API that answers <span class="mono">402 Payment Required</span> with x402 payment details. We auto-verify it, and list it once our review has checked it.</p>
     <div>
       <label class="block text-sm font-medium mb-1">Name <span class="text-rose-500">*</span></label>
       <input name="name" required class="inp">
@@ -55,7 +55,7 @@
 
   <!-- ============ MCP ============ -->
   <form id="form-mcp" class="submit-panel svc-card p-6 space-y-4 hidden" onsubmit="return submitMcp(event)">
-    <p class="text-sm text-slate-500 -mt-1">A remotely callable MCP server (streamable-http endpoint). We probe it with an <span class="mono">initialize</span> request and index it with its live health status.</p>
+    <p class="text-sm text-slate-500 -mt-1">A remotely callable MCP server (streamable-http endpoint). We probe it with an <span class="mono">initialize</span> request and index it with its live health status once our review has checked it.</p>
     <div>
       <label class="block text-sm font-medium mb-1">Endpoint URL <span class="text-rose-500">*</span></label>
       <input name="url" type="url" required placeholder="https://mcp.example.com/mcp" class="inp mono text-sm">
@@ -128,6 +128,10 @@
 
 function _result(form) { return form.querySelector(".submit-result"); }
 
+function _esc(v) {
+  return String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+}
+
 async function _post(url, body, form, ok) {
   const out = _result(form);
   out.textContent = "Submitting…"; out.className = "submit-result text-sm text-slate-500";
@@ -169,7 +173,7 @@ function submitX402(e) {
     (d.status === "listed") ? "Auto-verified — your service is live." :
     (d.status === "already_listed") ? "Already in the directory." :
     (d.status === "rejected") ? "Couldn't confirm x402 support." :
-    (d.message || "Submitted · pending verification."));
+    _esc(d.message || "Submitted · pending verification."));
 }
 
 function submitMcp(e) {
@@ -183,7 +187,8 @@ function submitMcp(e) {
     contact: f.get("contact") || null,
   };
   return _post("/api/v1/mcp/submit", body, e.target, d =>
-    `Indexed (health: ${d.health || "unknown"}). <a class="underline" href="${d.view_url}">View →</a>`);
+    (d.status === "queued_for_review") ? _esc(d.message) :
+    `Indexed (health: ${_esc(d.health || "unknown")}). <a class="underline" href="${_esc(d.view_url)}">View →</a>`);
 }
 
 function submitA2a(e) {
@@ -191,7 +196,8 @@ function submitA2a(e) {
   const f = new FormData(e.target);
   const body = { url: f.get("url"), contact: f.get("contact") || null };
   return _post("/api/v1/a2a/submit", body, e.target, d =>
-    `Indexed “${d.name || d.slug}”. <a class="underline" href="${d.view_url}">View →</a>`);
+    (d.status === "queued_for_review") ? _esc(d.message) :
+    `Indexed “${_esc(d.name || d.slug)}”. <a class="underline" href="${_esc(d.view_url)}">View →</a>`);
 }
 </script>
 {% endblock %}

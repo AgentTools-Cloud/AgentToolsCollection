@@ -61,6 +61,8 @@ def _upsert_rows(rows: list[dict]) -> tuple[int, int]:
                     except db.RetiredListingError:
                         log.info("skip retired A2A listing: %s", row.get("slug"))
                         continue
+                    except db.IntakeHeld:
+                        continue  # waits for the intake review
                     counts[0] += int(is_new)
                     counts[1] += int(not is_new)
                     counts[2] += row.get('_stale_warning_count', 0)

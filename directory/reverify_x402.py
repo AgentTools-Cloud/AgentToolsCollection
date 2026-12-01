@@ -411,7 +411,10 @@ def _mirror_service_in_tx(conn, service: dict, protect_owner=None,
             "listing_id": int(existing["id"]),
             "slug": existing["slug"],
         }
-    created, service_id = db.upsert_service(conn, dict(service))
+    try:
+        created, service_id = db.upsert_service(conn, dict(service))
+    except db.IntakeHeld:
+        return {"held": True, "created": False}
     row = conn.execute(
         "SELECT slug,url FROM services WHERE id=?", (service_id,)
     ).fetchone()
@@ -494,6 +497,10 @@ def verify_and_mirror(endpoint: str, *, slug: str, name: str | None = None,
         return out
     if mirrored.get("identity_conflict"):
         out["identity_conflict"] = True
+        return out
+    if mirrored.get("held"):
+        out["held"] = True
+        out["service_slug"] = None
         return out
     out["duplicate"] = bool(mirrored.get("duplicate"))
     out["created"] = bool(mirrored.get("created"))

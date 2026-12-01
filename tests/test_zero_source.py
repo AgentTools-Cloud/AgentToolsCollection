@@ -61,9 +61,10 @@ class BuildRowTests(unittest.TestCase):
         self.assertNotIn("success_rate", row["quality"]["zero"])
         self.assertEqual(row["resource_count"], 1)
 
-    def test_rejects_empty_ip_and_foreign_only(self):
+    def test_rejects_empty_and_foreign_only_ip_goes_to_the_review(self):
         self.assertIsNone(zero.build_row("a.example", [], 0, None))
-        self.assertIsNone(zero.build_row("1.2.3.4", [cap("https://1.2.3.4/x")], 1, None))
+        self.assertEqual(zero.build_row("1.2.3.4", [cap("https://1.2.3.4/x")], 1, None)["url"],
+                         "https://1.2.3.4")
         self.assertIsNone(zero.build_row("a.example", [cap("https://b.example/x")], 1, None))
 
 

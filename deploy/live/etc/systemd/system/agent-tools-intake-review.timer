@@ -1,0 +1,10 @@
+[Unit]
+Description=agent-tools agent review of proposed listings (hourly)
+
+[Timer]
+OnCalendar=*-*-* *:20:00
+Persistent=true
+Unit=agent-tools-intake-review.service
+
+[Install]
+WantedBy=timers.target

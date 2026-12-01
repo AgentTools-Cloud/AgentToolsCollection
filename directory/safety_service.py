@@ -202,16 +202,6 @@ def _tools_to_text(tools) -> str:
 
 # ---- public entry point ------------------------------------------------------
 
-_RESERVED_HOSTS = ("example.com", "example.net", "example.org")
-_RESERVED_SUFFIXES = (".example", ".invalid", ".test", ".localhost")
-
-
-def is_reserved_host(host: str) -> bool:
-    # RFC 2606 / 6761 documentation names: scan them, never list them.
-    host = (host or "").lower().rstrip(".")
-    return (host in _RESERVED_HOSTS or host.endswith(_RESERVED_SUFFIXES)
-            or any(host.endswith("." + h) for h in _RESERVED_HOSTS))
-
 
 def scan_endpoint(endpoint_url: str, name: str = "", description: str = "",
                   tools_text: str = "", db_path: Optional[str] = None,
@@ -311,7 +301,7 @@ def scan_endpoint(endpoint_url: str, name: str = "", description: str = "",
     has_meta = bool(description or scan_tools_text)
     slug = None
     indexed = False
-    if (reachable or has_meta) and not is_reserved_host(host):
+    if reachable or has_meta:
         base = (directory_crawlers._host_slug(endpoint_url) + "-"
                 + directory_crawlers._slugify(name)[:32]).strip("-")[:72]
         slug = f"{base or directory_crawlers._slugify(host)}-{hashlib.md5(ep.encode()).hexdigest()[:6]}"
@@ -327,19 +317,25 @@ def scan_endpoint(endpoint_url: str, name: str = "", description: str = "",
         }
         try:
             with directory_db.writer(dbp) as wc:
-                _created, row_id = directory_db.upsert_mcp_server(wc, new_row)
-                wc.execute(
-                    "UPDATE mcp_servers SET conformance=?, tool_count=?, "
-                    "tools_json=COALESCE(?, tools_json), "
-                    "tools_text=COALESCE(?, tools_text), "
-                    "safety_verdict=?, safety_score=?, safety_reasons=? WHERE id=?",
-                    (probe.get("conformance"), probe.get("tool_count"),
-                     tools_json, scan_tools_text or None,
-                     res.verdict, res.score,
-                     json.dumps(res.to_dict()["reasons"], ensure_ascii=False),
-                     row_id),
-                )
-            indexed = True
+                try:
+                    _created, row_id = directory_db.upsert_mcp_server(wc, new_row)
+                except directory_db.IntakeHeld:
+                    row_id = None  # a new server waits for the intake review
+                if row_id is not None:
+                    wc.execute(
+                        "UPDATE mcp_servers SET conformance=?, tool_count=?, "
+                        "tools_json=COALESCE(?, tools_json), "
+                        "tools_text=COALESCE(?, tools_text), "
+                        "safety_verdict=?, safety_score=?, safety_reasons=? WHERE id=?",
+                        (probe.get("conformance"), probe.get("tool_count"),
+                         tools_json, scan_tools_text or None,
+                         res.verdict, res.score,
+                         json.dumps(res.to_dict()["reasons"], ensure_ascii=False),
+                         row_id),
+                    )
+            indexed = row_id is not None
+            if not indexed:
+                slug = None
         except Exception as e:  # noqa: BLE001
             log.warning("safety index failed: %r", e)
             slug = None

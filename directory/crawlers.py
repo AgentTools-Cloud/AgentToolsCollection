@@ -1934,17 +1934,12 @@ def url_retired(url: str) -> bool:
     except Exception:
         return False
 
-# Free tunnel addresses that are random and close within an hour (pinggy free: 60 min). On 12-01
-# none of 7,825 such listings had been up on two checks, so intake refuses them outright.
-REJECTED_TUNNEL_SUFFIXES = (".free.pinggy.net", ".run.pinggy-free.link", ".free.pinggy.link",
-                            ".lhr.life", ".tunnelmole.net")
-TEMPORARY_TUNNEL_MESSAGE = ("Temporary tunnel addresses (pinggy free, localhost.run, tunnelmole) "
-                            "change within an hour; submit a stable URL.")
-
-# Quick tunnels change name on every restart; listing them only adds dead rows.
+# Quick tunnels change name on every restart. Only the cleanup of listed rows that stopped
+# answering uses this (jobs.stale_tunnel_listings); intake leaves tunnels to the review.
 EPHEMERAL_SUFFIXES = (".trycloudflare.com", ".ngrok-free.app", ".ngrok-free.dev", ".ngrok.io",
                       ".ngrok.app", ".loca.lt", ".hostc.app", ".serveo.net",
-                      ".serveousercontent.com", ".localhost.run") + REJECTED_TUNNEL_SUFFIXES
+                      ".serveousercontent.com", ".localhost.run", ".free.pinggy.net",
+                      ".run.pinggy-free.link", ".free.pinggy.link", ".lhr.life", ".tunnelmole.net")
 
 
 def _host_matches(url: str | None, suffixes: tuple) -> bool:
@@ -1959,33 +1954,16 @@ def is_ephemeral_host(url: str | None) -> bool:
     return _host_matches(url, EPHEMERAL_SUFFIXES)
 
 
-def is_rejected_tunnel_host(url: str | None) -> bool:
-    return _host_matches(url, REJECTED_TUNNEL_SUFFIXES)
-
-
 def _url_acceptable(url: str) -> bool:
-    """Ingestion gate: reject endpoints with no discoverability value.
-
-    Currently drops bare-IP hosts (no domain = unverifiable, unstable, and
-    typically dev/demo leftovers like 127.0.0.1 or ephemeral EC2 IPs) and
-    free tunnel addresses that expire within an hour.
-    Domained http(s) URLs are kept.
-    """
+    """An address with a host that is not on the takedown list. Whether to list it is the
+    intake review's call (directory/intake_gate.py, 2026-12-01)."""
     if url_retired(url):
-        return False
-    if is_rejected_tunnel_host(url if "//" in (url or "") else "https://" + (url or "")):
         return False
     try:
         host = urlparse(url if "//" in url else "https://" + url).hostname or ""
     except Exception:
         return False
-    if not host:
-        return False
-    try:
-        _ipaddress.ip_address(host.strip("[]").split("%")[0])
-        return False  # host is a bare IP literal -> reject
-    except ValueError:
-        return True   # not an IP -> it's a domain, keep
+    return bool(host)
 
 
 _WK_CACHE_TTL = int(os.environ.get("AGENT_TOOLS_WK_CACHE_TTL", "900"))
@@ -4282,10 +4260,10 @@ _SECRET_PARAM_RE = re.compile(
 def _remote_endpoint(url: Any) -> tuple[str, bool] | None:
     """Normalise a directory-supplied remote MCP URL.
 
-    Returns ``(endpoint, needs_key)`` or None. A placeholder in the query
-    string (``?key=<YOUR_KEY>``) means the endpoint is real but keyed: the
-    query is dropped and ``needs_key`` is set. A placeholder anywhere else
-    (host/path) means there is no fixed endpoint, so the row is skipped.
+    Returns ``(endpoint, needs_key)`` or None. A credential pasted into the URL
+    (a key in the query, or user:password@) is never republished: it is dropped
+    and ``needs_key`` is set. Whether the address is worth listing (local or
+    test names, placeholders, tunnels) is the intake review's call.
     """
     if not isinstance(url, str):
         return None
@@ -4294,25 +4272,15 @@ def _remote_endpoint(url: Any) -> tuple[str, bool] | None:
         return None
     try:
         p = urlparse(url)
+        host = (p.hostname or "").lower().rstrip(".")
+        has_userinfo = bool(p.username or p.password)
     except ValueError:
         return None
-    host = (p.hostname or "").lower().rstrip(".")
-    # Directory configs often carry dev leftovers (localhost:8000/mcp,
-    # my-box.local, intranet names): nothing a remote client can reach.
-    if (not host or "." not in host
-            or host.endswith((".localhost", ".local", ".internal", ".lan",
-                              ".home", ".example", ".test", ".invalid"))
-            or host in ("example.com", "example.org", "example.net")):
+    if not host:
         return None
-    head = f"{p.scheme}://{p.netloc}{p.path}"
-    if _PLACEHOLDER_RE.search(head):
-        return None
-    # Listings sometimes paste a working credential (?key=abc123) into the
-    # URL. Never republish it: drop the query and mark the endpoint keyed.
-    needs_key = bool(_PLACEHOLDER_RE.search(p.query or "")) or any(
+    head = f"{p.scheme}://{p.netloc.rsplit('@', 1)[-1]}{p.path}"
+    needs_key = has_userinfo or bool(_PLACEHOLDER_RE.search(p.query or "")) or any(
         _SECRET_PARAM_RE.search(k) for k, _v in parse_qsl(p.query or "", keep_blank_values=True))
-    if p.username or p.password:
-        return None
     endpoint = head if needs_key else url.split("#", 1)[0]
     if not _url_acceptable(endpoint):
         return None

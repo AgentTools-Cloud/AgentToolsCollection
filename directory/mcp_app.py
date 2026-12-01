@@ -879,9 +879,9 @@ async def register(
     """Self-register an x402 / MCP service in the agent-tools directory.
 
     Service owners and agents may submit new services here. Submissions
-    are auto-reviewed instantly by x402 verification (no human gate): if
-    the URL proves x402 payment support it is listed immediately and shows
-    up in `search`; otherwise it is rejected or retried automatically.
+    are auto-reviewed by x402 verification: if the URL proves x402 payment
+    support it is listed once the directory's review has checked it and then
+    shows up in `search`; otherwise it is rejected or retried automatically.
     Listing is FREE.
 
     Dedup: if a service with the same canonical origin (scheme://host)
@@ -1027,6 +1027,14 @@ async def register(
             "message": "Auto-review could not confirm x402 payment support for this URL.",
             "evidence": review.get("evidence"),
         }
+    if rstatus == "queued_for_review":
+        return {
+            "status": "queued_for_review",
+            "submission_id": sub_id,
+            "message": ("Verified x402 payment support. New listings go live after the directory's "
+                        "review has checked the endpoint; this one is queued for that review."),
+            "evidence": review.get("evidence"),
+        }
     return {
         "status": "pending",
         "submission_id": sub_id,
@@ -1057,10 +1065,9 @@ async def scan_mcp_safety(
         rule verdict. Every indexed server is re-scanned hourly, so you get a
         consistent, continuously-refreshed answer without re-probing.
       * **Not yet indexed** → we probe the endpoint live, statically scan its
-        advertised tools + metadata, and return the fresh verdict. It is ADDED
-        to the directory (so the next caller gets the stored verdict instantly)
-        only if it answered or you supplied metadata; documentation hosts such
-        as example.com / *.test / *.invalid are scanned but never listed.
+        advertised tools + metadata, and return the fresh verdict. If it
+        answered or you supplied metadata, it is also proposed for the
+        directory and listed once the directory's review approves it.
 
     Two dimensions are reported. `verdict` is authoritative and comes from
     deterministic static rules — pure pattern-matching over the *advertised*

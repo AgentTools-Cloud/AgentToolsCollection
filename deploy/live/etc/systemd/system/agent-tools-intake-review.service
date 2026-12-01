@@ -1,0 +1,16 @@
+[Unit]
+Description=agent-tools agent review of proposed listings before they are written (writes approved ones, takedown-lists refused ones, leaves unsettled ones for Notice)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/mcpserver
+EnvironmentFile=/opt/mcpserver/.env
+Environment="PYTHONPATH=/opt/mcpserver"
+# Runs during the crawl too: new listings wait for it, and its writes are one short transaction each.
+ExecStart=/opt/mcpserver/.venv/bin/python -m directory.jobs intake-review --limit 300 --workers 4
+# Mostly waiting on the network and the model; never take CPU or disk time from the site.
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+TimeoutStartSec=55min
+User=root

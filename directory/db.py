@@ -64,7 +64,37 @@ class MetadataValidationError(ValueError):
         """A deterministic metadata rejection, not a transient database failure."""
 
 
+class IntakeHeld(Exception):
+    """A new listing waits in intake_candidates for the pre-write agent review (2026-12-01)."""
+
+    def __init__(self, kind: str, candidate_id: int):
+        super().__init__("%s candidate %s awaits review" % (kind, candidate_id))
+        self.kind, self.candidate_id = kind, candidate_id
+
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS intake_candidates (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    address TEXT NOT NULL,
+    source TEXT,
+    source_id TEXT,
+    row_json TEXT NOT NULL,
+    sources_json TEXT,
+    state TEXT NOT NULL DEFAULT 'pending',
+    verdict TEXT,
+    reason TEXT,
+    listing_id INTEGER,
+    review_json TEXT,
+    tokens_in INTEGER,
+    tokens_out INTEGER,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 1,
+    reviewed_at INTEGER,
+    UNIQUE(kind, address)
+);
+CREATE INDEX IF NOT EXISTS idx_intake_candidates_state ON intake_candidates(state, kind, first_seen);
 CREATE TABLE IF NOT EXISTS ingestion_issues (
     kind TEXT NOT NULL,
     source TEXT NOT NULL,
@@ -1699,6 +1729,87 @@ def _ensure_unique_slug(conn, table: str, row: dict, identity: str) -> None:
     row["slug"] = candidate
 
 
+# ---------------------------------------------------------------- intake gate
+# 2026-12-01: a new listing, or a new address for an existing one, is written only once the
+# agent review approves it (directory/intake_gate.py). Until then it waits in
+# intake_candidates. What may be listed is the reviewer's call; nothing here judges it.
+INTAKE_TABLES = {"x402": "services", "mcp": "mcp_servers", "a2a": "a2a_agents"}
+INTAKE_ADDRESS = {"x402": "url", "mcp": "endpoint_url", "a2a": "endpoint_url"}
+INTAKE_UNREACHABLE_RECHECK = 7 * 86400  # an address that did not answer is looked at again when re-proposed
+
+
+def intake_gate_on(conn) -> bool:
+    return get_meta(conn, "intake_gate") == "on"
+
+
+def intake_address(kind: str, row: dict) -> str:
+    address = row.get(INTAKE_ADDRESS[kind]) or (row.get("card_url") if kind == "a2a" else None)
+    return _exact_endpoint(address or "") if address else ""
+
+
+def _intake_payload(row: dict, now: int) -> str:
+    stored = {k: v for k, v in row.items() if k not in ("updated_at", "last_seen")}
+    if stored.get("created_at") == now:
+        stored.pop("created_at")  # set when it is written, not when it was first proposed
+    return json.dumps(stored, ensure_ascii=False, default=str)
+
+
+def intake_hold(conn, kind: str, row: dict, now: int, src: tuple, listing_id: int | None = None):
+    """Keep a proposal for review. None: write it now (approved). An int: the listing it was
+    written under after the review moved it to another address. Otherwise raises IntakeHeld."""
+    address = intake_address(kind, row)
+    if not address:
+        return None  # nothing to review: catalog-only rows carry no address
+    cand = conn.execute("SELECT * FROM intake_candidates WHERE kind=? AND address=?",
+                        (kind, address)).fetchone()
+    source = [src[0], src[1], src[2]] if src and src[0] else None
+    if cand is None:
+        cur = conn.execute(
+            "INSERT INTO intake_candidates(kind,address,source,source_id,row_json,sources_json,state,"
+            "listing_id,first_seen,last_seen) VALUES(?,?,?,?,?,?,'pending',?,?,?)",
+            (kind, address, row.get("source"), row.get("source_id"), _intake_payload(row, now),
+             json.dumps([source] if source else []), listing_id, now, now))
+        raise IntakeHeld(kind, cur.lastrowid)
+    sources = json.loads(cand["sources_json"] or "[]")
+    if source and source not in sources:
+        sources.append(source)
+    if cand["state"] == "approved":
+        return None
+    if cand["state"] == "redirected" and cand["listing_id"]:
+        target = conn.execute("SELECT id FROM %s WHERE id=?" % INTAKE_TABLES[kind],
+                              (cand["listing_id"],)).fetchone()
+        if target is not None:
+            conn.execute("UPDATE intake_candidates SET last_seen=?,seen=seen+1,sources_json=? WHERE id=?",
+                         (now, json.dumps(sources[:50]), cand["id"]))
+            _record_source(conn, kind, int(target[0]), src)
+            return int(target[0])
+    reopen = cand["state"] in ("redirected", "rejected", "error") or (
+        cand["state"] == "unreachable" and now - int(cand["reviewed_at"] or 0) >= INTAKE_UNREACHABLE_RECHECK)
+    same_source = (cand["source"], cand["source_id"]) == (row.get("source"), row.get("source_id"))
+    conn.execute(
+        "UPDATE intake_candidates SET last_seen=?,seen=seen+1,sources_json=?,"
+        "row_json=CASE WHEN ? THEN ? ELSE row_json END,"
+        "state=CASE WHEN ? THEN 'pending' ELSE state END,listing_id=COALESCE(?,listing_id) WHERE id=?",
+        (now, json.dumps(sources[:50]), same_source, _intake_payload(row, now), reopen, listing_id,
+         cand["id"]))
+    raise IntakeHeld(kind, int(cand["id"]))
+
+
+def _intake_address_change(conn, kind: str, existing, row: dict, now: int, src: tuple) -> None:
+    """A source moved an existing listing to a new address: keep the stored one until the
+    review approves the move."""
+    col = INTAKE_ADDRESS[kind]
+    new, old = row.get(col) or "", existing[col] or ""
+    if not new or new == old:
+        return
+    try:
+        landed = intake_hold(conn, kind, dict(row), now, src, listing_id=int(existing["id"]))
+    except IntakeHeld:
+        landed = -1
+    if landed is not None:  # waiting, or the review already sent this address elsewhere
+        row[col] = existing[col]
+
+
 def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
     """Insert/update an x402 service. Dedup on (source, source_id) then slug.
 
@@ -1706,6 +1817,7 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
     corrected to the one already holding this endpoint. Read anything you
     still need as a Python value before calling, or pass a copy.
     """
+    approved = bool(row.pop("_intake_approved", False))
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
     _plain_row_text(row)
     assert_listing_not_retired(conn, "x402", row)
@@ -1796,6 +1908,10 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
     ]
 
     if existing is None:
+        if not approved and intake_gate_on(conn):
+            landed = intake_hold(conn, "x402", row, now, _src)
+            if landed is not None:
+                return False, landed
         _ensure_unique_slug(
             conn, "services", row,
             "%s\0%s" % (row.get("source"), row.get("source_id")),
@@ -1843,6 +1959,8 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
         _keep_live_quote(row, existing)
         _restore_owner_edits(row, existing)
         _keep_owned_slug(cur, "services", row, existing)
+        if not approved and intake_gate_on(conn):
+            _intake_address_change(conn, "x402", existing, row, now, _src)
         set_clause = ",".join(f"{c}=?" for c in cols if c != "created_at")
         params = [row.get(c) for c in cols if c != "created_at"]
         params.append(existing["id"])
@@ -3061,10 +3179,12 @@ def _url_in_live_use(conn, kind: str, url: str) -> bool:
     return any(_canonical_endpoint(value or "") == url for row in rows for value in row)
 
 
-def get_retired_listing(conn, kind: str, slug: str):
+def get_retired_listing(conn, kind: str, slug: str, public: bool = False):
+    # public: leave out proposals the intake review refused; they never had a page.
     row = conn.execute(
         "SELECT * FROM retired_listings WHERE status='active' AND kind=? "
-        "AND lower(slug)=lower(?) ORDER BY retired_at DESC LIMIT 1",
+        "AND lower(slug)=lower(?)" + (" AND retired_by<>'agent:intake'" if public else "")
+        + " ORDER BY retired_at DESC LIMIT 1",
         (kind, slug)).fetchone()
     if row is None:
         return None
@@ -3964,7 +4084,7 @@ def find_pending_submission(conn, url: str) -> dict | None:
         return None
     rows = conn.execute(
         "SELECT id, payload, created_at FROM submissions "
-        "WHERE status = 'pending' ORDER BY id DESC"
+        "WHERE status IN ('pending', 'queued') ORDER BY id DESC"
     ).fetchall()
     for row in rows:
         try:
@@ -4136,6 +4256,7 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     Rewrites `row` in place, including `slug`; routes.py relies on reading
     the corrected slug back. Pass a copy if you need the original.
     """
+    approved = bool(row.pop("_intake_approved", False))
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
     _plain_row_text(row)
     assert_not_privacy_suppressed(conn, "a2a", row)
@@ -4203,6 +4324,10 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     existing = existing or endpoint_existing
 
     if existing is None:
+        if not approved and intake_gate_on(conn):
+            landed = intake_hold(conn, "a2a", row, now, _src)
+            if landed is not None:
+                return False, landed
         _ensure_unique_slug(
             conn, "a2a_agents", row,
             "%s\0%s" % (row.get("source"), row.get("source_id")),
@@ -4249,6 +4374,8 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
         old, new = existing[field] or "", row.get(field) or ""
         if old and new and old != new and old.rstrip("/") == new.rstrip("/") and existing["health"] == "ok":
             row[field] = old
+    if not approved and intake_gate_on(conn):
+        _intake_address_change(conn, "a2a", existing, row, now, _src)
     _restore_owner_edits(row, existing)
     _keep_owned_slug(cur, "a2a_agents", row, existing)
     if (len(source_identity_rows) == 1 and existing["source"] == row.get("source")
@@ -4595,6 +4722,7 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
     Rewrites `row` in place, including `slug`; routes.py relies on reading
     the corrected slug back. Pass a copy if you need the original.
     """
+    approved = bool(row.pop("_intake_approved", False))
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
     _plain_row_text(row)
     assert_not_privacy_suppressed(conn, "mcp", row)
@@ -4661,6 +4789,10 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
     existing = source_existing or endpoint_existing
 
     if existing is None:
+        if not approved and intake_gate_on(conn):
+            landed = intake_hold(conn, "mcp", row, now, _src)
+            if landed is not None:
+                return False, landed
         _ensure_unique_slug(
             conn, "mcp_servers", row,
             "%s\0%s" % (row.get("source"), row.get("source_id")),
@@ -4722,6 +4854,9 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
             and _old_ep.rstrip("/") == _new_ep.rstrip("/")
             and existing["health"] == "ok"):
         row["endpoint_url"] = _old_ep
+    if not approved and intake_gate_on(conn):
+        _intake_address_change(conn, "mcp", existing, row, now, _src)
+        row["kind"] = "callable" if (row.get("endpoint_url") or "").strip() else "catalog"
     cols = [c for c in _MCP_COLS if c != "created_at"]
     if row.get("slug") is None:
         cols = [c for c in cols if c != "slug"]

@@ -266,7 +266,7 @@ def _retired_response(request: Request, kind: str, slug: str):
     if suppressed is not None:
         return suppressed
     with _conn() as conn:
-        retired = db.get_retired_listing(conn, kind, slug)
+        retired = db.get_retired_listing(conn, kind, slug, public=True)
         if retired:
             retired["replacement"] = directory_auth.owner_lifecycle.replacement(conn, kind, retired)
     if retired is None:
@@ -1144,7 +1144,7 @@ def api_service(slug: str):
         if suppressed is not None:
             return suppressed
         with _conn() as c:
-            retired = db.get_retired_listing(c, "x402", slug)
+            retired = db.get_retired_listing(c, "x402", slug, public=True)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
                 "status": "retired", "slug": slug, "reason": retired["reason"],
@@ -1297,7 +1297,7 @@ def api_a2a_agent(slug: str):
         if suppressed is not None:
             return suppressed
         with _conn() as c:
-            retired = db.get_retired_listing(c, "a2a", slug)
+            retired = db.get_retired_listing(c, "a2a", slug, public=True)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
                 "status": "retired", "slug": slug, "reason": retired["reason"],
@@ -1429,7 +1429,7 @@ def api_mcp_server(slug: str):
         row = db.get_by_slug(c, slug)
     if not row or not (row.get("mcp_url") or "").strip():
         with _conn() as c:
-            retired = db.get_retired_listing(c, "mcp", slug)
+            retired = db.get_retired_listing(c, "mcp", slug, public=True)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
                 "status": "retired", "slug": slug, "reason": retired["reason"],
@@ -1624,12 +1624,12 @@ def _existing_submission_response(existing, pending):
     return None
 
 
+INTAKE_QUEUED_MESSAGE = ("Received. New listings go live after the directory's review has checked "
+                         "the endpoint; this one is queued for that review.")
+
+
 async def _require_public_url(url: str) -> None:
-    if directory_public_http.static_block_reason(url):
-        raise _unsafe_url_error("URL points at a local, private or test-callback host")
-    if directory_crawlers.is_rejected_tunnel_host(url):
-        raise HTTPException(422, {"error": "temporary_tunnel",
-                                  "message": directory_crawlers.TEMPORARY_TUNNEL_MESSAGE})
+    # Only whether our checks may send requests there; what to list is the intake review's call.
     try:
         await run_in_threadpool(directory_public_http.validate_url, url)
     except directory_public_http.UnsafeURL as exc:
@@ -1747,6 +1747,13 @@ async def api_submit(request: Request, payload: SubmissionPayload):
             "error": "owner_verified",
             "message": "A verified owner controls this endpoint.",
             "submission_id": sub_id,
+        })
+    if rstatus == "queued_for_review":
+        return JSONResponse(status_code=202, content={
+            "status": "queued_for_review",
+            "submission_id": sub_id,
+            "message": INTAKE_QUEUED_MESSAGE,
+            "evidence": review.get("evidence"),
         })
     if rstatus == "rate_limited":
         retry = int(review.get("retry_after_seconds") or 86400)
@@ -2379,7 +2386,10 @@ async def api_submit_mcp(request: Request, payload: McpSubmissionPayload):
         locked = db.find_owner_locked_listing(conn, "mcp", endpoint, slug)
         if locked:
             raise _owner_locked("mcp", locked)
-        created, server_id = db.upsert_mcp_server(conn, row)
+        try:
+            created, server_id = db.upsert_mcp_server(conn, row)
+        except db.IntakeHeld as held:
+            return "held", {}, held.candidate_id
         stored = conn.execute(
             "SELECT endpoint_url FROM mcp_servers WHERE id=?", (server_id,)
         ).fetchone()
@@ -2421,6 +2431,16 @@ async def api_submit_mcp(request: Request, payload: McpSubmissionPayload):
         raise _privacy_submission_error("mcp") from exc
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
+    if created == "held":
+        await run_in_threadpool(
+            directory_mailer.send_admin_notification,
+            "MCP submission", name, "pending",
+            [("Endpoint", endpoint),
+             ("Contact", (payload.contact or "").strip() or "—"),
+             ("Intake review", f"#{server_id}")])
+        return JSONResponse(status_code=202, content={
+            "status": "queued_for_review", "health": probe.get("status"),
+            "message": INTAKE_QUEUED_MESSAGE})
     # The same check the daily run does (tools, conformance, protocol version,
     # OAuth discovery), so the listing is complete from the start.
     try:
@@ -2506,7 +2526,10 @@ async def api_submit_a2a(request: Request, payload: A2ASubmissionPayload):
             conn, "a2a", card_url, row["slug"], row.get("endpoint_url"))
         if locked:
             raise _owner_locked("a2a", locked)
-        created, agent_id = db.upsert_a2a_agent(conn, row)
+        try:
+            created, agent_id = db.upsert_a2a_agent(conn, row)
+        except db.IntakeHeld:
+            return "held", {}
         stored = conn.execute(
             "SELECT endpoint_url,card_url FROM a2a_agents WHERE id=?",
             (agent_id,),
@@ -2555,6 +2578,16 @@ async def api_submit_a2a(request: Request, payload: A2ASubmissionPayload):
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
     slug = row["slug"]
+    if created == "held":
+        await run_in_threadpool(
+            directory_mailer.send_admin_notification,
+            "A2A submission", row.get("name") or slug, "pending",
+            [("Card URL", card_url),
+             ("Endpoint", row.get("endpoint_url") or "—"),
+             ("Contact", (payload.contact or "").strip() or "—")])
+        return JSONResponse(status_code=202, content={
+            "status": "queued_for_review", "name": row.get("name"),
+            "message": INTAKE_QUEUED_MESSAGE})
     await run_in_threadpool(
         directory_mailer.send_admin_notification,
         "A2A submission", row.get("name") or slug, "listed" if created else "updated",

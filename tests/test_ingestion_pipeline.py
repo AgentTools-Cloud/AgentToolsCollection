@@ -107,14 +107,13 @@ class EndpointValidationTests(OfflineTestCase):
             ingestion.validate_endpoint(value)
         self.assertEqual(str(caught.exception), reason)
 
-    def test_rejects_url_templates(self):
-        for endpoint in (
-            "https://api.example/{tenant}/mcp",
-            "https://${HOST}.example/mcp",
-            "https://api.example/mcp?key={API_KEY}",
-        ):
+    def test_url_templates_go_to_the_review(self):
+        # 2026-12-01: placeholders are the intake review's call; only a host that is not a
+        # DNS name is invalid as data.
+        for endpoint in ("https://api.example/{tenant}/mcp", "https://api.example/mcp?key={API_KEY}"):
             with self.subTest(endpoint=endpoint):
-                self.assert_rejected(endpoint, "needs_configuration:url_template")
+                self.assertIsNone(ingestion.validate_endpoint(endpoint))
+        self.assert_rejected("https://${HOST}.example/mcp", "invalid_http_authority")
 
     def test_rejects_underscore_authorities(self):
         for host in ("bad_host.example", "api.bad_domain.example"):
@@ -143,14 +142,15 @@ class EndpointValidationTests(OfflineTestCase):
             with self.subTest(endpoint=endpoint):
                 self.assert_rejected(endpoint, "requires_absolute_http_endpoint")
 
-    def test_rejects_missing_values_credentials_fragments_and_invalid_ports(self):
+    def test_rejects_missing_values_and_invalid_ports_strips_credentials_fragments(self):
         for value in (None, "", "  ", 42, {}, []):
             with self.subTest(value=value):
                 self.assert_rejected(value, "missing_endpoint")
         for endpoint in ("https://user:pass@api.example/mcp",
                          "https://api.example/mcp#fragment"):
             with self.subTest(endpoint=endpoint):
-                self.assert_rejected(endpoint, "endpoint_credentials_or_fragment")
+                self.assertIsNone(ingestion.validate_endpoint(endpoint))
+                self.assertEqual(db._exact_endpoint(endpoint), "https://api.example/mcp")
         for endpoint in ("https://api.example:bad/mcp", "https://api.example:65536/mcp"):
             with self.subTest(endpoint=endpoint):
                 self.assert_rejected(endpoint, "invalid_http_authority")
@@ -336,7 +336,7 @@ class IngestionBatchTests(TemporaryDatabaseTestCase):
             with self.subTest(kind=kind):
                 rows = [_row(kind, f"{kind}-{label}") for label in ("first", "secretbad", "last")]
                 key = "url" if kind == "x402" else "endpoint_url"
-                rows[1][key] = "https://private-fixture.example/{TENANT}?token=private-token"
+                rows[1][key] = "https://private_fixture.example/{TENANT}?token=private-token"
                 rows[1]["description"] = "Private fixture 文本"
                 rows[1]["headers"] = {"Authorization": "Bearer private-credential"}
                 original = deepcopy(rows)
@@ -348,7 +348,7 @@ class IngestionBatchTests(TemporaryDatabaseTestCase):
                                  [rows[0]["slug"], rows[2]["slug"]])
                 self.assert_no_listing_artifacts(kind, rows[1])
                 issue = next(r for r in self.issues() if r["kind"] == kind)
-                self.assert_issue(issue, kind, "fixture", rows[1], "needs_configuration:url_template")
+                self.assert_issue(issue, kind, "fixture", rows[1], "invalid_http_authority")
                 self.assertEqual((issue["first_seen"], issue["last_seen"], issue["occurrences"]),
                                  (100, 100, 1))
                 self.assertIsNone(issue["resolved_at"])
@@ -369,7 +369,7 @@ class IngestionBatchTests(TemporaryDatabaseTestCase):
         self.assertIsNone(issue["resolved_at"])
 
     def test_fixed_identity_resolves_all_versions_and_reappearance_reopens(self):
-        bad = _row("mcp", "fix-private", "https://api.example/{TENANT}")
+        bad = _row("mcp", "fix-private", "https://api_bad.example/{TENANT}")
         changed = dict(bad, description="A different private payload")
         with patch.object(ingestion.time, "time", return_value=100):
             self.ingest("mcp", [bad, changed])
@@ -490,7 +490,7 @@ class IngestionJobTests(TemporaryDatabaseTestCase):
 
     def test_lock_retry_uses_deepcopies_and_only_counts_committed_rows_and_audit(self):
         rows = [_row("a2a", label) for label in ("retry-first", "retry-bad", "retry-last")]
-        rows[1]["endpoint_url"] = "https://api.example/{TENANT}"
+        rows[1]["endpoint_url"] = "https://api_bad.example/{TENANT}"
         original = deepcopy(rows)
         seen = []
         locked = False
@@ -527,7 +527,7 @@ class IngestionJobTests(TemporaryDatabaseTestCase):
         self.assert_no_listing_artifacts("a2a", rows[1])
 
     def test_exhausted_lock_retry_rolls_back_all_sql_and_rejection_audit(self):
-        rows = [_row("mcp", "retry-template", "https://api.example/{TENANT}"),
+        rows = [_row("mcp", "retry-template", "https://api_bad.example/{TENANT}"),
                 _row("mcp", "always-locked")]
         calls = []
 
@@ -610,7 +610,7 @@ class IngestionJobTests(TemporaryDatabaseTestCase):
         self.set_watermark(old)
         good = _row("mcp", "registry-good", source="mcp-registry",
                     _updated_at="2026-10-12T00:00:02Z")
-        bad = _row("mcp", "registry-private-template", "https://api.example/{SECRET}",
+        bad = _row("mcp", "registry-private-template", "https://api_bad.example/{SECRET}",
                    source="mcp-registry", _updated_at=new)
         rows = [good, bad]
         original = deepcopy(rows)
@@ -631,7 +631,7 @@ class IngestionJobTests(TemporaryDatabaseTestCase):
         self.assertEqual(len(audited_before_advance), 1)
         self.assertEqual(len(audited_before_advance[0]), 1)
         self.assert_issue(self.issues()[0], "mcp", "mcp-registry", bad,
-                          "needs_configuration:url_template")
+                          "invalid_http_authority")
         run = self.latest_registry_run()
         self.assertEqual((run["status"], run["added"], run["updated"], run["errors"]),
                          ("ok", 1, 0, None))

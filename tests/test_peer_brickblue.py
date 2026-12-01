@@ -41,7 +41,7 @@ class BrickBlueParserTests(unittest.TestCase):
         recs, _ = peers.brickblue_page(_page([rec]))
         self.assertEqual(recs[0]["name"], "one\u2028two")
 
-    def test_split_keeps_live_https_unkeyed_and_drops_measurements(self):
+    def test_split_keeps_live_unkeyed_and_drops_measurements(self):
         recs = [
             _mcp("a1", "https://a-demo.io/mcp"),
             _mcp("a2", "https://b-demo.io/sse", transport="http-sse"),
@@ -55,7 +55,8 @@ class BrickBlueParserTests(unittest.TestCase):
         mcp, leads = peers.brickblue_split(recs)
         self.assertEqual([(m["endpoint_url"], m["transport"]) for m in mcp],
                          [("https://a-demo.io/mcp", "streamable-http"),
-                          ("https://b-demo.io/sse", "sse")])
+                          ("https://b-demo.io/sse", "sse"),
+                          ("http://d-demo.io/mcp", "streamable-http")])  # plain http: the review's call
         self.assertEqual(leads, [{"card_url": "https://agent-demo.io", "source_id": "g1",
                                   "source_url": "https://brick.blue/agent/g1"}])
         self.assertNotIn("uptime", mcp[0])

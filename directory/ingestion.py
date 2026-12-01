@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import idna
 
-from . import db, public_http
+from . import db
 
 log = logging.getLogger(__name__)
 
@@ -62,18 +62,16 @@ def resolve_issue(conn, kind, source, row):
 
 
 def validate_endpoint(value):
+    """Only whether the value is an address at all. Whether to list it is the intake
+    review's call (directory/intake_gate.py, 2026-12-01)."""
     if not isinstance(value, str) or not value.strip():
         raise db.MetadataValidationError('missing_endpoint')
-    if any(ch in value for ch in '{}'):
-        raise db.MetadataValidationError('needs_configuration:url_template')
     if any(ch.isspace() for ch in value):
         raise db.MetadataValidationError('endpoint_contains_whitespace')
     try:
         parsed = urlsplit(value)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
             raise db.MetadataValidationError('requires_absolute_http_endpoint')
-        if parsed.username or parsed.password or parsed.fragment:
-            raise db.MetadataValidationError('endpoint_credentials_or_fragment')
         if any(len(label.encode('utf-8')) > 63 for label in parsed.hostname.split('.')):
             raise db.MetadataValidationError('hostname_label_too_long')
         idna.encode(parsed.hostname.rstrip('.'), uts46=True)
@@ -84,15 +82,6 @@ def validate_endpoint(value):
         raise db.MetadataValidationError('invalid_http_authority') from None
     if not db._exact_endpoint(value):
         raise db.MetadataValidationError('invalid_endpoint')
-    blocked = public_http.static_block_reason(value)
-    if blocked:
-        raise db.MetadataValidationError(blocked)
-    # 2026-12-01: listings are host names; our checks never reach a bare IP (submissions already refuse one).
-    if public_http.ip_literal(parsed.hostname) is not None:
-        raise db.MetadataValidationError('ip_address_endpoint')
-    from .crawlers import is_rejected_tunnel_host
-    if is_rejected_tunnel_host(value):
-        raise db.MetadataValidationError('temporary_tunnel')
 
 
 def _capture_claim_invite(conn, kind, source, listing_id, original):
@@ -141,6 +130,9 @@ def ingest_batch(conn, kind, source, rows, upsert):
             result['added' if created else 'updated'] += 1
             if row.get('_stale_warning_count'):
                 result['warnings'] = result.get('warnings', 0) + row['_stale_warning_count']
+        except db.IntakeHeld:
+            # Kept in intake_candidates (committed with this savepoint) until the review decides.
+            result['held'] = result.get('held', 0) + 1
         except db.RetiredListingError:
             conn.execute('ROLLBACK TO ingest_row')
             result['rejected'] += 1

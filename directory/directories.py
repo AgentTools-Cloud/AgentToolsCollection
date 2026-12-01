@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .crawlers import (UA, TIMEOUT, EPHEMERAL_SUFFIXES, PartialCrawl, _host_slug,
+from .crawlers import (UA, TIMEOUT, PartialCrawl, _host_slug,
                        _url_acceptable, network_to_chain, _db_resources_text)
 
 log = logging.getLogger("directory.directories")
@@ -33,7 +33,7 @@ def _origin(url: str) -> str | None:
     except ValueError:
         return None
     host = (p.hostname or "").lower()
-    if p.scheme not in ("http", "https") or not host or host.endswith(EPHEMERAL_SUFFIXES):
+    if p.scheme not in ("http", "https") or not host:
         return None
     origin = f"https://{p.netloc.lower()}"
     return origin if _url_acceptable(origin) else None
