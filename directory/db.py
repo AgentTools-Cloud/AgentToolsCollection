@@ -1485,6 +1485,35 @@ def listing_sources(conn: sqlite3.Connection, kind: str, listing_id: int) -> lis
             for r in rows]
 
 
+# Our own intake channels and bookkeeping markers: not places where an entry is listed.
+_NOT_LISTING_LOCATIONS = frozenset({"submission", "manual", "manual-seed", "owner-migration", "safety-scan",
+                                    "mcp-keepalive", "official-remote", "a2a", "mcp", "x402"})
+_LISTING_NAMES = {"wellknown": "wellknown.network"}
+
+
+def known_listings(conn: sqlite3.Connection, kind: str, listing_id: int) -> list:
+    """Directories and registries where this entry has been seen listed, oldest first (never a full list)."""
+    from .stats import _SOURCE_LINKS
+    out = []
+    for s in listing_sources(conn, kind, listing_id):
+        if s["source"] in _NOT_LISTING_LOCATIONS:
+            continue
+        directory = s["source"].removesuffix("-paid")
+        url = s["source_url"] or ""
+        out.append({"directory": directory,
+                    "name": _LISTING_NAMES.get(directory) or _SOURCE_LINKS.get(directory, (directory,))[0],
+                    "url": url if url.lower().startswith(("https://", "http://")) else None,
+                    "first_seen": s["first_seen"], "last_seen": s["last_seen"]})
+    return out
+
+
+def attach_known_listings(conn: sqlite3.Connection, kind: str, rows: list) -> list:
+    for row in rows:
+        if isinstance(row, dict) and row.get("id"):
+            row["known_listings"] = known_listings(conn, kind, int(row["id"]))
+    return rows
+
+
 def _as_int(value):
     """int(value) or None -- upstream sends counts as str, float and None."""
     try:
@@ -2223,6 +2252,7 @@ def get_by_slug(conn, slug):
     if not row:
         return None
     out = row_to_dict(row)
+    out["known_listings"] = known_listings(conn, "x402", int(out["id"]))
     _attach_readiness(conn, "x402", out)
     _attach_peer(conn, "x402", out)
     _attach_measured(conn, "x402", out)
@@ -4249,6 +4279,7 @@ def get_a2a_by_slug(conn, slug):
     if not row:
         return None
     out = a2a_row_to_dict(row)
+    out["known_listings"] = known_listings(conn, "a2a", int(out["id"]))
     _attach_peer(conn, "a2a", out)
     _attach_measured(conn, "a2a", out)
     _attach_popularity(conn, "a2a", out)
@@ -4835,6 +4866,7 @@ def get_mcp_by_slug(conn, slug):
     if not row:
         return None
     out = mcp_row_to_dict(row)
+    out["known_listings"] = known_listings(conn, "mcp", int(out["id"]))
     if not _is_code_only(out):
         _attach_readiness(conn, "mcp", out)
         _attach_peer(conn, "mcp", out)

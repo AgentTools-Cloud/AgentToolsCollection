@@ -52,6 +52,7 @@ TEMPLATES.env.globals["may_edit_listing"] = _may_edit_listing
 TEMPLATES.env.globals["url_host"] = lambda u: db._host_and_path(u or "")[0]
 TEMPLATES.env.filters["ymd"] = lambda ts: (
     time.strftime("%Y-%m-%d", time.gmtime(int(ts))) if ts else "")
+TEMPLATES.env.globals["now_ts"] = time.time
 
 router = APIRouter()
 
@@ -1106,6 +1107,7 @@ def api_search(
                              region=region, health=health, sort=sort,
                              limit=limit, offset=offset, declared=declared,
                              declared_method=declared_method)
+        db.attach_known_listings(c, "x402", services)
         exact_name_groups = directory_resources.exact_name_groups(
             c, q, (item.get("name") for item in services))
     if not offset:
@@ -1471,6 +1473,7 @@ def api_export(
     """
     with _conn() as c:
         rows = db.export_listings(c, kind, after_id=after_id, limit=limit)
+        db.attach_known_listings(c, kind, rows)
     items: list[dict] = []
     for row in rows:
         if kind == "a2a":
@@ -1484,6 +1487,7 @@ def api_export(
             if item.get("slug"):
                 item["service_card_url"] = f"/api/v1/services/{item['slug']}"
         item["id"] = row["id"]
+        item["known_listings"] = row["known_listings"]
         items.append(item)
     return {
         "kind": kind,
@@ -2640,7 +2644,7 @@ def well_known():
                 "method": "GET",
                 "url": "https://agent-tools.cloud/api/v1/export",
                 "query": ["kind", "after_id", "limit"],
-                "returns": "keyset-paginated bulk catalogue rows",
+                "returns": "keyset-paginated bulk catalogue rows with each entry's known listings",
             },
             "ask": {
                 "method": "POST",
