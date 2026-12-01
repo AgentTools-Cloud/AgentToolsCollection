@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import unittest
 from unittest.mock import patch
 
 from directory import agent_review, db, notices
@@ -98,6 +99,31 @@ class AgentReviewTests(TemporaryDatabaseTestCase):
         result, _ = self.run_with(RuntimeError("HTTP 400"))
         self.assertEqual((result["errors"], self.query("SELECT * FROM agent_reviews")), (1, []))
 
+    def test_message_only_agent_reaches_the_reviewers_with_its_message_reply(self):
+        card = dict(CARD, additionalInterfaces=[{"url": "https://agent-a.example/other", "transport": "JSONRPC"}])
+
+        def message_only(method, url, **kw):
+            out = {"url": url, "http": 200, "ct": "application/json"}
+            if method == "GET" and url.endswith("agent-card.json"):
+                return out, json.dumps(card)
+            body = kw.get("json") or {}
+            if method == "POST" and body.get("method") == "message/send":
+                return out, json.dumps({"jsonrpc": "2.0", "id": 1,
+                                        "error": {"code": -32602, "message": "message is required"}})
+            if method == "POST":
+                return out, json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}})
+            return dict(out, http=404, ct="text/html"), "<html>not found</html>"
+
+        self.enterContext(patch.object(agent_review, "_request", side_effect=message_only))
+        result, chat = self.run_with(
+            reply({"verdict": "a2a", "confidence": "high", "reason": "ok"}),
+            reply({"verdict": "a2a", "confidence": "high", "agree": True, "reason": "ok"}))
+        self.assertEqual(result["keep"], 1)
+        replies = json.loads(self.query("SELECT evidence_json FROM agent_reviews")[0]["evidence_json"])["replies"]
+        self.assertIn("POST JSON-RPC message/send with empty params", [r.get("request") for r in replies.values()])
+        self.assertFalse([k for k in replies if k.startswith("A")])  # the answer at the registered address settles it
+        self.assertIn("implement only message/send", chat.call_args_list[0].args[0][0]["content"])
+
     def test_decide_maps_verdicts(self):
         row = {"owner_verified": None, "owner_edited": None}
         self.assertEqual(agent_review.decide({"verdict": "not_a2a", "confidence": "high"}, None, row, False), "retire")
@@ -191,3 +217,102 @@ class McpX402ReviewTests(TemporaryDatabaseTestCase):
         self.assertEqual(json.loads(row["trace_json"])[0]["result"]["status"], "rejected")
         self.assertEqual([(r["kind"], r["listing_id"]) for r in self.query("SELECT * FROM listing_reviews")],
                          [("x402", self.free)])
+
+
+def rpc_error(code, message):
+    return {"error": {"code": code, "message": message}}
+
+
+class FakeAgent:
+    """One address: JSON-RPC replies by method (None: not a JSON-RPC server), REST replies by path suffix."""
+
+    def __init__(self, rpc=None, rest=None, dead=False):
+        self.rpc, self.rest, self.dead, self.sent = rpc, rest or {}, dead, []
+
+    def __call__(self, method, url, **kw):
+        body = kw.get("json")
+        rpc_call = method == "POST" and isinstance(body, dict) and "jsonrpc" in body
+        self.sent.append(body["method"] if rpc_call else "%s %s" % (method, url.rsplit("/", 1)[-1]))
+        out = {"url": url}
+        if self.dead:
+            out.update(err="ConnectError", dead=True)
+            return out, None
+        if rpc_call and self.rpc is not None:
+            http, payload = self.rpc.get(body["method"], (200, rpc_error(-32601, "Method not found")))
+            if isinstance(payload, str):
+                return dict(out, http=http, ct="text/plain"), payload
+            return dict(out, http=http, ct="application/json"), json.dumps({"jsonrpc": "2.0", "id": 1, **payload})
+        for suffix, (http, ct, text) in self.rest.items():
+            if method == "POST" and url.endswith(suffix):
+                return dict(out, http=http, ct=ct), text
+        return dict(out, http=404, ct="text/html"), "<html>not found</html>"
+
+
+class MessageProbeTests(unittest.TestCase):
+    """The empty message probe for agents that implement only message/send or SendMessage."""
+
+    def probe(self, rpc=None, rest=None, rest_hint=False, dead=False):
+        agent = FakeAgent(rpc, rest, dead)
+        with patch.object(agent_review, "_request", side_effect=agent):
+            res = agent_review.probe_address("https://agent.example/a2a", "t1", rest_hint, with_mcp=False)
+        return res["probes"], agent.sent
+
+    def test_agent_with_only_message_send(self):
+        probes, sent = self.probe({"message/send": (200, rpc_error(-32602, "message is required"))})
+        self.assertTrue(agent_review.answers_a2a(probes))
+        self.assertEqual(sent, ["tasks/get", "GetTask", "message/send", agent_review.CONTROL_METHOD])
+        requests = [agent_review.probe_view(p)["request"] for p in probes]
+        self.assertEqual(requests[2:], ["POST JSON-RPC message/send with empty params",
+                                        "POST JSON-RPC unknown method with empty params (control)"])
+
+    def test_agent_with_only_send_message(self):
+        probes, sent = self.probe({"SendMessage": (200, rpc_error(-32602, "params.message needs messageId"))})
+        self.assertTrue(agent_review.answers_a2a(probes))
+        self.assertEqual(sent[2:], ["message/send", "SendMessage", agent_review.CONTROL_METHOD])
+
+    def test_a_task_or_message_back_counts_without_a_control(self):
+        for method, result in (("message/send", {"kind": "message", "messageId": "m1", "role": "agent", "parts": []}),
+                               ("message/send", {"taskId": "t", "status": {"state": "completed"}, "artifacts": []}),
+                               ("SendMessage", {"message": {"messageId": "m2", "role": "ROLE_AGENT"}})):
+            probes, sent = self.probe({method: (200, {"result": result})})
+            self.assertTrue(agent_review.answers_a2a(probes), result)
+            self.assertNotIn(agent_review.CONTROL_METHOD, sent)
+            self.assertTrue(agent_review.probe_view(probes[-1]).get("reply_is_a2a_task_or_message"))
+        probes, _ = self.probe({"message/send": (200, {"result": {"status": "success", "message": "heartbeat ok"}})})
+        self.assertFalse(agent_review.answers_a2a(probes))
+
+    def test_a_server_that_rejects_every_method_alike_is_not_a2a(self):
+        control = agent_review.CONTROL_METHOD
+        for message, other in (
+                (rpc_error(-32602, "Invalid params"), rpc_error(-32602, "Invalid params")),
+                (rpc_error(-32004, "unknown method 'message/send'"), rpc_error(-32004, "unknown method '%s'" % control)),
+                (rpc_error(-32600, "message/send is not allowed here"),
+                 rpc_error(-32600, "%s is not allowed here" % control))):
+            probes, sent = self.probe({"message/send": (200, message), control: (200, other)})
+            self.assertFalse(agent_review.answers_a2a(probes), message)
+
+    def test_credentials_are_not_message_evidence(self):
+        probes, sent = self.probe({"message/send": (401, "Unauthorized")})
+        self.assertFalse(agent_review.answers_a2a(probes))
+        self.assertEqual(sent[-1], "message/send")
+        probes, _ = self.probe({"message/send": (200, rpc_error(-32052, "Validation error - api_key is required"))})
+        self.assertFalse(agent_review.answers_a2a(probes))
+
+    def test_rest_address_rejecting_the_empty_message_as_a2a(self):
+        a2a = {"/message:send": (400, "application/a2a+json", '{"error": {"code": 400, "message": "message missing"}}')}
+        probes, sent = self.probe(rest=a2a, rest_hint=True)
+        self.assertTrue(agent_review.answers_a2a(probes))
+        self.assertIn("POST <address>/message:send with an empty body",
+                      [agent_review.probe_view(p).get("request") for p in probes])
+        generic = {"/message:send": (400, "application/json", '{"error": "bad request"}')}
+        probes, _ = self.probe(rest=generic, rest_hint=True)
+        self.assertFalse(agent_review.answers_a2a(probes))
+
+    def test_task_lookup_answers_first_and_unreachable_gets_nothing_more(self):
+        probes, sent = self.probe({"tasks/get": (200, rpc_error(-32001, "Task not found"))})
+        self.assertEqual(sent, ["tasks/get"])
+        self.assertTrue(agent_review.answers_a2a(probes))
+        probes, sent = self.probe(dead=True)
+        self.assertEqual(sent, ["tasks/get"])
+        self.assertFalse(agent_review.answers_a2a(probes))
+

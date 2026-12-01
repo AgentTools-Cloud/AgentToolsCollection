@@ -788,7 +788,9 @@ def bot_page(request: Request):
         (crawlers.UA, "Discovery and daily checks: reads public directories and "
          "/.well-known files, opens MCP endpoints (initialize, tools/list) and "
          "sends x402 endpoints an unpaid request that should answer HTTP 402."),
-        (a2a.UA, "Reads A2A agent cards and checks the endpoint they declare."),
+        (a2a.UA, "Reads A2A agent cards and checks the endpoint they declare: a task lookup for a "
+         "random task id and, when that gets no A2A answer, an empty message/send (or SendMessage) "
+         "that carries no message, which an A2A agent rejects as invalid without doing any work."),
         (ownership.UA, "Reads the verification token an owner publishes while "
          "claiming a listing (see /docs/claim)."),
         (claim_invites.CONTACT_UA, "Reads a listed service's public contact page "
