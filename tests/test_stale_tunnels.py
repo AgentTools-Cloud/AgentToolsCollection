@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tunnel hosts are accepted on submit and retired after 7 days without a successful check."""
+"""Tunnel listings come off the directory after 7 days without a successful check. They are kept
+as unreachable queue records (no takedown), looked at again if proposed after a week."""
 import asyncio
 import os
 import sqlite3
@@ -97,9 +98,15 @@ for kind, slug, _, _, _, _, expect in fixtures:
 
 jobs.cmd_retire_stale_tunnels(days=7)
 with db.writer() as conn:
-    for kind, slug, _, _, _, _, expect in fixtures:
-        retired = db.get_retired_listing(conn, kind, slug) is not None
-        check("retired(%s/%s)=%s" % (kind, slug, expect), retired is expect)
+    for kind, slug, url, _, _, _, expect in fixtures:
+        table = {"x402": "services", "mcp": "mcp_servers", "a2a": "a2a_agents"}[kind]
+        gone = conn.execute("SELECT 1 FROM %s WHERE slug=?" % table, (slug,)).fetchone() is None
+        check("unlisted(%s/%s)=%s" % (kind, slug, expect), gone is expect)
+        check("no takedown for %s/%s" % (kind, slug), db.get_retired_listing(conn, kind, slug) is None)
+        rec = conn.execute("SELECT state FROM intake_candidates WHERE kind=? AND address=?",
+                           (kind, db._exact_endpoint(url))).fetchone()
+        check("queue record(%s/%s)" % (kind, slug),
+              (rec is not None and rec[0] == "unreachable") is expect, rec and rec[0])
 
 for suffix in ("", "-wal", "-shm"):
     try:

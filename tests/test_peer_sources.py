@@ -29,14 +29,14 @@ class PeerParserTests(unittest.TestCase):
             "not json",
         ]
         rows = peers.parse_mcp_census(lines)
-        self.assertEqual([r["endpoint_url"] for r in rows], ["https://a.io/mcp", "http://c.io/mcp"])
+        self.assertEqual([r["endpoint_url"] for r in rows], ["https://a.io/mcp"])
         r = rows[0]
         self.assertEqual(r["source"], "mcp-census")
         self.assertEqual(r["source_id"], "https://a.io/mcp")
         self.assertFalse(r["x402_supported"])
         self.assertEqual(r["transport"], "streamable-http")
 
-    def test_csoai_keeps_live_states_and_leaves_tunnels_and_ips_to_the_review(self):
+    def test_csoai_keeps_live_states_and_skips_tunnels_and_ips(self):
         lines = [json.dumps(x) for x in (
             {"endpoint": "https://mcp.grafana.com/mcp", "state": "AUTH_REQUIRED"},
             {"endpoint": "https://x.io/sse", "state": "RESPONDED"},
@@ -47,8 +47,7 @@ class PeerParserTests(unittest.TestCase):
         )]
         rows = peers.parse_csoai(lines)
         self.assertEqual([r["endpoint_url"] for r in rows],
-                         ["https://mcp.grafana.com/mcp", "https://x.io/sse", "https://foo-bar.trycloudflare.com/mcp",
-                          "https://1.2.3.4/mcp", "https://abc.a.free.pinggy.link/mcp"])
+                         ["https://mcp.grafana.com/mcp", "https://x.io/sse"])
         self.assertEqual(rows[1]["transport"], "sse")
 
     def test_per_host_cap(self):
@@ -78,17 +77,16 @@ class PeerParserTests(unittest.TestCase):
                           "https://b.io/.well-known/agent-card.json",
                           "https://c.io"])
 
-    def test_urls_with_secrets_are_stripped_other_addresses_reach_the_review(self):
+    def test_urls_with_secrets_private_hosts_and_peer_skips(self):
         self.assertEqual(peers._https_url("https://a.io/mcp?api_key=SECRET#x"),
                          "https://a.io/mcp")
         row = peers.mcp_row("https://a.io/mcp?token=abc", "csoai-census")
         self.assertEqual(row["endpoint_url"], "https://a.io/mcp")
         self.assertEqual(row["auth_method"], "api-key")
-        for kept in ("https://localhost/mcp", "https://svc.internal/mcp", "https://intranet/mcp",
-                     "https://x.a.free.pinggy.link/mcp", "https://pi.tail15a9c9.ts.net/mcp",
-                     "https://1-2-3-4.sslip.io/mcp"):
-            self.assertEqual(peers._https_url(kept), kept)
-        for bad in ("https://[abc/mcp", "https://a.io/" + "x" * 600, None, 5, {"u": 1}):
+        for bad in ("https://localhost/mcp", "https://svc.internal/mcp", "https://intranet/mcp",
+                    "https://[abc/mcp", "https://x.a.free.pinggy.link/mcp",
+                    "https://pi.tail15a9c9.ts.net/mcp", "https://1-2-3-4.sslip.io/mcp",
+                    "https://a.io/" + "x" * 600, None, 5, {"u": 1}):
             self.assertIsNone(peers._https_url(bad), bad)
         self.assertIsNone(peers._origin("localhost"))
 
@@ -132,10 +130,10 @@ class PeerParserTests(unittest.TestCase):
         self.assertEqual([r["url"] for r in x402], ["https://pay.io"])
         self.assertEqual([l["card_url"] for l in leads], ["https://agent.io"])
 
-    def test_x402lint_rows_one_per_host(self):
+    def test_x402lint_rows_one_per_host_and_no_tunnels(self):
         rows = peers.x402lint_rows([{"host": "api.io"}, {"host": "api.io"},
                                     {"host": "x-y.trycloudflare.com"}, {"host": None}])
-        self.assertEqual([r["url"] for r in rows], ["https://api.io", "https://x-y.trycloudflare.com"])
+        self.assertEqual([r["url"] for r in rows], ["https://api.io"])
         self.assertEqual(rows[0]["source"], "x402lint")
 
     def test_drop_known(self):

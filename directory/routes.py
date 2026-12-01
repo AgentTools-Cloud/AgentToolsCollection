@@ -245,7 +245,7 @@ def x402_page(
 
 def _retired_response(request: Request, kind: str, slug: str):
     with _conn() as conn:
-        retired = db.get_retired_listing(conn, kind, slug, public=True)
+        retired = db.get_retired_listing(conn, kind, slug)
         if retired:
             retired["replacement"] = directory_auth.owner_lifecycle.replacement(conn, kind, retired)
     if retired is None:
@@ -1118,7 +1118,7 @@ def api_service(slug: str):
         svc = db.get_by_slug(c, slug)
     if not svc:
         with _conn() as c:
-            retired = db.get_retired_listing(c, "x402", slug, public=True)
+            retired = db.get_retired_listing(c, "x402", slug)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
                 "status": "retired", "slug": slug, "reason": retired["reason"],
@@ -1267,7 +1267,7 @@ def api_a2a_agent(slug: str):
         return Response(status_code=301, headers={"Location": f"/api/v1/a2a/agents/{moved}"})
     if not row:
         with _conn() as c:
-            retired = db.get_retired_listing(c, "a2a", slug, public=True)
+            retired = db.get_retired_listing(c, "a2a", slug)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
                 "status": "retired", "slug": slug, "reason": retired["reason"],
@@ -1395,7 +1395,7 @@ def api_mcp_server(slug: str):
         row = db.get_by_slug(c, slug)
     if not row or not (row.get("mcp_url") or "").strip():
         with _conn() as c:
-            retired = db.get_retired_listing(c, "mcp", slug, public=True)
+            retired = db.get_retired_listing(c, "mcp", slug)
         if retired is not None:
             raise HTTPException(status_code=410, detail={
                 "status": "retired", "slug": slug, "reason": retired["reason"],
@@ -1580,7 +1580,11 @@ INTAKE_QUEUED_MESSAGE = ("Received. New listings go live after the directory's r
 
 
 async def _require_public_url(url: str) -> None:
-    # Only whether our checks may send requests there; what to list is the intake review's call.
+    if directory_public_http.static_block_reason(url):
+        raise _unsafe_url_error("URL points at a local, private or test-callback host")
+    if directory_crawlers.is_rejected_tunnel_host(url):
+        raise HTTPException(422, {"error": "temporary_tunnel",
+                                  "message": directory_crawlers.TEMPORARY_TUNNEL_MESSAGE})
     try:
         await run_in_threadpool(directory_public_http.validate_url, url)
     except directory_public_http.UnsafeURL as exc:

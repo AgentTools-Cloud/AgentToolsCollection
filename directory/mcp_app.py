@@ -1059,7 +1059,9 @@ async def scan_mcp_safety(
       * **Not yet indexed** → we probe the endpoint live, statically scan its
         advertised tools + metadata, and return the fresh verdict. If it
         answered or you supplied metadata, it is also proposed for the
-        directory and listed once the directory's review approves it.
+        directory and listed once the directory's review approves it;
+        documentation hosts such as example.com / *.test / *.invalid are
+        scanned but never listed.
 
     Two dimensions are reported. `verdict` is authoritative and comes from
     deterministic static rules — pure pattern-matching over the *advertised*

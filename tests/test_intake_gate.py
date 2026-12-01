@@ -64,12 +64,12 @@ class HoldTests(GateTestCase):
         self.assertEqual(cand["seen"], 2)
         self.assertEqual([s[0] for s in json.loads(cand["sources_json"])], ["fixture", "other"])
 
-    def test_ingest_counts_held_rows_and_keeps_them(self):
-        rows = [_row("mcp", "a"), _row("mcp", "b", "http://10.0.0.2/mcp"), _row("mcp", "c", "https://1.2.3.4/mcp")]
+    def test_ingest_holds_new_rows_and_drops_rule_breakers(self):
+        rows = [_row("mcp", "a"), _row("mcp", "b", "http://10.0.0.2/mcp"), _row("mcp", "c", "https://1.2.3.4/mcp"),
+                _row("mcp", "d", "https://abc.lhr.life/mcp")]
         result = self.ingest("mcp", rows)
-        self.assertEqual((result["added"], result["held"], result["rejected"]), (0, 3, 0))
-        self.assertEqual([c["address"] for c in self.candidates()],
-                         ["https://a.example/mcp", "http://10.0.0.2/mcp", "https://1.2.3.4/mcp"])
+        self.assertEqual((result["added"], result["held"], result["rejected"]), (0, 1, 3))
+        self.assertEqual([c["address"] for c in self.candidates()], ["https://a.example/mcp"])
 
     def test_gate_off_writes_directly(self):
         with db.writer() as conn:
@@ -122,9 +122,9 @@ class OutcomeTests(GateTestCase):
         created, again = self.propose("mcp", _row("mcp", "good", description="later"))
         self.assertEqual((created, again), (False, listing_id))
 
-    def test_review_found_address_is_written_and_the_old_one_points_there(self):
+    def test_a_person_can_write_it_at_another_address_and_the_old_one_points_there(self):
         cid = self.held("mcp", "wrongpath")
-        listing_id = intake_gate.write_candidate(cid, address="https://wrongpath.example/mcp/v2", verdict="mcp_other_address")
+        listing_id = intake_gate.resolve(cid, True, address="https://wrongpath.example/mcp/v2")
         (listing,) = self.listings("mcp")
         self.assertEqual(listing["endpoint_url"], "https://wrongpath.example/mcp/v2")
         self.assertEqual(self.candidates()[0]["state"], "redirected")
@@ -132,20 +132,36 @@ class OutcomeTests(GateTestCase):
         self.assertEqual((created, landed), (False, listing_id))
         self.assertEqual(len(self.listings("mcp")), 1)
 
-    def test_refused_address_goes_on_the_takedown_list_in_plain_text(self):
-        cid = self.held("mcp", "tunnel", "https://abc.free.pinggy.net/mcp")
-        intake_gate.refuse_candidate(cid, "refused", "免费隧道一小时内失效", "expiring_tunnel")
-        (record,) = [dict(r) for r in self.query("SELECT * FROM retired_listings")]
-        self.assertEqual((record["slug"], record["retired_by"], record["reason_code"], record["original_url"]),
-                         ("intake-%d" % cid, "agent:intake", "tunnel_unstable", "https://abc.free.pinggy.net/mcp"))
-        snapshot = json.loads(record["snapshot"])
-        self.assertEqual(snapshot["intake"]["proposed"]["name"], "tunnel")
-        self.assertEqual(self.candidates()[0]["state"], "rejected")
-        result = self.ingest("mcp", [_row("mcp", "tunnel", "https://abc.free.pinggy.net/mcp")])
-        self.assertEqual((result["rejected"], result.get("held", 0)), (1, 0))
-        with closing(db.connect(read_only=True)) as conn:
-            self.assertIsNone(db.get_retired_listing(conn, "mcp", "intake-%d" % cid, public=True))
-            self.assertIsNotNone(db.get_retired_listing(conn, "mcp", "intake-%d" % cid))
+    def test_refused_address_stays_in_the_queue_crawls_skip_it_a_submission_asks_again(self):
+        cid = self.held("mcp", "site")
+        intake_gate.refuse_candidate(cid, "not_mcp", "是网站，不是 MCP")
+        self.assertEqual(self.query("SELECT COUNT(*) AS n FROM retired_listings")[0]["n"], 0)
+        result = self.ingest("mcp", [_row("mcp", "site", source="other")])
+        self.assertEqual((result["added"], result["held"]), (0, 1))
+        (cand,) = self.candidates()
+        self.assertEqual((cand["state"], cand["verdict"], cand["seen"]), ("rejected", "not_mcp", 2))
+        self.assertEqual(self.listings("mcp"), [])
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "site", source="submission"))
+        self.assertEqual(self.candidates()[0]["state"], "pending")
+
+    def test_unlisting_keeps_the_address_as_a_queue_record_not_a_takedown(self):
+        with db.writer() as conn:
+            db.set_meta(conn, "intake_gate", "off")
+        self.propose("mcp", _row("mcp", "gone"))
+        _gate_on()
+        (listing,) = self.listings("mcp")
+        with db.writer() as conn:
+            db.unlist_listing(conn, "mcp", listing["slug"], "rejected", "not_mcp", "复查：不是 MCP")
+        self.assertEqual(self.listings("mcp"), [])
+        self.assertEqual(self.query("SELECT COUNT(*) AS n FROM retired_listings")[0]["n"], 0)
+        (cand,) = self.candidates()
+        self.assertEqual((cand["address"], cand["state"], json.loads(cand["row_json"])["name"]),
+                         ("https://gone.example/mcp", "rejected", "gone"))
+        self.assertEqual([s[0] for s in json.loads(cand["sources_json"])], ["fixture"])
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "gone"))
+        self.assertEqual((self.candidates()[0]["state"], self.listings("mcp")), ("rejected", []))
 
     def test_unreachable_is_looked_at_again_after_a_week(self):
         cid = self.held("x402", "down")
@@ -163,8 +179,7 @@ class OutcomeTests(GateTestCase):
         intake_gate.refuse_candidate(cid, "not_a2a", "不是 A2A")
         listing_id = intake_gate.resolve(cid, True, reason="人工确认")
         self.assertEqual(self.listings("a2a")[0]["id"], listing_id)
-        status = self.query("SELECT status FROM retired_listings")[0]["status"]
-        self.assertEqual(status, "restored")
+        self.assertEqual(self.candidates()[0]["state"], "approved")
 
     def test_notice_counts_unsettled_proposals_without_addresses(self):
         cid = self.held("mcp", "unsure")
@@ -177,8 +192,8 @@ class OutcomeTests(GateTestCase):
 
 
 class RunTests(GateTestCase):
-    def test_confirmed_ones_are_screened_the_rest_get_both_reviewers(self):
-        for label in ("ok", "ip", "dead", "unsure", "notmcp"):
+    def test_confirmed_ones_are_written_without_the_model_the_rest_get_both_reviewers(self):
+        for label in ("ok", "late", "dead", "unsure", "notmcp"):
             with self.assertRaises(db.IntakeHeld):
                 self.propose("mcp", _row("mcp", label))
         ids = {c["address"].split("//")[1].split(".")[0]: c["id"] for c in self.candidates()}
@@ -187,63 +202,77 @@ class RunTests(GateTestCase):
             row = intake_gate._review_row(cand)
             name = row["name"]
             return row, {"id": cand["id"], "endpoint_url": cand["address"],
-                         "init": {"mcp_server": "x"} if name in ("ok", "ip") else {"err": "ConnectError"}}, \
-                name in ("ok", "ip")
+                         "init": {"mcp_server": "x"} if name == "ok" else {"err": "ConnectError"}}, name == "ok"
 
-        def screen(kind, items):
-            return {cand["id"]: {"id": cand["id"], "list": row["name"] == "ok"} for cand, row, _ in items}, \
-                {"prompt_tokens": 100, "completion_tokens": 10}
-
-        verdicts = {"ip": ({"verdict": "refused"}, {"verdict": "refused", "rule": "ip_address", "confidence": "high"}),
+        verdicts = {"late": ({"verdict": "not_mcp"}, {"verdict": "mcp", "confidence": "high"}),
                     "dead": ({"verdict": "unreachable"}, {"verdict": "unreachable", "confidence": "high"}),
                     "unsure": ({"verdict": "mcp"}, {"verdict": "undecidable", "confidence": "low"}),
                     "notmcp": ({"verdict": "not_mcp"}, {"verdict": "not_mcp", "confidence": "high"})}
+        reviewed = []
 
         def full_review(cand, row, rec, payload):
+            reviewed.append(row["name"])
             first, second = verdicts[row["name"]]
             return {"first": first, "second": second, "trace": [], "turns": 1, "problem": None,
                     "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
 
-        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "screen", screen),
-              patch.object(intake_gate, "full_review", full_review),
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
               patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
               patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
             result = intake_gate.run(limit=10, workers=2)
-        self.assertEqual((result["write"], result["refuse"], result["unreachable"], result["manual"], result["screened"]),
-                         (1, 2, 1, 1, 1))
+        self.assertEqual(sorted(reviewed), ["dead", "late", "notmcp", "unsure"])
+        self.assertEqual((result["write"], result["refuse"], result["unreachable"], result["manual"],
+                          result["confirmed"], result["tokens_in"]), (2, 1, 1, 1, 1, 200))
         states = {c["id"]: c["state"] for c in self.candidates()}
-        self.assertEqual([states[ids[k]] for k in ("ok", "ip", "dead", "unsure", "notmcp")],
-                         ["approved", "rejected", "unreachable", "manual", "rejected"])
-        self.assertEqual([r["slug"] for r in self.listings("mcp")], ["ok"])
-        codes = {r["reason_code"] for r in self.query("SELECT reason_code FROM retired_listings")}
-        self.assertEqual(codes, {"other", "not_a_service"})
+        self.assertEqual([states[ids[k]] for k in ("ok", "late", "dead", "unsure", "notmcp")],
+                         ["approved", "approved", "unreachable", "manual", "rejected"])
+        self.assertEqual(sorted(r["slug"] for r in self.listings("mcp")), ["late", "ok"])
+        models = {r["endpoint"].split("//")[1].split(".")[0]: r["model"] for r in self.query("SELECT * FROM agent_reviews")}
+        self.assertEqual(models, {"ok": "agent:intake", "late": "test-model"})
+        self.assertEqual(self.query("SELECT COUNT(*) AS n FROM retired_listings")[0]["n"], 0)
         day = [dict(r) for r in self.query("SELECT * FROM internal_notices WHERE category='intake_review'")]
         self.assertEqual(len(day), 1)
-        self.assertIn("写库 1", day[0]["summary"])
+        self.assertIn("写库 2", day[0]["summary"])
+
+    def test_rule_breakers_queued_before_the_rules_are_dropped_unrecorded(self):
+        now = int(time.time())
+        with db.writer() as conn:
+            conn.execute("INSERT INTO intake_candidates(kind,address,row_json,sources_json,state,first_seen,last_seen) "
+                         "VALUES('mcp','https://abc.lhr.life/mcp','{}','[]','pending',?,?)", (now, now))
+        with (patch.object(intake_gate, "collect") as collect, patch.object(intake_gate, "full_review") as review,
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        self.assertEqual(result["dropped"], 1)
+        collect.assert_not_called()
+        review.assert_not_called()
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.query("SELECT COUNT(*) AS n FROM retired_listings")[0]["n"], 0)
 
     def test_a_refusal_needs_both_reviewers(self):
-        self.assertEqual(intake_gate.decide("mcp", {"verdict": "mcp"}, {"verdict": "not_mcp", "confidence": "high"},
-                                            None), "manual")
-        self.assertEqual(intake_gate.decide("mcp", {"verdict": "refused"},
-                                            {"verdict": "discontinued", "confidence": "medium"}, None), "refuse")
-        self.assertEqual(intake_gate.decide("a2a", None, {"verdict": "a2a_other_address", "confidence": "high",
-                                                          "address": "https://x.example/a2a"}, None), "write_other")
-        self.assertEqual(intake_gate.decide("x402", None, {"verdict": "x402_other_address", "confidence": "high",
-                                                           "address": "https://x"}, "address_not_confirmed"), "manual")
+        decide = intake_gate.decide
+        self.assertEqual(decide("mcp", {"verdict": "mcp"}, {"verdict": "not_mcp", "confidence": "high"}, None), "manual")
+        self.assertEqual(decide("mcp", {"verdict": "not_mcp"}, {"verdict": "not_mcp", "confidence": "medium"}, None),
+                         "refuse")
+        self.assertEqual(decide("a2a", None, {"verdict": "a2a", "confidence": "high"}, None), "write")
+        self.assertEqual(decide("x402", None, {"verdict": "unreachable", "confidence": "high"}, None), "unreachable")
+        self.assertEqual(decide("x402", {"verdict": "x402"}, {"verdict": "x402", "confidence": "high"},
+                                "address_not_confirmed"), "manual")
+        self.assertEqual(decide("mcp", {"verdict": "not_mcp"}, {"verdict": "undecidable", "confidence": "high"}, None),
+                         "manual")
+        self.assertEqual(decide("a2a", {"verdict": "refused"}, {"verdict": "refused", "confidence": "high"}, None),
+                         "manual")
 
 
 class PromptTests(TemporaryDatabaseTestCase):
-    def test_the_rules_are_in_the_prompts_not_in_code(self):
-        for kind, (first, second, tools, screen) in intake_gate.PROMPTS.items():
+    def test_the_reviewers_judge_only_the_protocol(self):
+        for kind, (first, second, tools) in intake_gate.PROMPTS.items():
             with self.subTest(kind=kind):
-                for text in (first, second, screen):
-                    self.assertIn("Listing rules of this directory", text)
-                    for rule in intake_gate.RULES:
-                        self.assertIn(rule, text)
                 for text in (first, second):
-                    self.assertIn('"refused"', text)
+                    self.assertIn("Judge one thing only", text)
+                    self.assertIn('"not_%s"' % kind, text)
                     self.assertIn('"unreachable"', text)
-                    self.assertNotIn("local or test address", text)
+                    for gone in ('"refused"', "other_address", "Listing rules", "tunnel"):
+                        self.assertNotIn(gone, text)
                 self.assertIn("probe_", json.dumps(tools))
 
 

@@ -17,7 +17,7 @@ class OfflineCase(unittest.TestCase):
 
 
 class AggregateTests(OfflineCase):
-    def test_groups_by_origin_and_leaves_tunnels_to_the_review(self):
+    def test_groups_by_origin_and_drops_tunnels(self):
         rows = d.aggregate("nohumans", [
             {"url": "https://API.example.com/a", "price_usd": 0.01, "chains": ["base"],
              "protocol": "x402", "name": "A", "description": "first", "quality": {"q": 1}},
@@ -26,10 +26,8 @@ class AggregateTests(OfflineCase):
             {"url": "https://abc-def.trycloudflare.com/x"},
             {"url": "ftp://bad.example/x"},
         ])
-        # 2026-12-01: a tunnel origin is proposed like any other; the intake review decides.
-        by = {r["url"]: r for r in rows}
-        self.assertEqual(set(by), {"https://api.example.com", "https://abc-def.trycloudflare.com"})
-        r = by["https://api.example.com"]
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
         self.assertEqual(r["url"], "https://api.example.com")
         self.assertEqual(r["source"], "nohumans")
         self.assertEqual(r["source_id"], "origin:https://api.example.com")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import re
 import time
@@ -24,6 +25,19 @@ PAGE_DELAY = 2.1
 MAX_PAGES = 500
 MAX_ATTEMPTS = 3
 
+_CODE_HOSTS = {
+    "bitbucket.org",
+    "crates.io",
+    "github.com",
+    "githubusercontent.com",
+    "gitlab.com",
+    "huggingface.co",
+    "jsdelivr.net",
+    "npmjs.com",
+    "pkg.go.dev",
+    "pypi.org",
+    "unpkg.com",
+}
 _RECORD_CACHE: tuple[list[dict], str | None] | None = None
 
 
@@ -179,18 +193,35 @@ def _protocols(record: dict) -> set[str]:
 
 
 def _is_online_endpoint(value) -> bool:
-    """An http(s) address with a host. Whether to list it is the intake review's call."""
     if not isinstance(value, str):
         return False
     endpoint = value.strip()
-    if not endpoint or any(char in endpoint for char in "\r\n\t "):
+    if not endpoint or any(char in endpoint for char in "{}\r\n\t "):
         return False
     try:
         parsed = urlsplit(endpoint)
-        host = (parsed.hostname or "").rstrip(".")
     except ValueError:
         return False
-    return parsed.scheme.lower() in {"http", "https"} and bool(host)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if parsed.username or parsed.password or parsed.fragment:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if (host == "localhost" or host.endswith(".localhost")
+                or host.endswith(".local") or "." not in host):
+            return False
+        if any(host == code_host or host.endswith(f".{code_host}")
+               for code_host in _CODE_HOSTS):
+            return False
+    else:
+        if not address.is_global:
+            return False
+    return True
 
 
 def _source_url(record: dict) -> str:

@@ -2141,16 +2141,14 @@ def stale_tunnel_listings(conn, days: int = TUNNEL_STALE_DAYS) -> list[tuple[str
 def cmd_retire_stale_tunnels(days: int = TUNNEL_STALE_DAYS, dry_run: bool = False) -> int:
     with closing(db.connect(read_only=True)) as conn:
         targets = stale_tunnel_listings(conn, days)
-    reason = ("Tunnel host unreachable for %d consecutive days; tunnel addresses "
-              "change on restart. Resubmit with the current or a stable URL." % days)
+    reason = "隧道地址连续 %d 天连不上（隧道重启就换地址），已下架；再报时按连不上重新审" % days
     retired = {}
     if not dry_run:
         for start in range(0, len(targets), 100):
             def op(batch=targets[start:start + 100]):
                 with db.writer(immediate=True) as conn:
                     for kind, slug in batch:
-                        db.retire_listing(conn, kind, slug, reason, "auto:stale-tunnel",
-                                          reason_code="tunnel_unstable")
+                        db.unlist_listing(conn, kind, slug, "unreachable", "unreachable", reason)
             db.with_retry(op)
         for kind, _ in targets:
             retired[kind] = retired.get(kind, 0) + 1
@@ -2625,6 +2623,8 @@ def review_submission(sub_id: int, note_prefix: str = "auto-review", notify_pend
     well_known = p.get("well_known") or p.get("well_known_url")
     if not url:
         verdict = {"status": "rejected", "evidence": ["submission has no url"]}
+    elif any(crawlers.is_rejected_tunnel_host(u) for u in (url, p.get("mcp_url"))):
+        verdict = {"status": "rejected", "evidence": [crawlers.TEMPORARY_TUNNEL_MESSAGE]}
     else:
         try:
             verdict = crawlers.verify_x402(url, well_known)
@@ -2861,7 +2861,6 @@ def main(argv=None) -> int:
     p_intake_resolve_how.add_argument("--reject", action="store_true")
     p_intake_resolve.add_argument("--address", default=None, help="write it at this address instead")
     p_intake_resolve.add_argument("--reason", default=None)
-    p_intake_resolve.add_argument("--rule", default=None)
     p_migrations = sub.add_parser("owner-migrations")
     p_migrations.add_argument("--close", default=None)
     p_migrations.add_argument("--expect-version", default=None)

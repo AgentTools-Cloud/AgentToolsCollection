@@ -1768,8 +1768,9 @@ def intake_hold(conn, kind: str, row: dict, now: int, src: tuple, listing_id: in
                          (now, json.dumps(sources[:50]), cand["id"]))
             _record_source(conn, kind, int(target[0]), src)
             return int(target[0])
-    reopen = cand["state"] in ("redirected", "rejected", "error") or (
-        cand["state"] == "unreachable" and now - int(cand["reviewed_at"] or 0) >= INTAKE_UNREACHABLE_RECHECK)
+    reopen = cand["state"] in ("redirected", "error") or (
+        cand["state"] == "unreachable" and now - int(cand["reviewed_at"] or 0) >= INTAKE_UNREACHABLE_RECHECK) or (
+        cand["state"] == "rejected" and row.get("source") == "submission")  # crawls skip it; a submission asks again
     same_source = (cand["source"], cand["source_id"]) == (row.get("source"), row.get("source_id"))
     conn.execute(
         "UPDATE intake_candidates SET last_seen=?,seen=seen+1,sources_json=?,"
@@ -3001,12 +3002,10 @@ def _url_in_live_use(conn, kind: str, url: str) -> bool:
     return any(_canonical_endpoint(value or "") == url for row in rows for value in row)
 
 
-def get_retired_listing(conn, kind: str, slug: str, public: bool = False):
-    # public: leave out proposals the intake review refused; they never had a page.
+def get_retired_listing(conn, kind: str, slug: str):
     row = conn.execute(
         "SELECT * FROM retired_listings WHERE status='active' AND kind=? "
-        "AND lower(slug)=lower(?)" + (" AND retired_by<>'agent:intake'" if public else "")
-        + " ORDER BY retired_at DESC LIMIT 1",
+        "AND lower(slug)=lower(?) ORDER BY retired_at DESC LIMIT 1",
         (kind, slug)).fetchone()
     if row is None:
         return None
@@ -3141,6 +3140,44 @@ def retire_listing(conn, kind: str, slug: str, reason: str, actor: str,
             "UPDATE submissions SET status='retired', note=?, reviewed_at=? WHERE id=?",
             (reason, int(time.time()), submission_id))
     return retired
+
+
+def unlist_listing(conn, kind: str, slug: str, state: str, verdict: str, reason: str) -> int:
+    """Take a listing off the directory without a takedown record. Its address stays in
+    intake_candidates as `state` ("rejected", or "unreachable" to be looked at again after a week),
+    so a source proposing it again is handled like any reviewed proposal."""
+    if state not in ("rejected", "unreachable"):
+        raise ValueError("unlist state must be rejected or unreachable")
+    table = _RETIREMENT_TABLES[kind][0]
+    row = conn.execute("SELECT * FROM %s WHERE slug=?" % table, (slug,)).fetchone()
+    if row is None:
+        raise ValueError("listing not found: %s/%s" % (kind, slug))
+    row = dict(row)
+    listing_id = int(row["id"])
+    now = int(time.time())
+    address = intake_address(kind, row)
+    if address:
+        sources = [list(s) for s in conn.execute(
+            "SELECT source,source_id,source_url FROM listing_sources WHERE kind=? AND listing_id=? "
+            "ORDER BY first_seen LIMIT 50", (kind, listing_id))] or [
+            [row.get("source"), row.get("source_id"), row.get("source_url")]]
+        conn.execute(
+            "INSERT INTO intake_candidates(kind,address,source,source_id,row_json,sources_json,state,verdict,"
+            "reason,first_seen,last_seen,reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(kind,address) DO UPDATE SET state=excluded.state,verdict=excluded.verdict,"
+            "reason=excluded.reason,listing_id=NULL,reviewed_at=excluded.reviewed_at",
+            (kind, address, row.get("source"), row.get("source_id"),
+             _intake_payload({k: v for k, v in row.items() if k != "id"}, now), json.dumps(sources),
+             state, verdict, reason[:300], now, now, now))
+    conn.execute("DELETE FROM listing_sources WHERE kind=? AND listing_id=?", (kind, listing_id))
+    conn.execute("DELETE FROM listing_edits WHERE kind=? AND listing_id=?", (kind, listing_id))
+    if kind == "x402":
+        conn.execute("DELETE FROM health_history WHERE service_id=?", (listing_id,))
+        conn.execute("DELETE FROM service_paytos WHERE service_id=?", (listing_id,))
+    elif kind == "mcp":
+        conn.execute("DELETE FROM mcp_health_history WHERE server_id=?", (listing_id,))
+    conn.execute("DELETE FROM %s WHERE id=?" % table, (listing_id,))
+    return listing_id
 
 
 def restore_retired_listing(conn, kind: str, slug: str, actor: str,

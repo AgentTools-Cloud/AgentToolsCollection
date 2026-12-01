@@ -147,8 +147,7 @@ class FuchssCrawlerTests(unittest.TestCase):
                             {"resource": {}}, {"host": "api.vendor.example"}]}
         with patch.object(crawlers.httpx, "Client", return_value=_Client([_Response(payload)])):
             rows = crawlers.fetch_x402_fuchss()
-        # 2026-12-01: a bare IP host is the intake review's call, not dropped here.
-        self.assertCountEqual([row["url"] for row in rows], ["https://api.vendor.example", "https://127.0.0.1"])
+        self.assertEqual([row["url"] for row in rows], ["https://api.vendor.example"])
 
 
 if __name__ == "__main__":

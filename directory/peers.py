@@ -76,6 +76,12 @@ SOURCE_URLS = {
     "brick-blue": BRICKBLUE_SITE,
 }
 
+# Hosts we never take from a peer. Free tunnels change name on restart, and
+# these resolve to private machines or arbitrary IPs. Kept local to the peers:
+# the site-wide EPHEMERAL_SUFFIXES list drives auto-retirement of existing rows.
+PEER_SKIP_SUFFIXES = (".pinggy.link", ".pinggy-free.link", ".pinggy.net", ".pinggy.io",
+                      ".ts.net", ".sslip.io", ".nip.io")
+
 # Removals that came from the owner (directly, or via staff on their request).
 _OWNER_REMOVAL = ("owner:%", "staff:removal%", "staff-email%", "operator-approved%")
 
@@ -161,12 +167,12 @@ def _seen_release(name: str) -> str | None:
 
 
 def _clean(url: Any) -> tuple[str, bool] | None:
-    """URL a peer pointed at -> (url, needs_key), or None.
+    """https URL a peer pointed at -> (url, needs_key), or None.
 
-    Pasted credentials are dropped and the endpoint marked keyed
-    (crawlers._remote_endpoint); whether to list it is the intake review's call.
-    The path is kept as given, trailing slash included, since some servers
-    answer only one form.
+    Uses the shared directory rules (no localhost/intranet names, placeholders
+    or pasted credentials: a secret query is dropped and the endpoint marked
+    keyed). The path is kept as given, trailing slash included, since some
+    servers answer only one form.
     """
     if not isinstance(url, str):
         return None
@@ -179,10 +185,12 @@ def _clean(url: Any) -> tuple[str, bool] | None:
         host = (p.hostname or "").lower()
     except ValueError:
         return None
-    if not host:
+    if p.scheme != "https" or not host or ("." + host).endswith(PEER_SKIP_SUFFIXES):
+        return None
+    if crawlers.is_ephemeral_host(ep):
         return None
     if p.path in ("", "/") and not p.query:
-        ep = f"{p.scheme}://{p.netloc}"
+        ep = f"https://{p.netloc}"
     return ep, needs_key
 
 

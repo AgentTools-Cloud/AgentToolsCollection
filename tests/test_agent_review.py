@@ -152,17 +152,17 @@ class McpX402ReviewTests(TemporaryDatabaseTestCase):
         self.enterContext(patch.object(agent_review.crawlers, "verify_x402", side_effect=verify))
         self.enterContext(patch.object(agent_review, "_post_view", side_effect=post_view))
         call = {"id": "c1", "type": "function", "function": {"name": "probe_x402", "arguments": json.dumps(
-            {"url": "https://free.example/v2", "body": {"url": "https://example.com"}})}}
+            {"url": "https://free.example/x402", "body": {"url": "https://example.com"}})}}
         _confirmed, _payload, result, model = review(
             candidate("x402", _row("x402", "free")),
             reply({"verdict": "undecidable", "confidence": "low", "reason": "?"}),
             reply(tool_calls=[call]),
-            reply({"verdict": "x402_other_address", "confidence": "high", "address": "https://free.example/v2",
-                   "agree": False, "reason": "with its inputs it asks for payment"}))
-        self.assertEqual(posted, [("https://free.example/v2", {"url": "https://example.com"})])
+            reply({"verdict": "x402", "confidence": "high", "agree": False,
+                   "reason": "with its inputs it asks for payment"}))
+        self.assertEqual(posted, [("https://free.example/x402", {"url": "https://example.com"})])
         self.assertIsNone(result["problem"])
         self.assertEqual(intake_gate.decide("x402", result["first"], result["second"], result["problem"]),
-                         "write_other")
+                         "write")
         self.assertEqual(result["trace"][0]["body"], {"url": "https://example.com"})
         self.assertIn("take only POST", model.call_args_list[0].args[0][0]["content"])
 
