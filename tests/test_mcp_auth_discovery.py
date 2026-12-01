@@ -203,6 +203,18 @@ class HealthJob(TemporaryDatabaseTestCase):
         self.assertEqual(row["auth_discovery"], {"challenge": True, "v": 1})
         self.assertNotIn("auth_discovery_json", row)
 
+    def test_selected_listings_only_even_when_quarantined(self):
+        with db.writer() as conn:
+            conn.execute("UPDATE mcp_servers SET down_since=1")
+            conn.execute("INSERT INTO mcp_servers(slug, name, source, endpoint_url, created_at, updated_at) "
+                         "VALUES('other', 'Other', 'fixture', 'https://other.example/mcp', 1, 1)")
+        gated = self.query("SELECT id FROM mcp_servers WHERE slug='gated'")[0]["id"]
+        self.assertEqual(jobs.cmd_health_mcp(ids=[gated]), 0)
+        rows = {r["slug"]: r for r in self.query("SELECT slug, health, health_checked, down_since FROM mcp_servers")}
+        self.assertEqual((rows["gated"]["health"], rows["gated"]["down_since"]), ("ok", 1))
+        self.assertIsNone(rows["other"]["health_checked"])
+        self.assertEqual(len(self.query("SELECT * FROM mcp_health_history")), 1)
+
     def test_a_failed_read_does_not_stop_the_run(self):
         self.check.side_effect = RuntimeError("boom")
         with self.assertLogs(jobs.log, "ERROR"):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import secrets
 import calendar
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -51,6 +52,7 @@ TEMPLATES.env.globals["may_edit_listing"] = _may_edit_listing
 TEMPLATES.env.globals["url_host"] = lambda u: db._host_and_path(u or "")[0]
 TEMPLATES.env.filters["ymd"] = lambda ts: (
     time.strftime("%Y-%m-%d", time.gmtime(int(ts))) if ts else "")
+TEMPLATES.env.globals["now_ts"] = time.time
 
 router = APIRouter()
 
@@ -1105,6 +1107,7 @@ def api_search(
                              region=region, health=health, sort=sort,
                              limit=limit, offset=offset, declared=declared,
                              declared_method=declared_method)
+        db.attach_known_listings(c, "x402", services)
         exact_name_groups = directory_resources.exact_name_groups(
             c, q, (item.get("name") for item in services))
     if not offset:
@@ -1470,6 +1473,7 @@ def api_export(
     """
     with _conn() as c:
         rows = db.export_listings(c, kind, after_id=after_id, limit=limit)
+        db.attach_known_listings(c, kind, rows)
     items: list[dict] = []
     for row in rows:
         if kind == "a2a":
@@ -1483,6 +1487,7 @@ def api_export(
             if item.get("slug"):
                 item["service_card_url"] = f"/api/v1/services/{item['slug']}"
         item["id"] = row["id"]
+        item["known_listings"] = row["known_listings"]
         items.append(item)
     return {
         "kind": kind,
@@ -2402,14 +2407,20 @@ async def api_submit_mcp(request: Request, payload: McpSubmissionPayload):
             "UPDATE mcp_servers SET x402_supported=? WHERE id=?",
             (1 if x402.get("x402") else 0, server_id),
         )
-        return created, x402
+        return created, x402, server_id
 
     try:
-        created, x402 = await run_in_threadpool(_submission_write, persist)
+        created, x402, server_id = await run_in_threadpool(_submission_write, persist)
     except db.PrivacySuppressedListingError as exc:
         raise _privacy_submission_error("mcp") from exc
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
+    # The same check the daily run does (tools, conformance, protocol version,
+    # OAuth discovery), so the listing is complete from the start.
+    try:
+        await run_in_threadpool(directory_jobs.cmd_health_mcp, ids=[server_id])
+    except Exception:  # noqa: BLE001 - the daily run fills it in
+        logging.getLogger(__name__).exception("mcp submission check failed for id=%s", server_id)
     await run_in_threadpool(
         directory_mailer.send_admin_notification,
         "MCP submission", name, "listed" if created else "updated",
@@ -2633,7 +2644,7 @@ def well_known():
                 "method": "GET",
                 "url": "https://agent-tools.cloud/api/v1/export",
                 "query": ["kind", "after_id", "limit"],
-                "returns": "keyset-paginated bulk catalogue rows",
+                "returns": "keyset-paginated bulk catalogue rows with each entry's known listings",
             },
             "ask": {
                 "method": "POST",

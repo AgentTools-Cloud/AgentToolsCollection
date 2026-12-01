@@ -1410,19 +1410,30 @@ def _record_tool_changes(c, tool_sets, now) -> None:
                       (sid, digest(row["tools_text"]), digest(text), now))
 
 
-def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False) -> int:
-    """Liveness-probe indexed MCP servers via an `initialize` request."""
+def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
+                   ids=None) -> int:
+    """Liveness-probe indexed MCP servers via an `initialize` request.
+
+    `ids` checks only those listings, quarantined or not (a fresh submission).
+    """
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     sql = ("SELECT id, endpoint_url, name, description, tools_text, auth_discovery_checked, "
            "protocol_version FROM mcp_servers WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
-    if quarantined_only:
+    params: list = []
+    if ids is not None:
+        ids = [int(i) for i in ids]
+        if not ids:
+            return 0
+        sql += " AND id IN (%s)" % ",".join("?" * len(ids))
+        params = ids
+    elif quarantined_only:
         sql += f" AND (down_since IS NOT NULL AND down_since <= {_qc})"
     else:
         sql += f" AND (down_since IS NULL OR down_since > {_qc})"
         if only_unknown:
             sql += " AND (health IS NULL OR health='' OR health='unknown')"
     with db.connect(read_only=True) as c:
-        rows = list(c.execute(sql).fetchall())
+        rows = list(c.execute(sql, params).fetchall())
     if not rows:
         return 0
     rows = _interleave_by_host(rows)
@@ -1553,6 +1564,9 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False) -
         db.with_retry(op2)
         log.info("mcp health progress: checked=%d/%d ok=%d degraded=%d down=%d conformant=%d",
                  min(start + batch_size, len(rows)), len(rows), n_ok, n_deg, n_down, n_conf)
+
+    if ids is not None:
+        return 0  # history pruning and down-since upkeep are the daily run's
 
     # prune history older than 30 days
     def prune():

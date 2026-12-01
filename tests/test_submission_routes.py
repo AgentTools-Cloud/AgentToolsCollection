@@ -36,6 +36,7 @@ def _route_database(monkeypatch, path):
             timeout=kwargs.get("timeout", 0.05)
         ),
     )
+    monkeypatch.setattr(routes.directory_jobs, "cmd_health_mcp", lambda **_kw: 0)
     yield real_connect
 
 
@@ -218,6 +219,35 @@ def test_mcp_submission_still_refuses_an_owner_verified_server(
 
 async def _noop_public_url(_url):
     return None
+
+
+def test_mcp_submission_runs_the_daily_check_for_its_listing(tmp_path, monkeypatch):
+    database = tmp_path / "directory.db"
+    with _route_database(monkeypatch, database) as real_connect:
+        monkeypatch.setattr(routes, "_require_public_url", _noop_public_url)
+        monkeypatch.setattr(routes, "_enforce_submit_limit", lambda *_args: None)
+        monkeypatch.setattr(routes.directory_crawlers, "url_retired", lambda _url: False)
+        monkeypatch.setattr(routes.directory_crawlers, "probe_mcp_health",
+                            lambda _url: {"status": "ok", "latency_ms": 5, "http_status": 200})
+        monkeypatch.setattr(routes.directory_crawlers, "verify_x402",
+                            lambda _url: {"status": "uncertain", "verified_url": None, "payment": None})
+        monkeypatch.setattr(routes.directory_mailer, "send_admin_notification",
+                            lambda *_args, **_kwargs: None)
+        calls = []
+        monkeypatch.setattr(routes.directory_jobs, "cmd_health_mcp", lambda **kw: calls.append(kw) or 0)
+        body = {"url": "https://submit.example.test/mcp", "contact": "operator@example.test"}
+        first = _client().post("/api/v1/mcp/submit", json=body)
+
+        def broken(**_kw):
+            raise RuntimeError("probe failed")
+        monkeypatch.setattr(routes.directory_jobs, "cmd_health_mcp", broken)
+        again = _client().post("/api/v1/mcp/submit", json=body)
+
+    assert first.status_code == 200, first.text
+    assert again.status_code == 200, again.text
+    with real_connect(str(database), read_only=True) as conn:
+        server_id = conn.execute("SELECT id FROM mcp_servers").fetchone()[0]
+    assert calls == [{"ids": [server_id]}]
 
 
 def _mock_mcp_submission(monkeypatch):

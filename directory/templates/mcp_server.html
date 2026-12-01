@@ -141,13 +141,8 @@
       <a href="{{ m.source_code_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ m.source_code_url }}</a>
     </div>
     {% endif %}
-    {% if m.source_url %}
-    <div>
-      <div class="text-xs text-slate-500 mb-1.5">Listed at ({{ m.source }})</div>
-      <a href="{{ m.source_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ m.source_url }}</a>
-    </div>
-    {% endif %}
   </div>
 </section>
+{% with listings=m.known_listings %}{% include "_known_listings.html" %}{% endwith %}
 {% include "_changes.html" %}
 {% endblock %}
