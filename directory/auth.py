@@ -812,13 +812,6 @@ def _load_editable(request: Request, kind: str, slug: str):
     """
     if kind not in _KIND_LOOKUP:
         raise HTTPException(404, "Unknown listing type")
-    with db.connect(read_only=True) as conn:
-        suppressed = db.find_privacy_suppression_any(
-            conn, kind, {"slug": slug})
-    if suppressed is not None:
-        raise HTTPException(
-            404, "No such listing",
-            headers={"X-Agent-Tools-Privacy-Suppressed": "1"})
     user = current_user(request)
     if user is None:
         return None, None, None, None
@@ -1023,7 +1016,7 @@ def whoami(request: Request, kind: str | None = None, slug: str | None = None):
                 row = conn.execute(
                     "SELECT %s AS target FROM %s WHERE slug=?" % (_LISTING_URL_COL[kind], table),
                     (slug,)).fetchone()
-                if row is not None and db.find_privacy_suppression_any(conn, kind, {"slug": slug}) is None:
+                if row is not None:
                     can_edit = ownership.may_edit(conn, user["id"], row["target"] or "")
         payload = {"signed_in": True, "login": user["login"],
                    "avatar_url": user["avatar_url"], "hosts": hosts, "urls": urls,

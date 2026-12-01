@@ -1,6 +1,6 @@
 """Private, bounded internal notices. No SMTP or public application endpoint.
 
-Only typed summaries and privacy-gated listing references are exported. Request
+Only typed summaries and listing references that pass the takedown check are exported. Request
 payloads, contact/client data, credentials and raw crawler errors are excluded.
 """
 

@@ -504,48 +504,6 @@ def test_mcp_submission_limit_lock_is_retryable(tmp_path, monkeypatch):
             assert conn.execute("SELECT COUNT(*) FROM mcp_servers").fetchone()[0] == 0
 
 
-def test_suppressed_submissions_stop_before_network_or_owner_lookup(
-        tmp_path, monkeypatch):
-    database = tmp_path / "directory.db"
-    monkeypatch.setenv("PRIVACY_SUPPRESSION_KEY", "privacy-test-key")
-    with _route_database(monkeypatch, database):
-        with db.writer(str(database)) as conn:
-            db._add_privacy_suppression(
-                conn, "*", "host", "removed.example.test",
-                "owner_privacy_request", "test",
-            )
-
-        def unexpected(*_args, **_kwargs):
-            raise AssertionError("suppressed submission reached network or lookup")
-
-        monkeypatch.setattr(routes, "_require_public_url", unexpected)
-        monkeypatch.setattr(routes.db, "find_service_by_url", unexpected)
-        monkeypatch.setattr(routes.db, "find_mcp_by_endpoint", unexpected)
-        monkeypatch.setattr(routes.db, "find_a2a_by_card_url", unexpected)
-        client = _client()
-        cases = (
-            ("/api/v1/submit", {
-                "name": "Removed", "url": "https://removed.example.test/pay",
-                "contact": "operator@example.test",
-            }),
-            ("/api/v1/mcp/submit", {
-                "url": "https://removed.example.test/mcp",
-                "contact": "operator@example.test",
-            }),
-            ("/api/v1/a2a/submit", {
-                "url": "https://removed.example.test/a2a",
-                "contact": "operator@example.test",
-            }),
-        )
-        responses = [client.post(path, json=payload) for path, payload in cases]
-
-    for response in responses:
-        assert response.status_code == 404
-        assert response.headers["x-agent-tools-privacy-suppressed"] == "1"
-        assert response.headers["cache-control"] == "no-store"
-        assert "removed.example.test" not in response.text
-
-
 def test_pending_submission_origin_has_hostname_boundary(tmp_path):
     database = tmp_path / "directory.db"
     db.init_db(str(database))

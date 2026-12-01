@@ -467,8 +467,6 @@ def apply_validation(conn, listing_id, user_id, ownership_id, expected_declarati
                   'resource_samples': result['resource_samples'], 'resource_count': result['resource_count']}
         for sample in result['resource_samples']:
             db.assert_listing_not_retired(conn, 'x402', {'url': sample['url']})
-        if db.find_privacy_suppression(conn, 'x402', {'owner_declaration': json.dumps(updated)}) is not None:
-            raise DeclarationError('Declaration references operator-removed data')
         conn.execute('UPDATE services SET ' + ','.join(name + '=?' for name in values) + ' WHERE id=?',
                      [db._to_json(value) if isinstance(value, (dict, list)) else value for value in values.values()] + [listing_id])
         conn.execute('INSERT INTO health_history(service_id,checked_at,status,latency_ms,http_status,x402) VALUES(?,?,?,?,?,?)',

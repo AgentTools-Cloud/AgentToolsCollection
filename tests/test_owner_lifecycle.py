@@ -833,7 +833,7 @@ class ScopedOwnershipTests(OwnershipFixture):
             with self.subTest(payload=payload):
                 self.assertEqual(client.post("/api/v1/listing-claims", json=payload).status_code, 422)
 
-    def test_url_claim_rechecks_account_and_privacy_policy_before_persisting_proof(self):
+    def test_url_claim_rechecks_account_before_persisting_proof(self):
         claim_id, token = self.issue_scoped()
         response = ownership._FetchResponse(200, json.dumps({ownership.TOKEN_FIELD: token}).encode(), {})
         with patch.object(ownership, "_read_https", return_value=response):
@@ -841,9 +841,6 @@ class ScopedOwnershipTests(OwnershipFixture):
                 prepared = ownership.prepare_claim_verification(conn, claim_id, token)
         with db.writer() as conn:
             conn.execute("UPDATE users SET status='disabled' WHERE id=?", (self.uid,))
-            self.assertFalse(ownership.apply_claim_verification(conn, claim_id, token, verification=prepared)[0])
-            conn.execute("UPDATE users SET status='active' WHERE id=?", (self.uid,))
-            db._add_privacy_suppression(conn, "*", "host", "platform.example", "fixture", "fixture")
             self.assertFalse(ownership.apply_claim_verification(conn, claim_id, token, verification=prepared)[0])
             self.assertIsNone(ownership.owner_for_url(conn, "https://platform.example/team/one/mcp"))
 
@@ -1434,10 +1431,6 @@ class OwnerLifecycleTests(OwnershipFixture):
                                                "url": "https://old.example/ping", "source": "old"})
         lifecycle.request_migration("x402", "owned-lifecycle", self.uid,
                                     "old-lifecycle", self.state()["version"], self.request_id)
-        with closing(db.connect(read_only=True)) as conn:
-            impact = db._privacy_impact_plan(conn, db._KIND_TABLE, {"x402": [old_id], "mcp": [], "a2a": []},
-                                            {"old.example"}, {"old-lifecycle"}, [], [])
-            self.assertTrue(impact["rows"]["owner_lifecycle_requests"])
         with db.writer() as conn:
             conn.execute("DELETE FROM services WHERE id=?", (old_id,))
         with closing(db.connect(read_only=True)) as conn:
@@ -1844,7 +1837,7 @@ class OwnerLifecycleTests(OwnershipFixture):
         self.assertEqual(caught.exception.code, "staff_review_required")
         observe.assert_not_called()
 
-    def test_privacy_deletion_removes_owner_audit_and_source_keys(self):
+    def test_deleting_a_retirement_removes_owner_audit_and_source_keys(self):
         self.retire_fixture()
         with db.writer() as conn:
             retirement = db.get_retired_listing(conn, "x402", "owned-lifecycle")
@@ -2090,11 +2083,3 @@ class OwnerMergeTests(OwnershipFixture):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM owner_listing_merges").fetchone()[0], 0)
             self.assertEqual(dict(conn.execute("SELECT * FROM services WHERE id=?", (self.lid,)).fetchone()), before)
             self.assertEqual(lifecycle.state(conn, "x402", "old-owned", self.uid)["status"], "active")
-
-    def test_privacy_impact_contains_merge_and_request_references(self):
-        self.merge()
-        with closing(db.connect(read_only=True)) as conn:
-            impact = db._privacy_impact_plan(conn, db._KIND_TABLE,
-                {"x402": [self.lid], "mcp": [], "a2a": []}, {"owned.example"}, {"owned-lifecycle"}, [], [])
-            self.assertTrue(impact["rows"]["owner_listing_merges"])
-            self.assertTrue(impact["rows"]["owner_lifecycle_requests"])

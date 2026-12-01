@@ -56,8 +56,6 @@ async def lifespan(app: FastAPI):
     # Ensure the directory site DB exists. Safe to run repeatedly.
     try:
         directory_db.init_db()
-        with contextlib.closing(directory_db.connect(read_only=True)) as conn:
-            directory_db.require_privacy_finalized(conn)
     except Exception:
         import logging
         logging.getLogger("mcpserver").exception("directory db init failed")

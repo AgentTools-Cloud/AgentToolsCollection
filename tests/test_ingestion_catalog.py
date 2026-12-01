@@ -66,19 +66,12 @@ class CatalogIngestionTests(TemporaryDatabaseTestCase):
         self.assert_result(self.ingest("mcp", [fixed], source="smithery"), added=1)
         self.assertIsNotNone(self.issues()[0]["resolved_at"])
 
-    def test_retired_and_suppressed_catalog_are_not_recreated_or_audited(self):
+    def test_retired_catalog_is_not_recreated_or_audited(self):
         row = self.catalog("retired")
         self.seed("mcp", row)
         with db.writer() as conn:
             db.retire_listing(conn, "mcp", row["slug"], "fixture", "test", reason_code="other")
         self.assert_result(self.ingest("mcp", [row], source="smithery"), rejected=1)
-        self.assertEqual(self.issues(), [])
-        other = self.catalog("suppressed")
-        with db.writer() as conn:
-            db._add_privacy_suppression(conn, "mcp", "source",
-                                       "smithery\0" + other["source_id"], "fixture", "test")
-        self.assert_result(self.ingest("mcp", [other], source="smithery"), rejected=1)
-        self.assertEqual(self.listings("mcp"), [])
         self.assertEqual(self.issues(), [])
 
     def test_smithery_producer_explicitly_marks_catalog_and_callable(self):

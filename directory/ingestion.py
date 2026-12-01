@@ -110,8 +110,6 @@ def ingest_batch(conn, kind, source, rows, upsert):
         try:
             try:
                 db.assert_listing_not_retired(conn, kind, row)
-            except db.PrivacySuppressedListingError:
-                raise
             except db.RetiredListingError:
                 # A copy retired as a duplicate before folds existed still vouches for its survivor.
                 if kind not in ('a2a', 'mcp') or db.listing_fold_survivor(conn, kind, row) is None:

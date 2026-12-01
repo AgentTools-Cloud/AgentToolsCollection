@@ -725,8 +725,6 @@ def issue(conn: sqlite3.Connection, user_id: int, host: str,
         raise ClaimError(str(exc)) from exc
     if method not in METHODS:
         raise ClaimError("unknown method: %s" % method)
-    if db.find_privacy_suppression(conn, "x402", {"host": host}) is not None:
-        raise ClaimError("this host was removed by its operator")
     if db.is_shared_host(conn, host):
         raise ClaimError(
             "%s hosts listings by unrelated authors; self-claim is not "
@@ -755,10 +753,7 @@ def _check_url_claim_policy(conn: sqlite3.Connection, user_id: int, url: str) ->
     user = conn.execute("SELECT status FROM users WHERE id=?", (user_id,)).fetchone()
     if user is None or user["status"] != "active":
         raise ClaimError("claim account is not active")
-    host, _scope = claim_url_scope(url)
-    if db.find_privacy_suppression_any(conn, "mcp", {
-            "host": host, "url": url, "endpoint_url": url, "card_url": url}) is not None:
-        raise ClaimError("this URL was removed by its operator")
+    claim_url_scope(url)
 
 
 def issue_url(conn: sqlite3.Connection, user_id: int, url: str,
@@ -1140,8 +1135,6 @@ def listings_for_claim(conn: sqlite3.Connection, claim) -> list[dict]:
             except UnsafeTarget:
                 continue
             if target[0] != claim["host"] or target[1] not in scope_forms(claim["scope_path"]):
-                continue
-            if db.find_privacy_suppression_any(conn, kind, {"slug": row["slug"]}) is not None:
                 continue
             out.append({"kind": kind, "slug": row["slug"], "name": row["name"],
                         "view_url": view % row["slug"],

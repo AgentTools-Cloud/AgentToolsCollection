@@ -84,13 +84,11 @@ def _host(row, kind):
 def _load(conn, kind, slug, user_id):
     if kind not in db._KIND_TABLE:
         raise LifecycleBlocked("not_found")
-    if db.find_privacy_suppression_any(conn, kind, {"slug": slug}) is not None:
-        raise LifecycleBlocked("not_found")
     active = conn.execute("SELECT * FROM %s WHERE slug=?" % db._KIND_TABLE[kind],
                           (slug,)).fetchone()
     retired = None if active else db.get_retired_listing(conn, kind, slug)
     row = dict(active) if active else dict(((retired or {}).get("snapshot") or {}).get("row") or {})
-    if not row or db.find_privacy_suppression(conn, kind, row) is not None:
+    if not row:
         raise LifecycleBlocked("not_found")
     owner = ownership._active_whole_host_claim(conn, user_id, _host(row, kind))
     if retired and retired["retired_by"] != "owner:%s" % user_id:
@@ -136,8 +134,6 @@ def replacement(conn, kind, retired):
     if target is None:
         return None
     target = dict(target)
-    if db.find_privacy_suppression(conn, kind, target) is not None:
-        return None
     db.assert_listing_not_retired(conn, kind, target)
     prefix = {"x402": "/services/", "mcp": "/mcp/servers/", "a2a": "/a2a/agents/"}[kind]
     return {"slug": target["slug"], "name": target["name"], "url": prefix + target["slug"]}
@@ -390,8 +386,6 @@ def request_migration(kind, target_slug, user_id, source_slug, version, request_
             return json.loads(previous["result_json"])
         if retired or fingerprint(target) != version:
             raise LifecycleBlocked("listing_changed")
-        if db.find_privacy_suppression_any(conn, kind, {"slug": source_slug}) is not None:
-            raise LifecycleBlocked("not_found")
         source = conn.execute("SELECT * FROM %s WHERE slug=?" % db._KIND_TABLE[kind],
                               (source_slug,)).fetchone()
         if source is None:
@@ -520,8 +514,6 @@ def restore(kind, slug, user_id, version, request_id, credential_id=None):
             return previous
         if retired is None or fingerprint(retired) != version:
             raise LifecycleBlocked("listing_changed")
-        if db.find_privacy_suppression(conn, kind, retired["snapshot"]) is not None:
-            raise LifecycleBlocked("not_found")
         expected_retirement = fingerprint(retired)
         ownership_id = int(owner["id"])
         proofs = _proofs(conn, kind, row, user_id)
@@ -541,8 +533,6 @@ def restore(kind, slug, user_id, version, request_id, credential_id=None):
                     or int(owner["id"]) != ownership_id
                     or not 0 <= time.time() - observation["checked_at"] <= 60):
                 raise LifecycleBlocked("listing_changed")
-            if db.find_privacy_suppression(conn, kind, retired["snapshot"]) is not None:
-                raise LifecycleBlocked("not_found")
             _assert_unshared_identity(conn, kind, current, active=False)
             snapshot = retired["snapshot"]
             identities = [current] + snapshot.get("sources", [])

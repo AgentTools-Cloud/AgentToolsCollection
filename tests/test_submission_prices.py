@@ -888,10 +888,6 @@ class SubmissionPriceTests(unittest.TestCase):
             ),
             patch.object(reverify_x402, "_gather", return_value=[task]),
             patch.object(reverify_x402, "_probe", side_effect=probe),
-            patch.object(
-                reverify_x402, "_privacy_suppressed_metadata",
-                return_value=False,
-            ),
         ):
             reverify_x402.reverify(targets=("services",), workers=1)
 
@@ -960,10 +956,6 @@ class SubmissionPriceTests(unittest.TestCase):
             ),
             patch.object(reverify_x402, "_gather", return_value=[task]),
             patch.object(reverify_x402, "_probe", side_effect=probe),
-            patch.object(
-                reverify_x402, "_privacy_suppressed_metadata",
-                return_value=False,
-            ),
         ):
             reverify_x402.reverify(targets=("services",), workers=1)
 
@@ -1027,10 +1019,6 @@ class SubmissionPriceTests(unittest.TestCase):
                     "price_min": None, "price_max": None,
                 },
             }),
-            patch.object(
-                reverify_x402, "_privacy_suppressed_metadata",
-                return_value=False,
-            ),
         ):
             reverify_x402.reverify(targets=("services",), workers=1)
 
@@ -1084,7 +1072,6 @@ class SubmissionPriceTests(unittest.TestCase):
                               "resource_samples": [{"url": endpoint}],
                               "price_min": 0.5, "price_max": 0.5},
             }),
-            patch.object(reverify_x402, "_privacy_suppressed_metadata", return_value=False),
         ):
             reverify_x402.reverify(targets=("services",), workers=1)
         with real_connect(db_path, read_only=True) as conn:

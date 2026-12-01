@@ -128,7 +128,7 @@ each waits for the earlier ones through `After=` in its
 
 See [`.env.example`](.env.example). Required:
 
-- `PRIVACY_SUPPRESSION_KEY` — stable secret for the privacy-suppression digests; required, and it must stay the same for an existing database
+- `PRIVACY_SUPPRESSION_KEY` — stable secret for the claim-invitation digests; required, and it must stay the same for an existing database
 - `UPSTREAM_BASE_URL` / `UPSTREAM_API_KEY` — optional fallback LLM backend for `/api/v1/ask` and the safety scan
 - `AGENT_TOOLS_ASK_BASE_URL` / `AGENT_TOOLS_ASK_API_KEY` / `AGENT_TOOLS_ASK_MODEL` — LLM backend for `/api/v1/ask`
 - `AGENT_TOOLS_SAFETY_BASE_URL` / `AGENT_TOOLS_SAFETY_API_KEY` / `AGENT_TOOLS_SAFETY_MODEL` — optional override for the `scan_mcp_safety` advisory LLM (falls back to the `AGENT_TOOLS_ASK_*` backend)

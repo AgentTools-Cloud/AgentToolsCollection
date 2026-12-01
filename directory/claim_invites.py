@@ -365,7 +365,7 @@ def evaluate_listing(connection: sqlite3.Connection, kind: str,
     try:
         db.assert_listing_not_retired(connection, kind, row)
     except db.RetiredListingError:
-        return None, "retired_or_privacy_suppressed"
+        return None, "retired"
     row["invite_host"] = host
     return row, "eligible"
 

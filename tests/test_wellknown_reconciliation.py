@@ -97,17 +97,6 @@ class WellknownReconciliationTests(TemporaryDatabaseTestCase):
         self.assert_result(self.ingest_wellknown("mcp", [incoming]),
                            errors=["source binding held: wellknown_binding_target_changed"])
 
-    def test_suppressed_replacement_is_not_bound_or_ingestion_audited(self):
-        original, incoming, _ = self.drift(label="private")
-        replacement = _row("mcp", "private-replacement", original["endpoint_url"], source="manual")
-        self.seed("mcp", replacement)
-        with db.writer() as conn:
-            db._add_privacy_suppression(conn, "mcp", "slug", replacement["slug"], "fixture", "test")
-        before = self.bindings()
-        self.assert_result(self.ingest_wellknown("mcp", [incoming]), rejected=1)
-        self.assertEqual(self.bindings(), before)
-        self.assertEqual(self.issues(), [])
-
     def test_sibling_success_cannot_resolve_another_endpoint_hold(self):
         first = _row("mcp", "first", source="wellknown", source_id="multi-endpoint")
         self.bind("mcp", first)

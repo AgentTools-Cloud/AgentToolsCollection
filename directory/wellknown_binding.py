@@ -128,7 +128,6 @@ def _reviewed_alias_target(conn, kind, table, ih, eh, legacy_eh=None):
 
 
 def upsert_listing(conn, kind, row):
-    db.assert_not_privacy_suppressed(conn, kind, row)
     folded = db.listing_fold_survivor(conn, kind, row)
     if folded is not None:
         # A copy folded into another listing: vouch for the survivor, never re-mint or rebind it.

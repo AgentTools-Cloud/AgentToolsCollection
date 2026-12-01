@@ -626,14 +626,6 @@ def _probe(task):
     return task
 
 
-def _privacy_suppressed_metadata(conn, **values) -> bool:
-    try:
-        return db.find_privacy_suppression_any(
-            conn, "x402", values) is not None
-    except RuntimeError:
-        return True
-
-
 def _owner_interface_current(conn, listing_id, endpoint):
     from . import owner_declarations
     row = conn.execute('SELECT * FROM services WHERE id=? AND url=?', (listing_id, endpoint)).fetchone()
@@ -778,9 +770,6 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                      probed_endpoint) in chunk:
                     if _owner_interface_current(c, service_id, probed_endpoint):
                         continue
-                    if _privacy_suppressed_metadata(
-                            c, resource_samples=samples):
-                        continue
                     c.execute(
                         "UPDATE services SET resource_count=?, "
                         "resource_samples=COALESCE(?, resource_samples), "
@@ -819,10 +808,6 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                      _observed, _explicit_price, _updated, _live_at,
                      _id, _endpoint) = update
                     if _owner_interface_current(c, _id, _endpoint):
-                        continue
-                    if _privacy_suppressed_metadata(
-                            c, payment=payment, chains=chains,
-                            resource_samples=samples):
                         continue
                     # A submitted price outranks descriptor text, but not the
                     # amount the seller's 402 actually charges right now
@@ -886,7 +871,7 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                     values = {k: v for k, v in (("name", db.plain_text(name)),
                                                 ("description", db.plain_text(desc)))
                               if v and k not in edited}
-                    if not values or _privacy_suppressed_metadata(c, **values):
+                    if not values:
                         continue
                     c.execute("UPDATE services SET " + ", ".join(k + "=?" for k in values)
                               + " WHERE id=?", [*values.values(), _id])

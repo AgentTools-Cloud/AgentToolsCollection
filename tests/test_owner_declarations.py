@@ -328,16 +328,6 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         self.assertEqual(result['status'], 'blocked')
         self.assertEqual(result['blocker'], 'price_mismatch')
 
-    def test_privacy_purge_removes_saved_declaration_and_public_edit_history(self):
-        self.edit({'method': 'POST', 'resources': [
-            {'url': 'https://owned.example/v1/ping', 'method': 'POST'}]})
-        with db.writer(immediate=True) as conn:
-            db.privacy_purge_listing(conn, 'x402', 'owned-fixture', actor='owner-fixture')
-            self.assertIsNone(conn.execute('SELECT owner_declaration FROM services WHERE id=?', (self.lid,)).fetchone())
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM listing_edits WHERE listing_id=?', (self.lid,)).fetchone()[0], 0)
-            self.assertIsNotNone(db.find_privacy_suppression(conn, 'x402', {
-                'owner_declaration': json.dumps({'url': 'https://owned.example/v1/ping'})}))
-
     def test_verified_primary_applies_observed_terms_not_owner_health_or_score(self):
         self.edit({'method': 'POST', 'price_usdc': 0.002})
         original = self.row()['owner_declaration']

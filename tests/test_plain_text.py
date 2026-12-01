@@ -65,14 +65,6 @@ class PlainTextTests(TemporaryDatabaseTestCase):
                                    {"name": "Docs &amp; Tools"}, via="api")
         self.assertEqual(self.text("services", self.x402)[0], "Docs &amp; Tools")
 
-    def test_privacy_check_sees_the_decoded_text(self):
-        with db.writer() as conn:
-            db._add_privacy_suppression(conn, "*", "host", "hidden-host.example", "fixture", "test")
-        with db.writer() as conn, self.assertRaises(db.PrivacySuppressedListingError):
-            db.upsert_service(conn, {"slug": "plain-hidden", "name": "Mirror of hidden-host&#46;example",
-                                     "url": "https://mirror.example/pay", "source": "x402scan",
-                                     "source_id": "plain:hidden"})
-
     def plan(self):
         with closing(db.connect(read_only=True)) as conn:
             return plain_text_cleanup.plan(conn)

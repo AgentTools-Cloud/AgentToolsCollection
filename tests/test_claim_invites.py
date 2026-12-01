@@ -576,7 +576,7 @@ class ClaimInviteTests(TemporaryDatabaseTestCase):
         with closing(db.connect(read_only=True)) as connection, self.assertRaises(RuntimeError):
             claim_invites.reserve_contact(connection, 1, "hello@example.com", "https://example.com/contact")
 
-    def test_unbound_privacy_key_refuses_draft(self):
+    def test_unbound_key_refuses_draft(self):
         candidate_id, _listing_id = self.candidate()
         with db.writer() as connection:
             connection.execute("DELETE FROM meta WHERE key='privacy_suppression_key_id'")

@@ -908,49 +908,6 @@ class WellknownBindingTests(TemporaryDatabaseTestCase):
                     if binding["identity_hash"] != _sha(original["source_id"]):
                         self.assertEqual((binding["first_seen"], binding["last_seen"]), (200, 300))
 
-    def test_suppression_precedes_existing_endpoint_fast_path_and_validation(self):
-        for kind in ("mcp", "a2a"):
-            with self.subTest(kind=kind):
-                original = _row(kind, f"unsuppressed-target-{kind}", source="catalog")
-                self.seed(kind, original)
-                incoming = _row(kind, f"suppressed-private-{kind}", original["endpoint_url"], source="wellknown")
-                with db.writer() as conn:
-                    db._add_privacy_suppression(conn, kind, "source",
-                                                "wellknown\0" + incoming["source_id"], "fixture", "test")
-                before, sources = self.listings(kind), self.sources()
-                with (
-                    patch.object(wellknown_binding, "validate_endpoint") as validate,
-                    patch.object(db, "_find_exact_endpoint_row") as lookup,
-                    db.writer() as conn,
-                ):
-                    with self.assertRaises(db.PrivacySuppressedListingError):
-                        wellknown_binding.upsert_listing(conn, kind, incoming)
-                validate.assert_not_called()
-                lookup.assert_not_called()
-                malformed = dict(incoming, endpoint_url="https://api.example/{PRIVATE}")
-                with patch.object(ingestion, "validate_endpoint") as validate:
-                    self.assert_result(self.ingest_wellknown(kind, [incoming, malformed]), rejected=2)
-                validate.assert_not_called()
-                self.assertEqual(self.listings(kind), before)
-                self.assertEqual(self.sources(), sources)
-                self.assertEqual(self.bindings(), [])
-                self.assertEqual(self.issues(), [])
-
-    def test_suppressed_target_is_rechecked_before_supplemental_binding(self):
-        for kind in ("mcp", "a2a"):
-            with self.subTest(kind=kind):
-                original = _row(kind, f"private-target-{kind}", source="catalog")
-                self.seed(kind, original)
-                with db.writer() as conn:
-                    db._add_privacy_suppression(conn, kind, "slug", original["slug"], "fixture", "test")
-                incoming = _row(kind, f"fresh-alias-{kind}", original["endpoint_url"], source="wellknown")
-                before, sources = self.listings(kind), self.sources()
-                self.assert_result(self.ingest_wellknown(kind, [incoming]), rejected=1)
-                self.assertEqual(self.listings(kind), before)
-                self.assertEqual(self.sources(), sources)
-                self.assertEqual(self.bindings(), [])
-                self.assertEqual(self.issues(), [])
-
     def test_owner_changed_endpoint_is_held_even_if_new_endpoint_already_exists(self):
         for kind in ("mcp", "a2a"):
             for flag in ("owner_verified", "owner_edited"):

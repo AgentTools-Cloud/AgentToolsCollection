@@ -27,6 +27,9 @@ db=importlib.reload(db)
 assert_on_copy(path)
 
 db.init_db()
+# The copy inherits production's intake gate; these fixtures are written directly.
+with db.writer() as c:
+ db.set_meta(c,"intake_gate","off")
 from directory import a2a
 from fastapi.testclient import TestClient
 from server import app

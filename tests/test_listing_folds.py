@@ -132,27 +132,6 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
                 self.assertEqual({k: v for k, v in self.row(kind, keep)[0].items() if k != "last_seen"},
                                  {k: v for k, v in before[0].items() if k != "last_seen"})
 
-    def test_privacy_suppressed_copy_never_vouches_for_the_survivor(self):
-        from directory import wellknown_binding
-        for kind in ("a2a", "mcp"):
-            with self.subTest(kind=kind):
-                keep = self.legacy(kind, _row(kind, kind + "-pv-keep", endpoint=f"https://pv-{kind}.example/x",
-                                              source="registry-a"))
-                copy = _row(kind, kind + "-pv-copy", endpoint=f"https://pv-{kind}.example/x/", source="wellknown")
-                self.legacy(kind, copy)
-                self.fold(kind)
-                with db.writer() as conn:
-                    db._add_privacy_suppression(conn, kind, "source", "wellknown\0" + copy["source_id"],
-                                                "fixture", "test")
-                    conn.execute("UPDATE listing_sources SET last_seen=1 WHERE kind=? AND listing_id=?", (kind, keep))
-                    conn.execute(f"UPDATE {TABLE[kind]} SET last_seen=1 WHERE id=?", (keep,))
-                sources = "SELECT source, source_id, last_seen FROM listing_sources WHERE kind=? AND listing_id=?"
-                before = (self.query(sources, (kind, keep)), self.row(kind, keep))
-                for ingest in (_upsert(kind), lambda conn, row: wellknown_binding.upsert_listing(conn, kind, row)):
-                    with db.writer() as conn, self.assertRaises(db.PrivacySuppressedListingError):
-                        ingest(conn, deepcopy(copy))
-                self.assertEqual((self.query(sources, (kind, keep)), self.row(kind, keep)), before)
-
     def test_a2a_slash_variant_does_not_flip_a_healthy_address(self):
         lid = self.seed("a2a", _row("a2a", "healthy", endpoint="https://healthy.example/a2a"), health="ok")
         self.assertEqual(self.upsert("a2a", _row("a2a", "healthy-2", endpoint="https://healthy.example/a2a/")),

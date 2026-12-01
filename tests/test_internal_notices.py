@@ -147,12 +147,12 @@ class InternalNoticeTests(TemporaryDatabaseTestCase):
         for secret in ('private.example', 'owner@example.com', '10.20.30.40', 'x' * 40):
             self.assertNotIn(secret, raw)
 
-    def test_listing_purge_and_submission_delete_remove_linked_notices(self):
+    def test_listing_and_submission_delete_remove_linked_notices(self):
         row = _row('mcp', 'private-listed', source='submission')
         lid = self.seed('mcp', row)
         notices.store('submission', 'info', 'MCP 提交', 'listed', listing_kind='mcp', listing_id=lid)
         with db.writer() as conn:
-            db.privacy_purge_listing(conn, 'mcp', row['slug'], 'test')
+            conn.execute('DELETE FROM mcp_servers WHERE id=?', (lid,))
         self.assertEqual(self.query('SELECT * FROM internal_notices'), [])
         with db.writer() as conn:
             sid = db.create_submission(conn, {'name': 'Fixture', 'url': 'https://fixture.example/api'})

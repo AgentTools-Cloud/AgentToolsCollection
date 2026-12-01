@@ -531,11 +531,7 @@ async def get(slug: str, ctx: Context | None = None) -> dict[str, Any]:
     """
     with _open() as conn:
         row = directory_db.get_by_slug(conn, slug)
-        suppressed = directory_db.find_privacy_suppression_any(
-            conn, "x402", {"slug": slug}) if row is None else None
     if row is None:
-        if suppressed is not None:
-            return {"error": "not_found", "slug": slug}
         _log_call("get", ctx=ctx, args={"slug": slug}, result_n=0)
         return {"error": "not_found", "slug": slug}
     row = cards.build_service_card(row)
@@ -791,10 +787,6 @@ async def get_mcp_server(slug: str, ctx: Context | None = None) -> dict[str, Any
         slug: MCP server slug as returned by `search_mcp_servers` items.
     """
     with _open() as conn:
-        suppressed = directory_db.find_privacy_suppression_any(
-            conn, "mcp", {"slug": slug})
-        if suppressed is not None:
-            return {"error": "not_found", "message": f"No MCP server with slug {slug!r}"}
         mcp = directory_db.get_mcp_by_slug(conn, slug)
         if mcp:
             _log_call("get_mcp_server", ctx=ctx, args={"slug": slug},

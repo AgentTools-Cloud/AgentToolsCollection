@@ -243,28 +243,7 @@ def x402_page(
     )
 
 
-def _privacy_suppressed_response(kind: str, slug: str, detail: str):
-    with _conn() as conn:
-        suppressed = db.find_privacy_suppression_any(
-            conn, kind, {"slug": slug})
-    if suppressed is None:
-        return None
-    return Response(
-        content=json.dumps({"detail": detail}, separators=(",", ":")),
-        status_code=404,
-        media_type="application/json",
-        headers={
-            "X-Agent-Tools-Privacy-Suppressed": "1",
-        },
-    )
-
-
 def _retired_response(request: Request, kind: str, slug: str):
-    detail = {"x402": "service not found", "mcp": "mcp server not found",
-              "a2a": "a2a agent not found"}[kind]
-    suppressed = _privacy_suppressed_response(kind, slug, detail)
-    if suppressed is not None:
-        return suppressed
     with _conn() as conn:
         retired = db.get_retired_listing(conn, kind, slug, public=True)
         if retired:
@@ -321,8 +300,7 @@ def _detail_noindex(kind: str, listing_id) -> bool:
 
 # Whole sources deleted on purpose: every listing they produced is gone for
 # good (2026-09-14 Glama purge, 4,199 rows; its slugs all start "glama-").
-# Only these get 410; any other unknown slug stays a plain 404 so it cannot be
-# told apart from a privacy-suppressed one.
+# Only these get 410; any other unknown slug stays a plain 404.
 _PURGED_MCP_PREFIXES = ("glama-",)
 
 
@@ -399,7 +377,7 @@ def service_detail(request: Request, slug: str):
     with _conn() as c:
         svc = db.get_by_slug(c, slug)
     if not svc:
-        # Retired or privacy-suppressed slugs keep their 410/404 page; only a
+        # Retired slugs keep their 410 page; only a
         # slug that simply moved to another row is redirected.
         retired = _retired_response(request, "x402", slug)
         if retired is not None:
@@ -1139,10 +1117,6 @@ def api_service(slug: str):
     with _conn() as c:
         svc = db.get_by_slug(c, slug)
     if not svc:
-        suppressed = _privacy_suppressed_response(
-            "x402", slug, "service not found")
-        if suppressed is not None:
-            return suppressed
         with _conn() as c:
             retired = db.get_retired_listing(c, "x402", slug, public=True)
         if retired is not None:
@@ -1292,10 +1266,6 @@ def api_a2a_agent(slug: str):
     if moved:
         return Response(status_code=301, headers={"Location": f"/api/v1/a2a/agents/{moved}"})
     if not row:
-        suppressed = _privacy_suppressed_response(
-            "a2a", slug, "A2A agent not found")
-        if suppressed is not None:
-            return suppressed
         with _conn() as c:
             retired = db.get_retired_listing(c, "a2a", slug, public=True)
         if retired is not None:
@@ -1411,10 +1381,6 @@ def api_mcp_stats():
 
 @router.get("/api/v1/mcp/servers/{slug}", tags=["mcp"])
 def api_mcp_server(slug: str):
-    suppressed = _privacy_suppressed_response(
-        "mcp", slug, "MCP server not found")
-    if suppressed is not None:
-        return suppressed
     with _conn() as c:
         mcp = db.get_mcp_by_slug(c, slug)
         if mcp:
@@ -1571,19 +1537,6 @@ def _unsafe_url_error(message: str) -> HTTPException:
     )
 
 
-def _privacy_submission_error(kind: str) -> HTTPException:
-    detail = {"x402": "service not found", "mcp": "mcp server not found",
-              "a2a": "a2a agent not found"}[kind]
-    return HTTPException(
-        status_code=404,
-        detail=detail,
-        headers={
-            "X-Agent-Tools-Privacy-Suppressed": "1",
-            "Cache-Control": "no-store",
-        },
-    )
-
-
 def _retired_submission_error() -> HTTPException:
     return HTTPException(
         status_code=410,
@@ -1595,8 +1548,6 @@ def _assert_submission_allowed(kind: str, row: dict) -> None:
     try:
         with _conn() as conn:
             db.assert_listing_not_retired(conn, kind, row)
-    except db.PrivacySuppressedListingError as exc:
-        raise _privacy_submission_error(kind) from exc
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
 
@@ -1712,8 +1663,6 @@ async def api_submit(request: Request, payload: SubmissionPayload):
 
     try:
         stored = await run_in_threadpool(_submission_write, persist)
-    except db.PrivacySuppressedListingError as exc:
-        raise _privacy_submission_error("x402") from exc
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
     if isinstance(stored, dict):
@@ -2427,8 +2376,6 @@ async def api_submit_mcp(request: Request, payload: McpSubmissionPayload):
 
     try:
         created, x402, server_id = await run_in_threadpool(_submission_write, persist)
-    except db.PrivacySuppressedListingError as exc:
-        raise _privacy_submission_error("mcp") from exc
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
     if created == "held":
@@ -2573,8 +2520,6 @@ async def api_submit_a2a(request: Request, payload: A2ASubmissionPayload):
 
     try:
         created, x402 = await run_in_threadpool(_submission_write, persist)
-    except db.PrivacySuppressedListingError as exc:
-        raise _privacy_submission_error("a2a") from exc
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
     slug = row["slug"]
