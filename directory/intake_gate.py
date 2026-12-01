@@ -12,6 +12,9 @@ where every proposed address keeps one row and its outcome. This job decides the
   yes -> written; both say no -> "rejected", not written; a crawl proposing the address again is skipped,
   a submission of it is reviewed again; nothing answered -> "unreachable", looked at again when proposed
   after a week; anything else -> "manual", counted in Notice and decided with `jobs intake-resolve`.
+
+It runs when a crawl job ends (crawl, crawl-code, m8ven-leads, reverify) and as soon as a submission is queued
+(db.request_intake_review, agent-tools-intake-review.path); 2026-12-02, in place of the hourly timer.
 """
 from __future__ import annotations
 
@@ -324,11 +327,22 @@ def _breaks_rule(cand):
     return None
 
 
-def run(limit=300, workers=4):
+def _submitted(cand):
+    return cand.get("source") == "submission" or '"submission"' in (cand.get("sources_json") or "")
+
+
+def _next_batch(taken, limit):
+    """Pending candidates this run has not taken yet, oldest first; submissions go first, in a batch of their own."""
     with closing(db.connect(read_only=True)) as conn:
-        cands = [dict(r) for r in conn.execute(
-            "SELECT * FROM intake_candidates WHERE state='pending' ORDER BY first_seen, id LIMIT ?", (limit,))]
-    random.shuffle(cands)  # spreads one host's candidates over the run
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM intake_candidates WHERE state='pending' ORDER BY first_seen, id")]
+    rows = [r for r in rows if r["id"] not in taken]
+    return ([r for r in rows if _submitted(r)] or rows)[:limit]
+
+
+def run(limit=300, workers=4):
+    """Review everything pending, `limit` at a time, including what is queued while it runs (2026-12-02: started
+    after each crawl job and on each submission instead of hourly)."""
     model = ar.config()[2]
     counts = Counter()
     lock = threading.Lock()
@@ -386,18 +400,25 @@ def run(limit=300, workers=4):
                                                  "second": result["second"], "trace": result["trace"],
                                                  "problem": result["problem"]}, result["usage"])
 
-    kept = []
-    for cand in cands:
-        rule = _breaks_rule(cand)
-        if rule:
-            drop_candidate(cand["id"], rule)
-            count("dropped")
-        else:
-            kept.append(cand)
-    with ThreadPoolExecutor(max(1, workers)) as pool:
-        list(pool.map(review, [p for p in pool.map(probe, kept) if p]))
-    summary = dict(counts, selected=len(cands))
-    if cands:
+    taken = set()
+    while True:
+        cands = _next_batch(taken, limit)
+        if not cands:
+            break
+        taken.update(c["id"] for c in cands)  # one try per run: what stays pending waits for the next run
+        random.shuffle(cands)  # spreads one host's candidates over the batch
+        kept = []
+        for cand in cands:
+            rule = _breaks_rule(cand)
+            if rule:
+                drop_candidate(cand["id"], rule)
+                count("dropped")
+            else:
+                kept.append(cand)
+        with ThreadPoolExecutor(max(1, workers)) as pool:
+            list(pool.map(review, [p for p in pool.map(probe, kept) if p]))
+    summary = dict(counts, selected=len(taken))
+    if taken:
         _publish_day()
     return summary
 

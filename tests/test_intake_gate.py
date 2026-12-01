@@ -1,8 +1,10 @@
 """Agent review before a listing is written (directory/intake_gate.py, 2026-12-01). Offline: probes and
 model calls are replaced; the database is a temporary file."""
 import json
+import os
 import time
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 from directory import db, ingestion, intake_gate, jobs, notices, routes
@@ -248,6 +250,38 @@ class RunTests(GateTestCase):
         self.assertEqual(self.candidates(), [])
         self.assertEqual(self.query("SELECT COUNT(*) AS n FROM retired_listings")[0]["n"], 0)
 
+    def test_submissions_go_first_and_what_is_queued_during_the_run_is_reviewed_before_it_ends(self):
+        for label, source in (("a", "fixture"), ("b", "fixture"), ("sub", "submission")):
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label, source=source))
+        seen = []
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            seen.append(row["name"])
+            if row["name"] == "a":
+                with self.assertRaises(db.IntakeHeld):
+                    self.propose("mcp", _row("mcp", "late"))
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": {"mcp_server": "x"}}, True
+
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review") as review,
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        review.assert_not_called()
+        self.assertEqual((seen[0], sorted(seen[1:3]), seen[3:]), ("sub", ["a", "b"], ["late"]))
+        self.assertEqual((result["selected"], result["confirmed"], result["write"]), (4, 4, 4))
+        self.assertEqual({c["state"] for c in self.candidates()}, {"approved"})
+
+    def test_what_stays_pending_is_tried_once_per_run(self):
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "flaky"))
+        with (patch.object(intake_gate, "collect", side_effect=OSError("down")) as collect,
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        self.assertEqual((collect.call_count, result["errors"], result["selected"]), (1, 1, 1))
+        self.assertEqual(self.candidates()[0]["state"], "pending")
+
     def test_a_refusal_needs_both_reviewers(self):
         decide = intake_gate.decide
         self.assertEqual(decide("mcp", {"verdict": "mcp"}, {"verdict": "not_mcp", "confidence": "high"}, None), "manual")
@@ -290,6 +324,9 @@ class X402SubmissionTests(GateTestCase):
               patch.object(jobs.mailer, "send_approval_email") as approval):
             first = jobs.review_submission(sub_id, "auto-review (test)")
             self.assertEqual(first["status"], "queued_for_review")
+            request = db.intake_review_request_path()
+            self.assertEqual((os.path.dirname(request), os.path.exists(request)),
+                             (os.path.dirname(self.path), True))
             self.assertEqual(self.query("SELECT status FROM submissions WHERE id=?", (sub_id,))[0]["status"], "queued")
             self.assertEqual(self.listings("x402"), [])
             approval.assert_not_called()
@@ -324,8 +361,21 @@ def test_mcp_and_a2a_submissions_are_queued(tmp_path, monkeypatch):
     assert mcp.json()["status"] == "queued_for_review"
     assert a2a.status_code == 202, a2a.text
     assert a2a.json()["status"] == "queued_for_review"
+    assert (tmp_path / "intake-review.kick").exists()
     with closing(real_connect(str(database), read_only=True)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM mcp_servers").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM a2a_agents").fetchone()[0] == 0
         kinds = sorted(r[0] for r in conn.execute("SELECT kind FROM intake_candidates"))
     assert kinds == ["a2a", "mcp"]
+
+
+def test_the_review_runs_after_each_crawl_job_and_on_request_not_hourly():
+    units = Path(__file__).resolve().parents[1] / "deploy/live/etc/systemd/system"
+    request = "/opt/mcpserver/data/intake-review.kick"
+    assert os.path.basename(request) == os.path.basename(db.intake_review_request_path())
+    assert "PathExists=%s\n" % request in (units / "agent-tools-intake-review.path").read_text()
+    assert "ExecStartPre=/bin/rm -f %s\n" % request in (units / "agent-tools-intake-review.service").read_text()
+    assert not (units / "agent-tools-intake-review.timer").exists()
+    for job in ("crawl", "crawl-code", "m8ven-leads", "reverify"):
+        drop_in = units / ("agent-tools-%s.service.d" % job) / "intake-review.conf"
+        assert "ExecStopPost=/bin/touch %s\n" % request in drop_in.read_text()

@@ -2383,6 +2383,7 @@ async def api_submit_mcp(request: Request, payload: McpSubmissionPayload):
     except db.RetiredListingError as exc:
         raise _retired_submission_error() from exc
     if created == "held":
+        db.request_intake_review()
         await run_in_threadpool(
             directory_mailer.send_admin_notification,
             "MCP submission", name, "pending",
@@ -2528,6 +2529,7 @@ async def api_submit_a2a(request: Request, payload: A2ASubmissionPayload):
         raise _retired_submission_error() from exc
     slug = row["slug"]
     if created == "held":
+        db.request_intake_review()
         await run_in_threadpool(
             directory_mailer.send_admin_notification,
             "A2A submission", row.get("name") or slug, "pending",

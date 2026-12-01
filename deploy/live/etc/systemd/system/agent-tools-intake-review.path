@@ -1,0 +1,9 @@
+[Unit]
+Description=agent-tools intake review on request (a crawl job ended, or a submission was queued)
+
+[Path]
+PathExists=/opt/mcpserver/data/intake-review.kick
+Unit=agent-tools-intake-review.service
+
+[Install]
+WantedBy=paths.target

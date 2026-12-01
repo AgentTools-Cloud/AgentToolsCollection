@@ -2504,6 +2504,7 @@ def _approve(sub_id: int, note: str | None = None,
         return {"owner_locked": True, "name": name, "url": url}
     if outcome.get("held"):
         log.info("approve #%d: queued for intake review #%d", sub_id, outcome["held"])
+        db.request_intake_review()
         return {"held": outcome["held"], "name": name, "url": url}
     created = outcome["created"]
     service["slug"] = outcome.get("slug") or service["slug"]

@@ -1781,6 +1781,21 @@ def intake_hold(conn, kind: str, row: dict, now: int, src: tuple, listing_id: in
     raise IntakeHeld(kind, int(cand["id"]))
 
 
+def intake_review_request_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(DEFAULT_DB_PATH)), "intake-review.kick")
+
+
+def request_intake_review() -> None:
+    """Have the intake review run now (2026-12-02): agent-tools-intake-review.path starts it while this file
+    exists, and the run deletes the file first, so a request made during a run gets a run of its own. Call it
+    after the proposal's transaction has committed."""
+    try:
+        with open(intake_review_request_path(), "w", encoding="utf-8") as fh:
+            fh.write("%d\n" % int(time.time()))
+    except OSError as exc:
+        logging.getLogger(__name__).warning("intake review request not written: %s", exc)
+
+
 def _intake_address_change(conn, kind: str, existing, row: dict, now: int, src: tuple) -> None:
     """A source moved an existing listing to a new address: keep the stored one until the
     review approves the move."""
