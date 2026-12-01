@@ -18,9 +18,11 @@ import random
 import secrets
 import hashlib
 import hmac
+import html
 import idna
 import re
 import traceback
+import unicodedata
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Callable
@@ -1527,6 +1529,33 @@ def _as_int(value):
         return None
 
 
+PLAIN_TEXT_FIELDS = ("name", "description")
+_HTML_ENTITY = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+
+
+def _decode_entity(match: re.Match) -> str:
+    # Bare "&region=" in a URL is no entity; only complete ones that decode to printable text count.
+    text = html.unescape(match.group(0))
+    if not text or text == match.group(0) or any(
+            ch == "\ufffd" or (unicodedata.category(ch) == "Cc" and ch not in "\t\n\r")
+            for ch in text):
+        return match.group(0)
+    return text
+
+
+def plain_text(value):
+    """Listing text with HTML entities decoded once (x402scan sends page titles as "Apps &amp; Tools")."""
+    if not isinstance(value, str) or "&" not in value:
+        return value
+    return _HTML_ENTITY.sub(_decode_entity, value)
+
+
+def _plain_row_text(row: dict) -> None:
+    for field in PLAIN_TEXT_FIELDS:
+        if row.get(field):
+            row[field] = plain_text(row[field])
+
+
 def _exact_endpoint(url: str) -> str:
     """HTTP endpoint key preserving path case and query semantics."""
     return exact_endpoint(url)
@@ -1678,6 +1707,7 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
     still need as a Python value before calling, or pass a copy.
     """
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
+    _plain_row_text(row)
     assert_listing_not_retired(conn, "x402", row)
     now = int(time.time())
     # Capture provenance before dedup logic can rewrite it (first-source-wins).
@@ -4081,6 +4111,8 @@ def owned_card_refresh(existing, card_row: dict, declared=()) -> dict:
         if field in edited:
             continue
         value = card_row.get(field)
+        if field in PLAIN_TEXT_FIELDS:
+            value = plain_text(value)
         if value in (None, "", [], {}):
             continue
         value = _to_json(value) if field in _A2A_JSON_COLS else value
@@ -4105,6 +4137,7 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     if folded is not None:
         # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
         return False, touch_fold_survivor(conn, "a2a", folded, row)
+    _plain_row_text(row)
     assert_listing_not_retired(conn, "a2a", row)
     now = int(time.time())
     _src = (row.get("source"), row.get("source_id"), row.get("source_url"))
@@ -4562,6 +4595,7 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
     if folded is not None:
         # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
         return False, touch_fold_survivor(conn, "mcp", folded, row)
+    _plain_row_text(row)
     assert_listing_not_retired(conn, "mcp", row)
     now = int(time.time())
     # Must be read before the cross-source branch below rewrites row["source"]

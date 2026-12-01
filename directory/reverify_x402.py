@@ -876,7 +876,8 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                         edited = set(json.loads(row["owner_edited"] or "[]"))
                     except (TypeError, ValueError):
                         continue
-                    values = {k: v for k, v in (("name", name), ("description", desc))
+                    values = {k: v for k, v in (("name", db.plain_text(name)),
+                                                ("description", db.plain_text(desc)))
                               if v and k not in edited}
                     if not values or _privacy_suppressed_metadata(c, **values):
                         continue

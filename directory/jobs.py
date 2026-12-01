@@ -1374,7 +1374,8 @@ def _apply_mcp_official(c, official, now) -> None:
         except (TypeError, ValueError):
             continue
         values = {k: v for k, v in fields.items() if k not in edited}
-        text = {k: v for k, v in values.items() if k in ("name", "description", "homepage_url")}
+        text = {k: db.plain_text(v) if k in db.PLAIN_TEXT_FIELDS else v
+                for k, v in values.items() if k in ("name", "description", "homepage_url")}
         if text:
             c.execute("UPDATE mcp_servers SET " + ", ".join(k + "=?" for k in text)
                       + " WHERE id=?", [*text.values(), sid])
