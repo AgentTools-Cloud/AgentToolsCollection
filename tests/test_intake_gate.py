@@ -5,7 +5,7 @@ import time
 from contextlib import closing
 from unittest.mock import patch
 
-from directory import agent_review, db, ingestion, intake_gate, jobs, notices, routes
+from directory import db, ingestion, intake_gate, jobs, notices, routes
 from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row, _upsert
 from test_submission_routes import _client, _noop_public_url, _route_database
 
@@ -104,7 +104,7 @@ class OutcomeTests(GateTestCase):
             self.propose(kind, _row(kind, label, endpoint, **extra))
         return caught.exception.candidate_id
 
-    def test_written_listing_has_all_sources_and_skips_the_shadow_review(self):
+    def test_written_listing_has_all_sources_and_a_review_record(self):
         cid = self.held("mcp", "good")
         with self.assertRaises(db.IntakeHeld):
             self.propose("mcp", dict(_row("mcp", "good"), source="other", source_id="o-1",
@@ -115,8 +115,8 @@ class OutcomeTests(GateTestCase):
         self.assertEqual(listing["id"], listing_id)
         sources = {r["source"] for r in self.query("SELECT source FROM listing_sources WHERE kind='mcp'")}
         self.assertEqual(sources, {"fixture", "other"})
-        with closing(db.connect(read_only=True)) as conn:
-            self.assertEqual(agent_review.pending(conn, "mcp"), [])
+        (review,) = self.query("SELECT listing_id, mode, action FROM agent_reviews")
+        self.assertEqual((review["listing_id"], review["mode"], review["action"]), (listing_id, "intake", "keep"))
         (cand,) = self.candidates()
         self.assertEqual((cand["state"], cand["listing_id"], cand["tokens_in"]), ("approved", listing_id, 10))
         created, again = self.propose("mcp", _row("mcp", "good", description="later"))

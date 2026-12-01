@@ -1,37 +1,33 @@
-"""Model review of A2A, MCP and x402 listings in two steps. Shadow mode by default.
+"""Probes and the two model reviewers for A2A, MCP and x402 listings, used by the intake review
+(directory/intake_gate.py) before a listing is written.
 
 0. MCP and x402 first get the directory's own protocol check: an MCP server that answers initialize
-   (or gates itself with published OAuth resource metadata) and an x402 URL the verifier confirms are
-   kept without a model.
+   (or gates itself with published OAuth resource metadata) and an x402 URL the verifier confirms
+   need no model to confirm the protocol.
 1. A first reviewer reads the read-only probe replies for one listing and gives a verdict.
 2. A second reviewer re-checks it. When the record does not settle the question it investigates
    with read-only tools (fetch a page on the listing's own sites, re-run the same probes); what it
-   still cannot settle is "undecidable" and goes to the Notice review queue.
+   still cannot settle is "undecidable".
 
-Every outcome is stored in agent_reviews. In shadow mode no listing is changed. No request calls a
-tool or pays for a resource. The only A2A message sent carries no content: an empty message/send
-(or SendMessage), which a compliant agent rejects as invalid params without doing any work. It shows
-whether an agent that does not implement task lookups implements the message method.
+No request calls a tool or pays for a resource. The only A2A message sent carries no content: an
+empty message/send (or SendMessage), which a compliant agent rejects as invalid params without doing
+any work. It shows whether an agent that does not implement task lookups implements the message method.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
-import random
 import re
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from . import crawlers, db, mcp_auth_discovery, notices, public_http
+from . import crawlers, db, mcp_auth_discovery, public_http
 from .a2a_readiness import _site
 
 log = logging.getLogger(__name__)
@@ -52,8 +48,6 @@ UNKNOWN_METHOD = re.compile(r"\b(?:method|operation)\b.{0,40}?\b(?:not found|unk
                             r"not implemented)|\bunknown (?:method|operation)\b|\bnot implemented\b", re.I | re.S)
 MESSAGE_METHODS = ("message/send", "SendMessage")
 CONTROL_METHOD = "agent-tools.cloud/no-such-method"
-ACTIONS = ("keep", "fix_address", "retire_add_mcp", "retire", "retire_discontinued", "undecidable", "owner")
-LONG_DEAD_DAYS = 30
 MCP_INIT_LATEST = dict(MCP_INIT, protocolVersion=crawlers.MCP_LATEST_REVISION)
 
 READING = """Reading replies:
@@ -97,7 +91,6 @@ When you are done, reply without a tool call, with exactly one JSON object:
 agree is true only when your final verdict equals the first reviewer's and, for a2a_other_address, the address is the same.
 
 """ + VERDICTS
-PROMPT_VERSION = hashlib.sha256((FIRST_SYSTEM + SECOND_SYSTEM).encode()).hexdigest()[:12]
 
 
 def _tool(name, text):
@@ -190,16 +183,12 @@ Worth checking: the publisher's documentation naming its paid endpoints and thei
                + "\n\n" + X402_VERDICTS)
 PROMPTS = {"a2a": (FIRST_SYSTEM, SECOND_SYSTEM, TOOLS), "mcp": (MCP_FIRST, MCP_SECOND, MCP_TOOLS),
            "x402": (X402_FIRST, X402_SECOND, X402_TOOLS)}
-PROMPT_VERSIONS = {k: hashlib.sha256((f + s).encode()).hexdigest()[:12] for k, (f, s, _) in PROMPTS.items()}
 
 
 def config():
     def env(name):
         return (os.getenv("AGENT_TOOLS_REVIEW_" + name) or os.getenv("AGENT_TOOLS_ADJUDICATOR_" + name) or "").strip()
     return env("BASE_URL").rstrip("/"), env("API_KEY"), env("MODEL")
-
-
-MODE = "shadow"  # verdicts are recorded and only undecided ones are queued; no listing is changed yet
 
 
 # ---------------------------------------------------------------- probes
@@ -902,48 +891,9 @@ def claim_problem(verdict, rec, trace):
     return None
 
 
-def decide(verdict, problem, row, has_mcp_listing, kind="a2a"):
-    """Map the second reviewer's verdict to an action."""
-    v = (verdict or {}).get("verdict")
-    confident = (verdict or {}).get("confidence") in ("high", "medium")
-    if kind != "a2a":
-        if v == kind and confident:
-            return "keep"
-        if row.get("owner_verified") or row.get("owner_edited"):
-            return "owner"
-        if not confident or problem or v not in (kind + "_other_address", "not_" + kind, "discontinued"):
-            return "undecidable"
-        if v == kind + "_other_address":
-            return "fix_address"
-        return "retire_discontinued" if v == "discontinued" else "retire"
-    if v == "a2a" and confident:
-        return "keep"
-    if row.get("owner_verified") or row.get("owner_edited"):
-        return "owner"  # claimed listings are left to their owners: recorded only, never changed or queued
-    if v == "mcp_only" and problem == "mcp_address_not_confirmed":
-        # Still not an A2A agent. The MCP intake lists the server only if it answers initialize;
-        # otherwise the case goes to Notice instead of being retired.
-        problem = None
-    if not confident or problem or v not in ("a2a_other_address", "mcp_only", "not_a2a"):
-        return "undecidable"
-    if v == "a2a_other_address":
-        return "fix_address"
-    if v == "mcp_only" and verdict.get("mcp_address") and not has_mcp_listing:
-        return "retire_add_mcp"
-    return "retire"
-
-
-# ---------------------------------------------------------------- run
+# ---------------------------------------------------------------- listings and hosts
 
 LISTING = {"a2a": ("a2a_agents", "endpoint_url"), "mcp": ("mcp_servers", "endpoint_url"), "x402": ("services", "url")}
-COLUMNS = {
-    "mcp": ("id", "slug", "name", "description", "endpoint_url", "homepage_url", "source", "source_code_url", "health",
-            "conformance", "http_status", "down_since", "last_success_at", "created_at", "owner_verified",
-            "owner_edited"),
-    "x402": ("id", "slug", "name", "description", "url", "mcp_url", "openapi_url", "well_known_url", "source",
-             "price_min", "price_max", "currency", "health", "x402_ok", "http_status", "down_since", "created_at",
-             "owner_verified", "owner_edited"),
-}
 _HOST_LOCKS: dict = {}
 _HOST_LOCKS_GUARD = threading.Lock()
 
@@ -962,134 +912,3 @@ def _scope_urls(kind, row, rec):
     if kind == "mcp":
         return [row.get("endpoint_url"), row.get("homepage_url"), row.get("source_code_url")]
     return [row.get("url"), row.get("mcp_url"), row.get("openapi_url"), row.get("well_known_url")]
-
-
-def review_one(row, sources, kind="a2a", rec=None):
-    t0 = time.monotonic()
-    first_system, second_system, tools = PROMPTS[kind]
-    if kind == "a2a":
-        rec = collect_a2a(row)
-        payload = evidence(rec, row)
-        extra = {"more_card_fields": {k: row.get(k) for k in ("provider_url", "homepage_url", "documentation_url")}}
-    else:
-        payload, extra = EVIDENCE[kind](rec, row), {}
-    first, u1 = first_review(payload, first_system)
-    scope = Scope(_scope_urls(kind, row, rec), [urlsplit(u).hostname for u in sources])
-    second, trace, u2, turns = second_review(
-        {"evidence": payload, "first_review": first, **extra,
-         "source_pages": sources, "allowed_domains": scope.describe()}, scope, second_system, tools)
-    return {"evidence": payload, "first": first, "second": second, "trace": trace, "turns": turns,
-            "problem": claim_problem(second, rec, trace),
-            "usage": {"prompt_tokens": u1["prompt_tokens"] + u2["prompt_tokens"],
-                      "completion_tokens": u1["completion_tokens"] + u2["completion_tokens"]},
-            "seconds": round(time.monotonic() - t0, 1)}
-
-
-def _program_result(kind, rec, row):
-    return {"evidence": EVIDENCE[kind](rec, row), "first": None, "trace": [], "turns": 0, "problem": None,
-            "second": {"verdict": kind, "confidence": "high", "reason": "程序探测确认"},
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "program": True}
-
-
-def pending(conn, kind="a2a", limit=300):
-    """Listings with no review yet for their current address, newest first (MCP: remote servers only)."""
-    if kind == "a2a":
-        rows = conn.execute(
-            "SELECT a.* FROM a2a_agents a LEFT JOIN agent_reviews r ON r.kind='a2a' AND r.listing_id=a.id "
-            "AND r.endpoint=COALESCE(a.endpoint_url,'') WHERE r.id IS NULL ORDER BY a.created_at DESC, a.id DESC "
-            "LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in rows]
-    table, col = LISTING[kind]
-    rows = conn.execute(
-        f"SELECT {', '.join('t.' + c for c in COLUMNS[kind])} FROM {table} t LEFT JOIN agent_reviews r "
-        f"ON r.kind=? AND r.listing_id=t.id AND r.endpoint=t.{col} WHERE r.id IS NULL "
-        f"AND COALESCE(t.{col},'')<>'' ORDER BY t.created_at DESC, t.id DESC LIMIT ?", (kind, limit)).fetchall()
-    return [dict(r) for r in rows]
-
-
-def _sources(conn, kind, ids):
-    out = {}
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
-        for r in conn.execute(f"SELECT listing_id, source_url FROM listing_sources WHERE kind=? AND source_url IS "
-                              f"NOT NULL AND listing_id IN ({','.join('?' * len(chunk))})", (kind, *chunk)):
-            out.setdefault(r["listing_id"], []).append(r["source_url"])
-    return out
-
-
-def run(kind="a2a", limit=300, workers=4, skip_long_dead=False):
-    table, col = LISTING[kind]
-    with closing(db.connect(read_only=True)) as conn:
-        rows = pending(conn, kind, limit)
-        sources = _sources(conn, kind, [r["id"] for r in rows])
-    cutoff = time.time() - LONG_DEAD_DAYS * 86400
-    long_dead = [r for r in rows if r.get("down_since") and r["down_since"] < cutoff]
-    if skip_long_dead:
-        rows = [r for r in rows if not (r.get("down_since") and r["down_since"] < cutoff)]
-    random.shuffle(rows)  # spreads one host's listings over the run
-    rows.sort(key=lambda r: bool(r.get("down_since") and r["down_since"] < cutoff))  # long-dead ones last
-    counts = {a: 0 for a in ACTIONS}
-    counts.update(errors=0, program=0)
-    lock = threading.Lock()
-    model = config()[2]
-
-    def one(row):
-        endpoint = row.get(col) or ""
-        try:
-            if kind == "a2a":
-                result = review_one(row, sources.get(row["id"], [])[:5])
-            else:
-                with _host_lock(endpoint):
-                    rec = COLLECT[kind](row)
-                result = (_program_result(kind, rec, row) if CONFIRMED[kind](rec)
-                          else review_one(row, sources.get(row["id"], [])[:5], kind, rec))
-        except Exception as exc:  # noqa: BLE001 - the listing is retried next run
-            log.warning("agent review failed for %s #%s: %s", kind, row["id"], type(exc).__name__)
-            with lock:
-                counts["errors"] += 1
-            return
-        program = bool(result.get("program"))
-        with db.writer() as conn:
-            if conn.execute(f"SELECT 1 FROM {table} WHERE id=? AND COALESCE({col},'')=?",
-                            (row["id"], endpoint)).fetchone() is None:
-                return  # changed or removed meanwhile; reviewed again next run
-            has_mcp = False
-            if kind == "a2a":
-                mcp_address = (result["second"] or {}).get("mcp_address")
-                has_mcp = bool(mcp_address) and db._find_exact_endpoint_row(
-                    conn, "mcp_servers", ("endpoint_url",), mcp_address) is not None
-            action = decide(result["second"], result["problem"], row, has_mcp, kind)
-            conn.execute(
-                "INSERT OR REPLACE INTO agent_reviews (kind,listing_id,endpoint,mode,action,verdict,first_json,"
-                "second_json,trace_json,evidence_json,problem,model,prompt_version,tokens_in,tokens_out,"
-                "created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (kind, row["id"], endpoint, MODE, action,
-                 (result["second"] or {}).get("verdict"), json.dumps(result["first"], ensure_ascii=False),
-                 json.dumps(result["second"], ensure_ascii=False), json.dumps(result["trace"], ensure_ascii=False),
-                 json.dumps(result["evidence"], ensure_ascii=False, default=str), result["problem"],
-                 "program" if program else model, PROMPT_VERSIONS[kind], result["usage"]["prompt_tokens"],
-                 result["usage"]["completion_tokens"], int(time.time())))
-            if action == "undecidable":
-                notices.queue_review(conn, kind, row["id"], "manual",
-                                     verdict=(result["second"] or {}).get("verdict"),
-                                     confidence=(result["second"] or {}).get("confidence"),
-                                     reason=(result["second"] or {}).get("reason"), model=model,
-                                     prompt_version=PROMPT_VERSIONS[kind])
-        with lock:
-            counts[action] += 1
-            counts["program"] += program
-
-    with ThreadPoolExecutor(max(1, workers)) as pool:
-        list(pool.map(one, rows))
-    reviewed = sum(counts[a] for a in ACTIONS)
-    if reviewed or counts["errors"]:
-        notices.store("agent_review", "info", f"{kind} · 模型审查（影子）",
-                      f"本次审查 {reviewed} 条（程序确认 {counts['program']}）：保留 {counts['keep']}，"
-                      f"改地址 {counts['fix_address']}，补收 MCP 后下架 {counts['retire_add_mcp']}，"
-                      f"下架 {counts['retire'] + counts['retire_discontinued']}，"
-                      f"进 Notice {counts['undecidable']}，已认领不处理 {counts['owner']}，失败 {counts['errors']}。"
-                      "影子模式：除进 Notice 外未改任何条目。",
-                      event_key=notices.routine_day_key("agent_review_" + kind),
-                      data={k: v for k, v in counts.items()})
-    return {"mode": MODE, "selected": len(rows), "long_dead_skipped": len(long_dead) if skip_long_dead else 0,
-            **counts}

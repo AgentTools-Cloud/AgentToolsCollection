@@ -2846,12 +2846,6 @@ def main(argv=None) -> int:
     p_review_resolve.add_argument("kind", choices=("x402", "mcp", "a2a"))
     p_review_resolve.add_argument("listing_id", type=int)
     p_review_resolve.add_argument("--resolution", required=True)
-    p_agent_review = sub.add_parser("agent-review")
-    p_agent_review.add_argument("--kind", choices=("a2a", "mcp", "x402"), default="a2a")
-    p_agent_review.add_argument("--limit", type=int, default=300)
-    p_agent_review.add_argument("--workers", type=int, default=4)
-    p_agent_review.add_argument("--skip-long-dead", action="store_true",
-                                help="leave listings down for over 30 days for a later run")
     p_intake_gate = sub.add_parser("intake-gate", help="hold new listings for the agent review (on/off)")
     p_intake_gate.add_argument("state", choices=("on", "off", "status"))
     p_intake_review = sub.add_parser("intake-review", help="review held proposals before they are written")
@@ -2986,12 +2980,6 @@ def main(argv=None) -> int:
         return cmd_review_load(args.path)
     if args.cmd == "review-resolve":
         return cmd_review_resolve(args.kind, args.listing_id, args.resolution)
-    if args.cmd == "agent-review":
-        from . import agent_review
-        result = agent_review.run(args.kind, limit=args.limit, workers=args.workers,
-                                  skip_long_dead=args.skip_long_dead)
-        print(json.dumps(result, sort_keys=True))
-        return 0
     if args.cmd in ("intake-gate", "intake-review", "intake-list", "intake-resolve"):
         from . import intake_gate
         return intake_gate.cli(args)
