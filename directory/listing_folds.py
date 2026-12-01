@@ -5,7 +5,8 @@
 Dry run by default. One address means the same endpoint up to a trailing slash. The survivor
 is the oldest claimed listing, else one the protocol review confirmed, else a healthy one, else
 the oldest. Claimed listings are never folded or changed: a group that holds two of them keeps
-both (reported for the owner). The survivor's own data is not changed:
+both (reported for the owner); only fold_into(owner_approved=True), for a fold the owner asked
+for, takes a claimed copy. The survivor's own data is not changed:
 each copy's source pointers, owner edits, well-known bindings and claim invitations move to it,
 its health history is dropped and its row deleted. The copy's slug and source identities go to
 listing_folds, so its page answers 301 and its source keeps vouching for the survivor instead
@@ -58,13 +59,13 @@ def _record_folds(conn, kind, slug, url, identities, survivor_id) -> None:
              None if source_id is None else str(source_id), survivor_id, now))
 
 
-def fold_into(conn, kind: str, survivor_id: int, absorbed_id: int) -> dict:
+def fold_into(conn, kind: str, survivor_id: int, absorbed_id: int, *, owner_approved: bool = False) -> dict:
     table = TABLES[kind]
     keep = conn.execute("SELECT * FROM %s WHERE id=?" % table, (survivor_id,)).fetchone()
     drop = conn.execute("SELECT * FROM %s WHERE id=?" % table, (absorbed_id,)).fetchone()
     if keep is None or drop is None or survivor_id == absorbed_id:
         raise ValueError("fold_into: %s/%s not two listings" % (survivor_id, absorbed_id))
-    if _claimed(drop):
+    if _claimed(drop) and not owner_approved:
         raise ValueError("fold_into: a claimed listing is never folded into another")
     # The survivor's own identities must keep updating it, so they are never recorded as folds.
     _record_folds(conn, kind, drop["slug"], drop["endpoint_url"],

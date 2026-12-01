@@ -30,6 +30,21 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
         with db.writer(immediate=True) as conn:
             return (listing_folds.fold_retired_duplicates if retired else listing_folds.fold_groups)(conn, kind)
 
+    def test_claimed_copy_folds_only_when_its_owner_asks(self):
+        keep = self.legacy("mcp", _row("mcp", "own-old", endpoint="https://own.example/mcp/", source="registry-a"))
+        copy = self.legacy("mcp", _row("mcp", "own-new", endpoint="https://own.example/mcp", source="registry-b"))
+        with db.writer() as conn:
+            conn.execute("UPDATE mcp_servers SET owner_verified=1 WHERE id IN (?,?)", (keep, copy))
+        with db.writer(immediate=True) as conn:
+            with self.assertRaises(ValueError):
+                listing_folds.fold_into(conn, "mcp", keep, copy)
+            self.assertEqual(listing_folds.fold_groups(conn, "mcp")["folded"], 0)
+            listing_folds.fold_into(conn, "mcp", keep, copy, owner_approved=True)
+        self.assertEqual([r["id"] for r in self.query("SELECT id FROM mcp_servers")], [keep])
+        self.assertEqual(self.source_names("mcp", keep), {"registry-a", "registry-b"})
+        with closing(db.connect(read_only=True)) as conn:
+            self.assertEqual(db.resolve_folded_slug(conn, "mcp", "own-new"), "own-old")
+
     def test_slash_variant_from_another_source_joins_the_listing(self):
         for kind in ("a2a", "mcp"):
             with self.subTest(kind=kind):

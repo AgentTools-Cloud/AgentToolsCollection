@@ -2036,7 +2036,7 @@ def api_claim_methods():
              response_model=ServiceClaimResponse, responses=_SERVICE_CLAIM_ERRORS,
              dependencies=[Depends(_SERVICE_CLAIM_AUTH)])
 async def api_open_service_claim(request: Request, payload: ServiceClaimRequest):
-    """Request proof for one exact public HTTPS URL, including its query.
+    """Request proof for one public HTTPS URL, including its query (a trailing slash does not matter).
 
     Supply the complete service URL. It grants no rights until fresh proof
     is published and verified. The token
@@ -2191,7 +2191,8 @@ async def api_get_listing(request: Request, kind: str, slug: str):
         "endpoint_fields": list(db._ENDPOINT_FIELDS.get(kind, ())),
         "note": ("Changing an endpoint clears the measured columns: a listing "
                  "cannot carry a reputation to a different address. The new "
-                 "endpoint must be an exact URL or whole host you have already verified."),
+                 "endpoint must be a URL (a trailing slash aside) or whole host you have "
+                 "already verified."),
     }, headers={"Cache-Control": "private, no-store"})
 
 

@@ -64,14 +64,50 @@ class ScopedOwnershipTests(OwnershipFixture):
             self.assertIsNone(ownership.owner_of_host(conn, "platform.example"))
             self.assertEqual(ownership.hosts_for_user(conn, self.uid), ["owned.example"])
 
-    def test_path_claim_only_matches_the_exact_endpoint(self):
+    def test_path_claim_matches_its_endpoint_up_to_a_trailing_slash(self):
         claim_id = self.add_scope("/team/one/mcp")
         with closing(db.connect(read_only=True)) as conn:
-            owner = ownership.owner_for_url(conn, "https://PLATFORM.EXAMPLE:443/team/one/mcp")
-            self.assertEqual(owner["id"], claim_id)
-            for path in ("/team/two/mcp", "/team/one/mcp/child", "/team/one/mcp-other", "/team/one/mcp/"):
+            for path in ("/team/one/mcp", "/team/one/mcp/"):
+                with self.subTest(path=path):
+                    owner = ownership.owner_for_url(conn, "https://PLATFORM.EXAMPLE:443" + path)
+                    self.assertEqual(owner["id"], claim_id)
+            for path in ("/team/two/mcp", "/team/one/mcp/child", "/team/one/mcp-other"):
                 with self.subTest(path=path):
                     self.assertIsNone(ownership.owner_for_url(conn, "https://platform.example" + path))
+
+    def test_exact_claim_wins_over_another_users_slash_variant(self):
+        with db.writer() as conn:
+            other = conn.execute(
+                "INSERT INTO users(provider,provider_uid,login,status,created_at) "
+                "VALUES('github','slash-other','slash-other','active',1)").lastrowid
+        mine = self.add_scope("/svc/mcp/")
+        theirs = self.add_scope("/svc/mcp", user_id=other)
+        with closing(db.connect(read_only=True)) as conn:
+            self.assertEqual(ownership.owner_for_url(conn, "https://platform.example/svc/mcp/")["id"], mine)
+            self.assertEqual(ownership.owner_for_url(conn, "https://platform.example/svc/mcp")["id"], theirs)
+
+    def test_verifying_the_slash_variant_replaces_the_earlier_claim(self):
+        with db.writer() as conn:
+            other = conn.execute(
+                "INSERT INTO users(provider,provider_uid,login,status,created_at) "
+                "VALUES('github','slash-earlier','slash-earlier','active',1)").lastrowid
+        earlier = self.add_scope("/svc/mcp/", user_id=other)
+        with db.writer() as conn:
+            claim_id, token = ownership.issue_url(
+                conn, self.uid, "https://platform.example/svc/mcp", "url_descriptor")
+        with patch.object(ownership, "probe_url", return_value=(True, "fixture")):
+            with closing(db.connect(read_only=True)) as conn:
+                prepared = ownership.prepare_claim_verification(conn, claim_id, token)
+        self.assertTrue(prepared.ok, prepared.detail)
+        with db.writer() as conn:
+            ok, detail, notification = ownership.apply_claim_verification(
+                conn, claim_id, token, verification=prepared)
+            self.assertTrue(ok, detail)
+            self.assertEqual(notification[1], other)
+            statuses = dict(conn.execute("SELECT id,status FROM domain_ownership WHERE id IN (?,?)",
+                                         (earlier, claim_id)).fetchall())
+            self.assertEqual(statuses, {earlier: "revoked", claim_id: "verified"})
+            self.assertEqual(ownership.owner_for_url(conn, "https://platform.example/svc/mcp/")["id"], claim_id)
 
     def test_query_is_part_of_the_exact_endpoint(self):
         self.add_scope("/team/one/mcp?region=eu")
@@ -94,13 +130,13 @@ class ScopedOwnershipTests(OwnershipFixture):
             stored = conn.execute('SELECT endpoint_url FROM mcp_servers WHERE id=?', (listing_id,)).fetchone()
             self.assertEqual(stored['endpoint_url'], target)
             self.assertTrue(ownership.may_edit(conn, self.uid, target))
-            self.assertFalse(ownership.may_edit(conn, self.uid, target.rstrip('/')))
+            self.assertTrue(ownership.may_edit(conn, self.uid, target.rstrip('/')))
             applied, rejected = db.apply_listing_edits(
                 conn, 'mcp', listing_id, self.uid, claim_id, {'description': 'Slash owner correction'})
             self.assertEqual(applied, ['description'])
             self.assertFalse(rejected)
 
-    def test_verified_slash_destination_can_be_used_without_borrowing_non_slash_scope(self):
+    def test_verified_slash_destination_covers_its_other_slash_form_only(self):
         source_claim = self.add_scope('/start/mcp')
         destination_claim = self.add_scope('/end/mcp/')
         listing_id = self.add_mcp('slash-destination', 'https://platform.example/start/mcp')
@@ -113,6 +149,11 @@ class ScopedOwnershipTests(OwnershipFixture):
             applied, rejected = db.apply_listing_edits(
                 conn, 'mcp', listing_id, self.uid, destination_claim,
                 {'endpoint_url': 'https://platform.example/end/mcp'})
+            self.assertEqual(applied, ['endpoint_url'])
+            self.assertFalse(rejected)
+            applied, rejected = db.apply_listing_edits(
+                conn, 'mcp', listing_id, self.uid, destination_claim,
+                {'endpoint_url': 'https://platform.example/end/mcp-other'})
             self.assertEqual(applied, [])
             self.assertTrue(rejected)
 
@@ -627,6 +668,17 @@ class ScopedOwnershipTests(OwnershipFixture):
                 "name": slug, "slug": slug, "endpoint_url": target,
                 "source": "fixture", "source_id": slug, "confidence": 0.5})
             return conn.execute("SELECT id FROM mcp_servers WHERE slug=?", (slug,)).fetchone()["id"]
+
+    def test_projection_and_claim_results_cover_the_slash_variant(self):
+        claim_id = self.add_scope("/team/one/mcp")
+        listed = self.add_mcp("scoped-slash-listing", "https://platform.example/team/one/mcp/")
+        with db.writer() as conn:
+            self.assertEqual(db.sync_owner_verified(conn)["mcp_servers"], 1)
+            self.assertEqual(conn.execute("SELECT owner_verified FROM mcp_servers WHERE id=?",
+                                          (listed,)).fetchone()[0], 1)
+            claim = conn.execute("SELECT * FROM domain_ownership WHERE id=?", (claim_id,)).fetchone()
+            self.assertEqual([entry["slug"] for entry in ownership.listings_for_claim(conn, claim)],
+                             ["scoped-slash-listing"])
 
     def test_verified_projection_and_claim_results_only_include_the_owned_url(self):
         claim_id = self.add_scope("/team/one/mcp")

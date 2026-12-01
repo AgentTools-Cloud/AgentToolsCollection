@@ -5,7 +5,8 @@ comes only from a token published on the host that serves the listing --
 never from an email address, a repository, or a login name.
 
 Domain methods prove control of the host. URL methods prove control of one
-exact HTTPS endpoint, including its query, and never grant whole-host rights.
+HTTPS endpoint, including its query (a trailing slash on the path does not
+matter), and never grant whole-host rights.
 """
 from __future__ import annotations
 
@@ -267,6 +268,13 @@ def claim_url_scope(value: str) -> tuple[str, str]:
     if parsed.query:
         scope += "?" + parsed.query
     return parsed.hostname or "", scope
+
+
+def scope_forms(scope: str) -> tuple[str, ...]:
+    """A claimed path with and without its trailing slash (one service, 2026-12-01); queries stay exact."""
+    if not scope or scope == "/" or "?" in scope or ";" in scope:
+        return (scope,)
+    return (scope, scope[:-1] if scope.endswith("/") else scope + "/")
 
 
 def gateway_key_parameter(url: str) -> str | None:
@@ -883,22 +891,26 @@ def apply_claim_verification(conn: sqlite3.Connection, ownership_id: int,
         # things the previous holder needs to hear about, not reasons to refuse.
         # Any earlier verified claim steps aside, including the same
         # account's -- re-verifying with a different method is normal, and one
-        # host may only have one live claim.
+        # host, or one URL with or without its trailing slash, has one live claim.
         if row["scope_path"] is not None:
-            previous = conn.execute(
-                "SELECT * FROM domain_ownership WHERE host=? AND scope_path=? "
-                "AND status='verified'", (row["host"], row["scope_path"])).fetchone()
+            forms = scope_forms(row["scope_path"])
+            holders = conn.execute(
+                "SELECT * FROM domain_ownership WHERE host=? AND scope_path IN (%s) "
+                "AND status='verified' ORDER BY id" % ",".join("?" * len(forms)),
+                (row["host"], *forms)).fetchall()
         else:
-            previous = owner_of_host(conn, row["host"])
-        if previous is not None and previous["id"] != ownership_id:
+            holders = [owner for owner in (owner_of_host(conn, row["host"]),) if owner is not None]
+        displaced = None
+        for previous in holders:
+            if previous["id"] == ownership_id:
+                continue
             conn.execute(
                 "UPDATE domain_ownership SET status='revoked', last_checked=? "
                 "WHERE id=?", (now, previous["id"]))
-        displaced = None
-        if previous is not None and previous["user_id"] != row["user_id"]:
-            displaced = previous
-            log.warning("ownership of %s moved from user %s to user %s",
-                        row["host"], previous["user_id"], row["user_id"])
+            if displaced is None and previous["user_id"] != row["user_id"]:
+                displaced = previous
+                log.warning("ownership of %s moved from user %s to user %s",
+                            row["host"], previous["user_id"], row["user_id"])
         # Only now is the plaintext stored: it is published on their own site
         # from this moment on, and re-checks need to look for it again.
         conn.execute(
@@ -1085,7 +1097,7 @@ def urls_for_user(conn: sqlite3.Connection, user_id: int) -> list[str]:
 
 
 def owner_for_url(conn: sqlite3.Connection, url: str):
-    """The verified claim covering this listing URL, if any."""
+    """The verified claim covering this listing URL, if any; its exact path wins over the slash variant."""
     host, _ = db._host_and_path(url or "")
     if not host:
         return None
@@ -1094,11 +1106,12 @@ def owner_for_url(conn: sqlite3.Connection, url: str):
     except UnsafeTarget:
         pass
     else:
+        forms = scope_forms(scope)
         owner = conn.execute(
-            "SELECT * FROM domain_ownership WHERE host=? AND scope_path=? "
-            "AND status='verified' AND method IN (%s)"
-            % ",".join("?" for _method in URL_METHODS),
-            (scoped_host, scope, *URL_METHODS),
+            "SELECT * FROM domain_ownership WHERE host=? AND scope_path IN (%s) "
+            "AND status='verified' AND method IN (%s) ORDER BY scope_path=? DESC, id"
+            % (",".join("?" * len(forms)), ",".join("?" for _method in URL_METHODS)),
+            (scoped_host, *forms, *URL_METHODS, scope),
         ).fetchone()
         if owner is not None:
             return owner
@@ -1126,7 +1139,7 @@ def listings_for_claim(conn: sqlite3.Connection, claim) -> list[dict]:
                 target = claim_url_scope(row["_url"] or "")
             except UnsafeTarget:
                 continue
-            if target != (claim["host"], claim["scope_path"]):
+            if target[0] != claim["host"] or target[1] not in scope_forms(claim["scope_path"]):
                 continue
             if db.find_privacy_suppression_any(conn, kind, {"slug": row["slug"]}) is not None:
                 continue

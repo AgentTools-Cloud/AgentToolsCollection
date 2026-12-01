@@ -5904,8 +5904,9 @@ def sync_owner_verified(conn: sqlite3.Connection) -> dict[str, int]:
     hosts = {claim["host"] for claim in claims
              if claim["scope_path"] is None and claim["method"] in ownership.METHODS
              and not is_shared_host(conn, claim["host"])}
-    scopes = {(claim["host"], claim["scope_path"]) for claim in claims
-              if claim["scope_path"] is not None and claim["method"] in ownership.URL_METHODS}
+    scopes = {(claim["host"], form) for claim in claims
+              if claim["scope_path"] is not None and claim["method"] in ownership.URL_METHODS
+              for form in ownership.scope_forms(claim["scope_path"])}
     scoped_hosts = {host for host, _scope in scopes}
     out: dict[str, int] = {}
     for table, url_expr, score_fn in (

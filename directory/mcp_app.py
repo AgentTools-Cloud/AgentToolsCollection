@@ -65,8 +65,8 @@ _INSTRUCTIONS = (
     "\n  7. With an account API key in the Authorization: Bearer header, use "
     "`claim_service_url(url)` -> publish the returned token -> "
     "`verify_service_url(claim_id, token)` -> `get_owned_listing` / "
-    "`edit_owned_listing`. A claim covers only its exact public HTTPS URL, "
-    "not the host or sibling services."
+    "`edit_owned_listing`. A claim covers its public HTTPS URL (with or "
+    "without a trailing slash), not the host or sibling services."
 )
 
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
@@ -1153,7 +1153,7 @@ async def _ownership_api(tool_name: str, method: str, path: str, handler,
 @discover_mcp.tool(annotations=_CLAIM_URL)
 async def claim_service_url(url: str, method: str | None = None,
                             ctx: Context | None = None) -> dict[str, Any]:
-    """Issue a fresh ownership token for one exact public HTTPS URL.
+    """Issue a fresh ownership token for one public HTTPS URL (a trailing slash does not matter).
 
     Authenticate in the MCP Authorization: Bearer header. Publishing and
     verifying the token is required before editing; URL input alone grants no rights.
