@@ -196,3 +196,17 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
         self.assertEqual(self.upsert("a2a", dup), (False, keep))
         self.assertEqual(len(self.query("SELECT id FROM a2a_agents")), 1)
         self.assertEqual(self.fold("a2a", retired=True)["folded"], 0)
+
+    def test_crawl_batch_sends_a_retired_copy_to_its_survivor(self):
+        from directory import ingestion
+        keep = self.seed("a2a", _row("a2a", "kept-b", endpoint="https://kept-b.example/a2a", source="registry-a"))
+        dup = _row("a2a", "dup-b", endpoint="https://dup-b.example/", source="registry-b")
+        self.seed("a2a", dup)
+        with db.writer() as conn:
+            db.retire_listing(conn, "a2a", "dup-b", "Duplicate of kept-b: the A2A address this agent answers on "
+                              "is already listed there.", "admin:test", reason_code="duplicate")
+        self.fold("a2a", retired=True)
+        with db.writer() as conn:
+            out = ingestion.ingest_batch(conn, "a2a", "registry-b", [deepcopy(dup)], db.upsert_a2a_agent)
+        self.assertEqual((out["updated"], out["rejected"]), (1, 0))
+        self.assertEqual([r["id"] for r in self.query("SELECT id FROM a2a_agents")], [keep])

@@ -87,6 +87,9 @@ def validate_endpoint(value):
     blocked = public_http.static_block_reason(value)
     if blocked:
         raise db.MetadataValidationError(blocked)
+    # 2026-12-01: listings are host names; our checks never reach a bare IP (submissions already refuse one).
+    if public_http.ip_literal(parsed.hostname) is not None:
+        raise db.MetadataValidationError('ip_address_endpoint')
 
 
 def _capture_claim_invite(conn, kind, source, listing_id, original):
@@ -113,7 +116,14 @@ def ingest_batch(conn, kind, source, rows, upsert):
         row = deepcopy(original)  # upsert mutates; retries must start from pristine input
         conn.execute('SAVEPOINT ingest_row')
         try:
-            db.assert_listing_not_retired(conn, kind, row)
+            try:
+                db.assert_listing_not_retired(conn, kind, row)
+            except db.PrivacySuppressedListingError:
+                raise
+            except db.RetiredListingError:
+                # A copy retired as a duplicate before folds existed still vouches for its survivor.
+                if kind not in ('a2a', 'mcp') or db.listing_fold_survivor(conn, kind, row) is None:
+                    raise
             # A producer must explicitly distinguish install-only MCP metadata
             # from a callable endpoint. Empty strings and malformed non-null
             # URLs never receive the catalog exception.

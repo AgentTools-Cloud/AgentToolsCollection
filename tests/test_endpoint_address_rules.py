@@ -42,6 +42,22 @@ class StaticBlockReasonTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "test_callback_endpoint")
         ingestion.validate_endpoint("https://example.com/a2a")
 
+    def test_ingestion_rejects_public_ip_addresses(self):
+        for url in ("http://8.8.8.8:8402/api", "https://45.134.38.53/a2a/v1", "http://134744072/mcp",
+                    "http://0x08080808/mcp"):
+            with self.subTest(url=url):
+                with self.assertRaises(db.MetadataValidationError) as caught:
+                    ingestion.validate_endpoint(url)
+                self.assertEqual(str(caught.exception), "ip_address_endpoint")
+        with self.assertRaises(db.MetadataValidationError):
+            ingestion.validate_endpoint("https://[2001:4860:4860::8888]/mcp")
+        with self.assertRaises(db.MetadataValidationError) as caught:
+            ingestion.validate_endpoint("http://10.0.0.2/mcp")
+        self.assertEqual(str(caught.exception), "non_public_endpoint")
+        for url in ("http://18-220-76-66.nip.io/mcp", "https://api.8x8.com/mcp", "https://1password.com/mcp"):
+            with self.subTest(url=url):
+                ingestion.validate_endpoint(url)
+
 
 if __name__ == "__main__":
     unittest.main()

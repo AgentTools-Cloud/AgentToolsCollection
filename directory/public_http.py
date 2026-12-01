@@ -44,6 +44,18 @@ def normalize_hostname(value: str) -> str:
     return host
 
 
+def ip_literal(host: str):
+    """The address a host spells (dotted, decimal, hex or IPv6), or None for a name."""
+    host = (host or "").strip().rstrip(".").lower()
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return None
+
+
 def static_block_reason(url: str) -> str | None:
     """Why a listing address is refused without a DNS lookup, or None.
 
@@ -59,13 +71,7 @@ def static_block_reason(url: str) -> str | None:
         return None
     if host == "localhost" or host.endswith(_BLOCKED_SUFFIXES):
         return "local_endpoint"
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        try:
-            address = ipaddress.IPv4Address(socket.inet_aton(host))
-        except OSError:
-            address = None
+    address = ip_literal(host)
     if address is not None:
         return None if address.is_global else "non_public_endpoint"
     embedded = _EMBEDDED_IP.search(host)
