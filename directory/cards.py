@@ -208,7 +208,7 @@ def public_service_row(row: dict[str, Any]) -> dict[str, Any]:
 def build_service_card(row: dict[str, Any]) -> dict[str, Any]:
     """Build an agent-readable card while preserving legacy top-level fields."""
     base = public_service_row(row)
-    # Our intake keys, not listing locations (those are in known_listings).
+    # Per-listing provenance is not published (2026-11-21): it only covered directories we crawl.
     base.pop("source", None)
     base.pop("source_id", None)
     payment = row.get("payment") if isinstance(row.get("payment"), dict) else {}
