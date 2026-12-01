@@ -92,7 +92,7 @@ class WellknownCrawlerTests(unittest.TestCase):
         conn = Mock()
         with (
             patch.object(
-                jobs.db, "assert_listing_not_retired",
+                jobs.db, "assert_not_privacy_suppressed",
                 side_effect=RuntimeError("suppressed"),
             ),
             patch.object(jobs.db, "_record_source") as record_source,

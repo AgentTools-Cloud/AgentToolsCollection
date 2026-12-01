@@ -3077,9 +3077,7 @@ def get_retired_listing(conn, kind: str, slug: str):
 
 
 def assert_listing_not_retired(conn, kind: str, row: dict) -> None:
-    suppressed = find_privacy_suppression(conn, kind, row)
-    if suppressed is not None:
-        raise PrivacySuppressedListingError(suppressed, kind, row.get("slug"))
+    assert_not_privacy_suppressed(conn, kind, row)
     retired = find_active_retirement(
         conn, kind, row.get("slug"), _retirement_urls(kind, row))
     if retired is not None:
@@ -3093,6 +3091,12 @@ def assert_listing_not_retired(conn, kind: str, row: dict) -> None:
             "AND sources.identity_hash=? LIMIT 1", (kind, row["source"], identity_hash)).fetchone()
         if retired is not None:
             raise RetiredListingError(retired)
+
+
+def assert_not_privacy_suppressed(conn, kind: str, row: dict) -> None:
+    suppressed = find_privacy_suppression(conn, kind, row)
+    if suppressed is not None:
+        raise PrivacySuppressedListingError(suppressed, kind, row.get("slug"))
 
 
 def _privacy_pattern(value: str, hostname: bool = False):
@@ -4133,11 +4137,12 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     the corrected slug back. Pass a copy if you need the original.
     """
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
+    _plain_row_text(row)
+    assert_not_privacy_suppressed(conn, "a2a", row)
     folded = listing_fold_survivor(conn, "a2a", row)
     if folded is not None:
         # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
         return False, touch_fold_survivor(conn, "a2a", folded, row)
-    _plain_row_text(row)
     assert_listing_not_retired(conn, "a2a", row)
     now = int(time.time())
     _src = (row.get("source"), row.get("source_id"), row.get("source_url"))
@@ -4591,11 +4596,12 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
     the corrected slug back. Pass a copy if you need the original.
     """
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
+    _plain_row_text(row)
+    assert_not_privacy_suppressed(conn, "mcp", row)
     folded = listing_fold_survivor(conn, "mcp", row)
     if folded is not None:
         # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
         return False, touch_fold_survivor(conn, "mcp", folded, row)
-    _plain_row_text(row)
     assert_listing_not_retired(conn, "mcp", row)
     now = int(time.time())
     # Must be read before the cross-source branch below rewrites row["source"]
