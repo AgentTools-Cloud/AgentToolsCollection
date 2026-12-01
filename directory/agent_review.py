@@ -286,6 +286,8 @@ def _a2a_object(res):
         return True
     if (inner.get("id") or inner.get("taskId")) and isinstance(inner.get("status"), dict):
         return True
+    if isinstance(inner.get("parts"), list) and inner.get("role"):
+        return True  # some agents leave out the messageId
     return bool(inner.get("messageId") and (inner.get("parts") or inner.get("role")))
 
 

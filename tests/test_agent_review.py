@@ -273,12 +273,15 @@ class MessageProbeTests(unittest.TestCase):
     def test_a_task_or_message_back_counts_without_a_control(self):
         for method, result in (("message/send", {"kind": "message", "messageId": "m1", "role": "agent", "parts": []}),
                                ("message/send", {"taskId": "t", "status": {"state": "completed"}, "artifacts": []}),
-                               ("SendMessage", {"message": {"messageId": "m2", "role": "ROLE_AGENT"}})):
+                               ("SendMessage", {"message": {"messageId": "m2", "role": "ROLE_AGENT"}}),
+                               ("message/send", {"message": {"role": "agent", "parts": [{"kind": "text", "text": "hi"}]}})):
             probes, sent = self.probe({method: (200, {"result": result})})
             self.assertTrue(agent_review.answers_a2a(probes), result)
             self.assertNotIn(agent_review.CONTROL_METHOD, sent)
             self.assertTrue(agent_review.probe_view(probes[-1]).get("reply_is_a2a_task_or_message"))
         probes, _ = self.probe({"message/send": (200, {"result": {"status": "success", "message": "heartbeat ok"}})})
+        self.assertFalse(agent_review.answers_a2a(probes))
+        probes, _ = self.probe({"message/send": (200, {"result": {"message": {"role": "assistant", "content": "hi"}}})})
         self.assertFalse(agent_review.answers_a2a(probes))
 
     def test_a_server_that_rejects_every_method_alike_is_not_a2a(self):
