@@ -2109,6 +2109,17 @@ def _match_reason(row: dict, q: str | None) -> list[str]:
     return reasons
 
 
+def _add_service_chain_filter(where, params, chain):
+    if not chain:
+        return
+    networks = [chain]
+    if chain.lower() == "solana":
+        from .crawlers import _SOLANA_MAINNETS
+        networks = sorted(_SOLANA_MAINNETS)
+    where.append("(" + " OR ".join("s.chains LIKE ?" for _ in networks) + ")")
+    params.extend(f'%"{network}"%' for network in networks)
+
+
 def search(conn, q=None, category=None, chain=None, region=None, health=None,
            min_confidence=None, has_mcp: bool = False,
            limit=50, offset=0, sort: str = "default",
@@ -2152,8 +2163,7 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
 
     if category:
         where.append("s.category=?"); params.append(category)
-    if chain:
-        where.append("s.chains LIKE ?"); params.append(f'%"{chain}"%')
+    _add_service_chain_filter(where, params, chain)
     if region:
         where.append("s.region=?"); params.append(region)
     if health:
@@ -2209,8 +2219,7 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
             params = [relaxed]
             if category:
                 where.append("s.category=?"); params.append(category)
-            if chain:
-                where.append("s.chains LIKE ?"); params.append(f'%"{chain}"%')
+            _add_service_chain_filter(where, params, chain)
             if region:
                 where.append("s.region=?"); params.append(region)
             if health:
@@ -4835,9 +4844,7 @@ def mcp_search_keys(conn, q=None, chain=None, health=None,
                    "CROSS JOIN services s ON s.id = services_fts.rowid")
             where.append("services_fts MATCH ?")
             params.append(match_query)
-        if chain:
-            where.append("s.chains LIKE ?")
-            params.append(f'%"{chain}"%')
+        _add_service_chain_filter(where, params, chain)
         if health:
             where.append("s.health=?")
             params.append(health)
