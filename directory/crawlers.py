@@ -903,8 +903,27 @@ def _health_ok(r, dt: int) -> dict[str, Any]:
     return out
 
 
+def _input_error(r) -> bool:
+    """A JSON 400/422: an API that checks its input before it quotes (a web page refusing a form POST is not)."""
+    return r.status_code in (400, 422) and isinstance(_parse_json_body(r.content), dict)
+
+
+def _post_health(r, url: str, dt: int) -> dict[str, Any]:
+    """Verdict on the reply to an unpaid POST to a paid resource."""
+    sc = r.status_code
+    if sc == 402 and not _valid_payment(_challenge_payment(r, url)):
+        return {"status": "degraded", "latency_ms": dt, "http_status": sc, "x402": False}
+    if sc < 400 or sc == 402:
+        return _health_ok(r, dt)
+    # 400/422: it checks its input before quoting; the rest: gated, rate
+    # limited or another method. Answered, but not proven callable.
+    if sc in (400, 401, 403, 404, 405, 422, 429, 501):
+        return {"status": "degraded", "latency_ms": dt, "http_status": sc, "x402": False}
+    return {"status": "down", "latency_ms": dt, "http_status": sc, "x402": False}
+
+
 def probe_health(url, well_known=None, inspect_payment=True,
-                 method_hint: str | None = None, empty_post_probe: bool = False,
+                 method_hint: str | None = None,
                  post_body: dict | list | None = None):
     """Probe an endpoint and return a structured callability signal.
 
@@ -921,6 +940,20 @@ def probe_health(url, well_known=None, inspect_payment=True,
     targets = [well_known] if well_known else []
     targets.append(url)
     last = {"status": "down", "latency_ms": None, "http_status": None, "x402": False}
+    refused_get = False
+
+    def ask_by_post(c):
+        # A paid resource that takes only POST answers GET with 404 or 405:
+        # ask it once, unpaid, without input.
+        t1 = time.monotonic()
+        try:
+            rp = _request_same_origin(c, "POST", url, origin, json_body={})
+        except Exception:
+            return None
+        if rp.status_code < 400 or rp.status_code == 402 or _input_error(rp):
+            return _post_health(rp, url, int((time.monotonic() - t1) * 1000))
+        return None
+
     try:
         with public_http.client(
             timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
@@ -945,32 +978,15 @@ def probe_health(url, well_known=None, inspect_payment=True,
             if hint == "POST":
                 t0 = time.monotonic()
                 try:
-                    if post_body is not None:
-                        # The seller's own example body (x402 bazaar
-                        # extension); an unpaid request only reaches the 402.
-                        r = _request_same_origin(c, "POST", url, origin, json_body=post_body)
-                    elif empty_post_probe:
-                        r = _request_same_origin(c, "POST", url, origin, json_body={})
-                    else:
-                        r = _request_same_origin(c, "HEAD", url, origin)
-                        if r.status_code in (404, 405, 501):
-                            r = _request_same_origin(c, "GET", url, origin)
+                    # The seller's own example body (x402 bazaar extension),
+                    # else an empty one: unpaid, it only reaches the 402.
+                    r = _request_same_origin(c, "POST", url, origin,
+                                             json_body={} if post_body is None else post_body)
                 except Exception:
                     return {"status": "down", "latency_ms": None,
                             "http_status": None, "x402": False}
                 dt = int((time.monotonic() - t0) * 1000)
-                sc = r.status_code
-                if (empty_post_probe or post_body is not None) and sc == 402 \
-                        and not _valid_payment(_challenge_payment(r, url)):
-                    return {"status": "degraded", "latency_ms": dt,
-                            "http_status": sc, "x402": False}
-                if sc < 400 or sc == 402:
-                    return _health_ok(r, dt)
-                if sc in (401, 403, 429, 404, 405, 501):
-                    return {"status": "degraded", "latency_ms": dt,
-                            "http_status": sc, "x402": False}
-                return {"status": "down", "latency_ms": dt,
-                        "http_status": sc, "x402": False}
+                return _post_health(r, url, dt)
             for t in targets:
                 if not t:
                     continue
@@ -985,6 +1001,8 @@ def probe_health(url, well_known=None, inspect_payment=True,
                         r = c.get(t)
                     dt = int((time.monotonic() - t0) * 1000)
                     sc = r.status_code
+                    if t == url and sc in (404, 405, 501):
+                        refused_get = True
                     # A healthy descriptor is useful fallback evidence, but it
                     # must not short-circuit probing the callable resource.
                     # POST-only x402 services commonly expose GET 200 on their
@@ -1028,11 +1046,11 @@ def probe_health(url, well_known=None, inspect_payment=True,
                     continue
 
             if not inspect_payment:
-                return last
+                return (ask_by_post(c) if refused_get else None) or last
 
-            # POST-only x402 resources often reject or drop HEAD/GET. Only send
-            # a POST when the same origin's machine-readable descriptor
-            # explicitly advertises that exact resource, method, and probe body.
+            # POST-only x402 resources often reject or drop HEAD/GET. The same
+            # origin's descriptor says which method this exact resource takes;
+            # a POST carries its probe body, else an empty one.
             wk_targets = ([well_known] if well_known else []) + [
                 origin + "/.well-known/x402",
                 origin + "/.well-known/x402.json",
@@ -1074,16 +1092,18 @@ def probe_health(url, well_known=None, inspect_payment=True,
                     method = str(advertised.get("method") or "").upper()
                     if method == "GET":
                         r = _request_same_origin(c, "GET", url, origin)
-                    elif (method == "POST"
-                          and isinstance(advertised.get("probe_body"), dict)):
+                    elif method == "POST":
+                        body = advertised.get("probe_body")
                         r = _request_same_origin(
                             c, "POST", url, origin,
-                            json_body=advertised["probe_body"],
+                            json_body=body if isinstance(body, dict) else {},
                         )
                     else:
                         continue
                     dt = int((time.monotonic() - t0) * 1000)
                     sc = r.status_code
+                    if method == "POST" and not isinstance(advertised.get("probe_body"), dict):
+                        return _post_health(r, url, dt)
                     if sc == 402:
                         return _health_ok(r, dt)
                     if sc < 400:
@@ -1101,6 +1121,8 @@ def probe_health(url, well_known=None, inspect_payment=True,
                 except Exception:
                     return {"status": "down", "latency_ms": None,
                             "http_status": None, "x402": False}
+            if refused_get:
+                return ask_by_post(c) or last
         return last
     except Exception:
         return {"status": "down", "latency_ms": None, "http_status": None, "x402": False}
@@ -2792,24 +2814,27 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
             if len(advertised_targets) > LIVE_QUOTE_MAX:
                 quotes_complete = False
             for res_url, res_method, probe_body in advertised_targets[:LIVE_QUOTE_MAX]:
-                if res_method == "POST" and probe_body is None:
-                    evidence.append(
-                        f"advertised POST resource {res_url} has no safe probe_body"
-                    )
-                    quotes_complete = False
-                    continue
                 if res_method not in ("GET", "POST"):
                     quotes_complete = False
                     continue
+                # A POST resource without a declared probe body is asked with an
+                # empty one: unpaid and without input, it only reaches the 402.
+                undeclared = res_method == "POST" and probe_body is None
                 try:
                     status, r, challenge = _live_quote(
-                        c, res_method, res_url, origin, probe_body)
+                        c, res_method, res_url, origin, {} if undeclared else probe_body)
                 except public_http.UnsafeURL as exc:
                     return unsafe(exc)
                 except Exception:
                     net_error = True
                     quotes_complete = False
                     continue
+                if undeclared and (status != 402 or challenge is None):
+                    quotes_complete = False
+                if res_method == "POST" and _input_error(r):
+                    evidence.append(
+                        f"advertised resource {res_url} answers an unpaid POST with {status}: "
+                        f"it checks its input before asking for payment")
                 if status != 402 or challenge is None:
                     continue
                 live_quotes.append({
@@ -2829,8 +2854,9 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 probed_402 = True
 
         # --- 2. endpoint 402 challenge ---
-        # Direct GET is side-effect free. POST is only attempted above when a
-        # same-origin descriptor explicitly supplies an object probe_body.
+        # GET first. A paid resource that takes only POST answers GET with
+        # 404/405, so the registered URL (never the origin) then gets one
+        # unpaid POST with an empty JSON body: no input, so no work is done.
         for target in (url, origin):
             if not target:
                 continue
@@ -2841,6 +2867,25 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
             except Exception:
                 net_error = True
                 continue
+            if target == url and r.status_code in (404, 405, 501) and not any(
+                    t[0] == url and t[1] == "POST" for t in advertised_targets[:LIVE_QUOTE_MAX]):
+                try:
+                    rp = _request_same_origin(c, "POST", url, origin, json_body={})
+                except public_http.UnsafeURL as exc:
+                    return unsafe(exc)
+                except Exception:
+                    net_error = True
+                    rp = None
+                if rp is not None and _input_error(rp):
+                    evidence.append(
+                        f"endpoint {url} answers GET with {r.status_code} and an unpaid empty "
+                        f"POST with {rp.status_code}: it checks its input before asking for payment")
+                elif rp is not None and rp.status_code == 402:
+                    r = rp
+                elif rp is not None:
+                    evidence.append(
+                        f"endpoint {url} answers GET with {r.status_code} and an unpaid empty "
+                        f"POST with {rp.status_code}")
             if r.status_code == 402:
                 challenge = _challenge_payment(r, target)
                 if not _valid_payment(challenge):
@@ -2861,10 +2906,6 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 else:
                     evidence.append(f"endpoint {target} returns HTTP 402 (no parseable accepts body)")
                 break
-            if target == url and r.status_code in (404, 405, 501):
-                evidence.append(
-                    f"endpoint {target} requires a method that was not safely advertised"
-                )
 
     if evidence:
         # Conclusive only if we saw real x402 markers somewhere.

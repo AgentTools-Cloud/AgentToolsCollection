@@ -794,21 +794,18 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> in
             conf = res.get("conformance")
             x = 1 if res.get("http_status") == 402 else 0
         else:
-            method_hint = None
-            if r["x402_ok"]:
-                request = cards.primary_http_request(row)
-                method_hint = request['method'] if request['method_known'] else None
-            options = {}
             request = cards.primary_http_request(row)
-            if request['empty_post_probe'] and (verified_interface or request['probe_verified']):
-                options['empty_post_probe'] = True
-                if method_hint is None and request['method_known']:
-                    method_hint = request['method']
+            # A resource known to take POST is asked by POST even before it was
+            # ever verified: its GET answers 404/405 and would read as down.
+            method_hint = None
+            if request['method_known'] and (r["x402_ok"] or request['method'] == 'POST'):
+                method_hint = request['method']
+            options = {}
             # A method and example input the seller itself declared (x402
             # bazaar extension) for this exact URL: probe the way it says.
             declared = request.get('declared')
             probe_url = r["url"]
-            if declared and declared.get('type') == 'http' and not options \
+            if declared and declared.get('type') == 'http' \
                     and declared.get('method') == request['method']:
                 from . import bazaar
                 if declared.get('method') == 'POST' and bazaar.probe_body(declared) is not None:

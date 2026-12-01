@@ -506,15 +506,16 @@ class SubmissionPriceTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "verified")
         self.assertEqual(verdict["verified_url"], paid_url)
 
-    def test_verifier_does_not_post_without_explicit_probe_body(self):
+    def test_verifier_asks_declared_post_resource_with_empty_body(self):
         origin = "https://safe.example.test"
-        endpoint = origin + "/mutating"
+        endpoint = origin + "/paid"
+        challenge = dict(_payment_required(), resource={"url": endpoint})
 
         class Client(_RoutingClient):
-            posted = False
+            posted = []
 
             def post(self, url, **kwargs):
-                self.posted = True
+                self.posted.append((url, kwargs.get("json")))
                 return super().post(url, **kwargs)
 
         client = Client({
@@ -523,6 +524,7 @@ class SubmissionPriceTests(unittest.TestCase):
             }),
             ("GET", origin + "/.well-known/x402.json"): _Response(404),
             ("GET", endpoint): _Response(405),
+            ("POST", endpoint): _Response(402, challenge),
             ("GET", origin): _Response(200),
         })
         crawlers._WK_CACHE.clear()
@@ -531,8 +533,48 @@ class SubmissionPriceTests(unittest.TestCase):
             patch.object(crawlers.httpx, "Client", return_value=client),
         ):
             verdict = crawlers.verify_x402(endpoint)
-        self.assertFalse(client.posted)
+        self.assertEqual(client.posted, [(endpoint, {})])
+        self.assertEqual(verdict["status"], "verified")
+        self.assertEqual(verdict["verified_url"], endpoint)
+
+    def test_post_only_without_descriptor_is_verified_by_empty_post(self):
+        origin = "https://safe.example.test"
+        endpoint = origin + "/post-only"
+        challenge = dict(_payment_required(), resource={"url": endpoint})
+        client = _RoutingClient({
+            ("GET", origin + "/.well-known/x402"): _Response(404),
+            ("GET", origin + "/.well-known/x402.json"): _Response(404),
+            ("GET", endpoint): _Response(404),
+            ("POST", endpoint): _Response(402, challenge),
+            ("GET", origin): _Response(200),
+        })
+        crawlers._WK_CACHE.clear()
+        with (
+            patch.object(crawlers, "_host_safety", return_value="public"),
+            patch.object(crawlers.httpx, "Client", return_value=client),
+        ):
+            verdict = crawlers.verify_x402(endpoint)
+        self.assertEqual(verdict["status"], "verified")
+        self.assertEqual(verdict["verified_url"], endpoint)
+
+    def test_post_only_input_check_is_reported(self):
+        origin = "https://safe.example.test"
+        endpoint = origin + "/post-only"
+        client = _RoutingClient({
+            ("GET", origin + "/.well-known/x402"): _Response(404),
+            ("GET", origin + "/.well-known/x402.json"): _Response(404),
+            ("GET", endpoint): _Response(405),
+            ("POST", endpoint): _Response(422, {"error": "url is required"}),
+            ("GET", origin): _Response(200),
+        })
+        crawlers._WK_CACHE.clear()
+        with (
+            patch.object(crawlers, "_host_safety", return_value="public"),
+            patch.object(crawlers.httpx, "Client", return_value=client),
+        ):
+            verdict = crawlers.verify_x402(endpoint)
         self.assertEqual(verdict["status"], "uncertain")
+        self.assertTrue(any("checks its input" in e for e in verdict["evidence"]))
 
     def test_post_only_without_descriptor_stays_uncertain(self):
         origin = "https://safe.example.test"

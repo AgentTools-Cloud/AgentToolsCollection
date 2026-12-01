@@ -5,7 +5,8 @@ A seller pricing per task (Hermes, 2026-11-27) states its prices only in the
 (/task?task=sentiment). x402scan kept a three-week-old copy and overwrote our
 listing with it every night. Now:
 - verify_x402 asks every advertised resource (POST with the descriptor's
-  probe_body) and accepts a same-origin resource in the challenge;
+  probe_body, or an empty one when it declares none) and accepts a same-origin
+  resource in the challenge;
 - reverify prices the listing from those quotes and stamps live_quote_at;
 - upsert_service keeps the quoted fields unless the incoming copy is newer.
 """
@@ -88,10 +89,10 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         self.assertEqual(out["verified_url"], ORIGIN + "/task")
         amounts = sorted(q["amount_usdc"] for q in out["live_quotes"])
         self.assertEqual(amounts, [0.005, 0.01, 0.03])
-        posts = [(m, p) for m, p, _ in seen if m == "POST"]
-        self.assertIn(("POST", "/code_review"), posts)
-        self.assertNotIn(("POST", "/no_body"), posts)   # no probe_body, no POST
-        self.assertFalse(out["live_quotes_complete"])   # so the span only widens
+        posts = [(m, p, b) for m, p, b in seen if m == "POST"]
+        self.assertIn(("POST", "/code_review"), [(m, p) for m, p, _ in posts])
+        self.assertIn(("POST", "/no_body", b"{}"), posts)  # no probe_body: an empty one
+        self.assertFalse(out["live_quotes_complete"])   # /no_body quoted nothing: the span only widens
 
     def test_foreign_resource_in_challenge_is_refused(self):
         out = _verify(_handler(resource_host="https://relay.example"))

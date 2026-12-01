@@ -11,6 +11,7 @@ class _Response:
     def __init__(self, status, payload=None):
         self.status_code = status
         self._payload = payload or {}
+        self.headers = {}
 
     @property
     def content(self):
@@ -520,11 +521,11 @@ class CrawlerFailureTests(unittest.TestCase):
         self.assertEqual(result["http_status"], 402)
         self.assertTrue(result["x402"])
 
-    def test_probe_health_does_not_post_unadvertised_endpoint(self):
+    def test_probe_health_missing_endpoint_is_asked_once_by_post_and_stays_down(self):
         endpoint = "https://api.example.test/v1/x402/services/check"
 
         class Client:
-            posted = False
+            posted = []
 
             def __enter__(self):
                 return self
@@ -536,31 +537,33 @@ class CrawlerFailureTests(unittest.TestCase):
                 return _Response(404)
 
             def get(self, url):
-                # The descriptor is served but advertises no resource, so the
-                # endpoint itself stays unreachable and must not be POSTed to.
                 if url == endpoint:
                     return _Response(404)
                 return _Response(200, {"x402Version": 2, "endpoints": []})
 
-            def post(self, _url, json):
-                self.posted = True
-                raise AssertionError(f"unexpected POST with {json!r}")
+            def post(self, url, json):
+                self.posted.append((url, json))
+                return _Response(404)
 
         client = Client()
         with patch.object(crawlers.httpx, "Client", return_value=client):
             result = crawlers.probe_health(endpoint)
         self.assertEqual(result["status"], "down")
-        self.assertFalse(client.posted)
+        self.assertEqual(client.posted, [(endpoint, {})])
 
-    def test_probe_health_requires_explicit_post_probe_body(self):
+    def test_probe_health_asks_a_post_only_resource_by_post(self):
         endpoint = "https://api.example.test/v1/x402/services/check"
         descriptor = {
             "x402Version": 2,
             "endpoints": [{"resource": endpoint, "method": "POST"}],
         }
+        challenge = {"x402Version": 2, "resource": {"url": endpoint}, "accepts": [{
+            "scheme": "exact", "network": "eip155:8453", "amount": "10000",
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "payTo": "0x95de884E9eb3F90E496200693d94a636942a130D"}]}
 
         class Client:
-            posted = False
+            posted = []
 
             def __enter__(self):
                 return self
@@ -576,18 +579,66 @@ class CrawlerFailureTests(unittest.TestCase):
                     return _Response(405)
                 return _Response(200, descriptor)
 
-            def post(self, _url, json):
-                self.posted = True
-                raise AssertionError(f"unexpected POST with {json!r}")
+            def post(self, url, json):
+                self.posted.append((url, json))
+                return _Response(402, challenge)
 
         client = Client()
         with patch.object(crawlers.httpx, "Client", return_value=client):
             result = crawlers.probe_health(endpoint)
-        # 405 proves the endpoint is up but wants another method; without a
-        # probe body we still never POST, so it stays unproven (degraded).
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["x402"])
+        self.assertEqual(client.posted, [(endpoint, {})])
+
+    def test_probe_health_empty_post_input_error_is_degraded(self):
+        endpoint = "https://api.example.test/v1/scan"
+
+        class Client:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def head(self, _url):
+                return _Response(404)
+
+            def get(self, _url):
+                return _Response(404)
+
+            def post(self, _url, json):
+                return _Response(422, {"error": "address is required"})
+
+        with patch.object(crawlers.httpx, "Client", return_value=Client()):
+            result = crawlers.probe_health(endpoint, inspect_payment=False)
         self.assertEqual(result["status"], "degraded")
-        self.assertEqual(result["http_status"], 405)
-        self.assertFalse(client.posted)
+        self.assertEqual(result["http_status"], 422)
+
+    def test_probe_health_web_page_refusing_the_post_stays_down(self):
+        endpoint = "https://code-host.example.test/someone/deleted-repo"
+
+        class Page(_Response):
+            content = b"<html><body>Unprocessable Entity</body></html>"
+
+        class Client:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def head(self, _url):
+                return _Response(404)
+
+            def get(self, _url):
+                return _Response(404)
+
+            def post(self, _url, json):
+                return Page(422)
+
+        with patch.object(crawlers.httpx, "Client", return_value=Client()):
+            result = crawlers.probe_health(endpoint, inspect_payment=False)
+        self.assertEqual((result["status"], result["http_status"]), ("down", 404))
 
     def test_probe_health_input_required_is_degraded_not_down(self):
         for code in (400, 422):
@@ -631,7 +682,7 @@ class CrawlerFailureTests(unittest.TestCase):
                 return _Response(404)
 
             def post(self, _url, json):
-                raise AssertionError(f"unexpected POST with {json!r}")
+                return _Response(404)
 
         with patch.object(crawlers.httpx, "Client", return_value=Client()):
             result = crawlers.probe_health(endpoint, inspect_payment=False)
@@ -664,15 +715,16 @@ class CrawlerFailureTests(unittest.TestCase):
                 return _Response(404)
 
             def post(self, _url, json):
-                self.posted = True
-                raise AssertionError(f"unexpected POST with {json!r}")
+                self.posted = json
+                return _Response(405)
 
         client = Client()
         with patch.object(crawlers.httpx, "Client", return_value=client):
             result = crawlers.probe_health(endpoint, descriptor)
-        # Never proven callable (405, no same-origin probe body), never POSTed.
+        # Never proven callable; asked by an empty POST, never with the
+        # foreign descriptor's body.
         self.assertEqual(result["status"], "degraded")
-        self.assertFalse(client.posted)
+        self.assertEqual(client.posted, {})
 
     def test_probe_health_rejects_cross_origin_descriptor_redirect(self):
         endpoint = "https://victim.example.test/pay"
@@ -841,10 +893,12 @@ class CrawlerFailureTests(unittest.TestCase):
         self.assertEqual(result["http_status"], 200)
         self.assertFalse(result["x402"])
 
-    def test_known_post_without_probe_body_is_degraded_not_down(self):
+    def test_known_post_is_asked_with_an_empty_body(self):
         endpoint = "https://known-x402.example.test/pay"
 
         class Client:
+            posted = []
+
             def __enter__(self):
                 return self
 
@@ -852,20 +906,23 @@ class CrawlerFailureTests(unittest.TestCase):
                 return False
 
             def head(self, _url):
-                return _Response(405)
+                raise AssertionError("unexpected HEAD")
 
             def get(self, _url):
+                raise AssertionError("unexpected GET")
+
+            def post(self, url, json):
+                self.posted.append((url, json))
                 return _Response(405)
 
-            def post(self, _url, json):
-                raise AssertionError(f"unexpected POST with {json!r}")
-
-        with patch.object(crawlers.httpx, "Client", return_value=Client()):
+        client = Client()
+        with patch.object(crawlers.httpx, "Client", return_value=client):
             result = crawlers.probe_health(
                 endpoint, inspect_payment=False, method_hint="POST",
             )
         self.assertEqual(result["status"], "degraded")
         self.assertEqual(result["http_status"], 405)
+        self.assertEqual(client.posted, [(endpoint, {})])
 
     def test_health_job_uses_stored_method_for_known_x402(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -927,31 +984,27 @@ class CrawlerFailureTests(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual(known["x402_ok"], 1)
 
-    def test_health_job_repeats_only_staff_verified_empty_post(self):
+    def test_health_job_asks_resources_declared_post_by_post(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = str(Path(temp_dir) / "directory.db")
             db.init_db(db_path)
             with db.writer(db_path) as conn:
-                for slug, verified in (("staff-verified", True), ("descriptor-only", False)):
+                for slug, method in (("declared-post", "POST"), ("declared-get", "GET")):
                     url = f"https://{slug}.example.test/pay"
                     _, service_id = db.upsert_service(conn, {
                         "slug": slug, "name": slug, "url": url,
                         "source": "test", "source_id": slug, "health": "unknown",
                     })
-                    sample = {"url": url, "method": "POST", "probe_body": {}}
-                    if verified:
-                        sample["probe_verified"] = True
                     conn.execute(
                         "UPDATE services SET resource_samples=? WHERE id=?",
-                        (json.dumps([sample]), service_id),
+                        (json.dumps([{"url": url, "method": method}]), service_id),
                     )
 
             real_connect, real_writer = db.connect, db.writer
             seen = {}
 
-            def probe(url, _well_known, inspect_payment=True, method_hint=None,
-                      empty_post_probe=False):
-                seen[url] = (method_hint, empty_post_probe)
+            def probe(url, _well_known, inspect_payment=True, method_hint=None):
+                seen[url] = method_hint
                 return {"status": "ok", "latency_ms": 1,
                         "http_status": 402, "x402": True}
 
@@ -976,8 +1029,8 @@ class CrawlerFailureTests(unittest.TestCase):
                 self.assertEqual(jobs.cmd_health(only_unknown=True), 0)
 
             self.assertEqual(seen, {
-                "https://staff-verified.example.test/pay": ("POST", True),
-                "https://descriptor-only.example.test/pay": (None, False),
+                "https://declared-post.example.test/pay": "POST",
+                "https://declared-get.example.test/pay": None,
             })
 
 

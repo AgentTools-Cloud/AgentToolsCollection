@@ -218,6 +218,56 @@ class McpX402ReviewTests(TemporaryDatabaseTestCase):
         self.assertEqual([(r["kind"], r["listing_id"]) for r in self.query("SELECT * FROM listing_reviews")],
                          [("x402", self.free)])
 
+    def test_x402_reviewer_can_post_the_inputs_a_resource_asks_for(self):
+        def verify(url, well_known=None):
+            return {"status": "verified" if "paid" in url else "uncertain",
+                    "evidence": ["endpoint %s answers GET with 405 and an unpaid empty POST with 422" % url]}
+        posted = []
+
+        def post_view(url, body):
+            posted.append((url, body))
+            return {"request": "unpaid POST with the given body", "http": 402, "x402_valid": True, "payment": "{}"}
+
+        self.enterContext(patch.object(agent_review.crawlers, "verify_x402", side_effect=verify))
+        self.enterContext(patch.object(agent_review, "_post_view", side_effect=post_view))
+        call = {"id": "c1", "type": "function", "function": {"name": "probe_x402", "arguments": json.dumps(
+            {"url": "https://free.example/v2", "body": {"url": "https://example.com"}})}}
+        chat = self.enterContext(patch.object(agent_review, "_chat", side_effect=[
+            reply({"verdict": "undecidable", "confidence": "low", "reason": "?"}),
+            reply(tool_calls=[call]),
+            reply({"verdict": "x402_other_address", "confidence": "high", "address": "https://free.example/v2",
+                   "agree": False, "reason": "with its inputs it asks for payment"})]))
+        agent_review.run("x402", limit=10, workers=1)
+        self.assertEqual(posted, [("https://free.example/v2", {"url": "https://example.com"})])
+        row = self.query("SELECT * FROM agent_reviews WHERE kind='x402' AND listing_id=?", (self.free,))[0]
+        self.assertEqual((row["action"], row["problem"]), ("fix_address", None))
+        self.assertEqual(json.loads(row["trace_json"])[0]["body"], {"url": "https://example.com"})
+        self.assertIn("take only POST", chat.call_args_list[0].args[0][0]["content"])
+
+    def test_post_view_sends_the_reviewer_body_unpaid(self):
+        import httpx
+        from directory import public_http
+        seen = []
+
+        def handler(request):
+            seen.append((request.method, json.loads(request.content)))
+            return httpx.Response(402, json={
+                "x402Version": 2, "resource": {"url": "https://free.example/v2"},
+                "accepts": [{"scheme": "exact", "network": "eip155:8453", "amount": "1000",
+                             "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                             "payTo": "0x1111111111111111111111111111111111111111"}]})
+
+        def client_factory(**kwargs):
+            kwargs["transport"] = public_http.PublicTransport(
+                resolver=lambda host, port: ["93.184.216.34"], inner=httpx.MockTransport(handler))
+            return httpx.Client(**kwargs)
+
+        with patch.object(agent_review.public_http, "client", side_effect=client_factory), \
+                patch.object(agent_review.public_http, "static_block_reason", return_value=None):
+            out = agent_review._post_view("https://free.example/v2", {"url": "https://example.com"})
+        self.assertEqual(seen, [("POST", {"url": "https://example.com"})])
+        self.assertEqual((out["http"], out["x402_valid"]), (402, True))
+
 
 def rpc_error(code, message):
     return {"error": {"code": code, "message": message}}

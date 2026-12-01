@@ -297,7 +297,7 @@ class HealthJobTests(_DbCase):
         fresh = dict(bazaar.extract(POST_EXT), body={"query": "fresh"})
 
         def probe(url, _well_known, inspect_payment=True, method_hint=None,
-                  empty_post_probe=False, post_body=None):
+                  post_body=None):
             seen[url] = (method_hint, post_body)
             res = {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True}
             if url == ENDPOINT:

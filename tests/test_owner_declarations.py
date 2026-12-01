@@ -379,7 +379,7 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         self.edit({'price_usdc': 0.003})
         def probe(url, well_known, **kwargs):
             self.assertEqual(kwargs['method_hint'], 'POST')
-            self.assertTrue(kwargs['empty_post_probe'])
+            self.assertNotIn('post_body', kwargs)
             return {'status': 'ok', 'latency_ms': 10, 'http_status': 402, 'x402': True}
         self.health(probe)
         self.assertEqual(self.row()['price_min'], 0.002)
@@ -463,7 +463,7 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
                              'payTo': '0x1111111111111111111111111111111111111111'}]})
         with patch.object(jobs.crawlers.public_http, 'client', side_effect=lambda **kwargs:
                 httpx.Client(transport=httpx.MockTransport(response), follow_redirects=False)):
-            result = jobs.crawlers.probe_health(endpoint, method_hint='POST', empty_post_probe=True)
+            result = jobs.crawlers.probe_health(endpoint, method_hint='POST')
         self.assertEqual(result['status'], 'ok')
         self.assertTrue(result['x402'])
 

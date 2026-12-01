@@ -69,7 +69,8 @@ INTRO = {
     "x402": ("You review one NEW listing proposed to a public directory of x402 services (HTTP resources paid per "
              "request with the x402 protocol); it is not listed yet. You get the listing facts, facts about its "
              "address (ADDRESS), who proposed it (PROPOSAL) and the result of the directory's verifier, which "
-             "requests the URL without paying and reads the x402 descriptors of its site. Decide whether the "
+             "requests the URL without paying (GET, and an empty-body POST when GET is refused) and reads the x402 "
+             "descriptors of its site. Decide whether the "
              "directory may list it as a callable x402-paid resource at its URL."),
 }
 READING = {"a2a": ar.READING, "mcp": ar.MCP_READING, "x402": ar.X402_READING}
@@ -93,8 +94,8 @@ Worth checking: the publisher's homepage or documentation naming the A2A endpoin
 - probe_mcp(url): an MCP initialize against a URL.
 Worth checking: the publisher's documentation naming its MCP endpoint; the same server at /mcp, /sse or another path or host of the same site; whether the service was shut down or moved. Do not repeat probes that are already in the input.""",
     "x402": """- fetch_page(url): GET a page on the listing's own sites, its source registry page, or GitHub.
-- probe_x402(url): the directory's x402 verifier on a URL (unpaid requests only).
-Worth checking: the publisher's documentation naming its paid endpoints; the same resource at another path or host of the same site; whether the service was shut down or moved. Do not repeat checks that are already in the input.""",
+- probe_x402(url, body?): the directory's x402 verifier on a URL; with body, one unpaid POST of that JSON object instead.
+Worth checking: the publisher's documentation naming its paid endpoints and their method and inputs; the same resource at another path or host of the same site; whether the service was shut down or moved. Do not repeat checks that are already in the input.""",
 }
 REFUSALS = {"a2a": {"not_a2a", "mcp_only", "refused"}, "mcp": {"not_mcp", "discontinued", "refused"},
             "x402": {"not_x402", "discontinued", "refused"}}
