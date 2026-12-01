@@ -58,6 +58,7 @@
 </section>
 
 {{ popularity_section(m.popularity) }}
+{% with links=m.links %}{% include "_links.html" %}{% endwith %}
 {% with listings=m.known_listings %}{% include "_known_listings.html" %}{% endwith %}
 
 <p class="text-sm text-slate-500">Run this server as a hosted endpoint? <a href="/submit?type=mcp" class="text-blue-600 hover:underline">Submit the endpoint</a> and it moves to the remote directory, where it is probed and graded.</p>

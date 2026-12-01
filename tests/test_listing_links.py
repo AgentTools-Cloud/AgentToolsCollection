@@ -1,0 +1,113 @@
+"""Owners can add up to five links (official site, docs, related listings) to any listing (2026-12-01)."""
+from contextlib import closing
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from directory import db, routes
+from test_ingestion_pipeline import TemporaryDatabaseTestCase
+
+HOST = "links-owner.example"
+GUIDE = "https://github.com/defcron/release-data-qa-mcp/tree/main/examples/buyer"
+SITE = "https://www.jeremycarter.ca/"
+
+
+class OwnerLinkTests(TemporaryDatabaseTestCase):
+    def setUp(self):
+        super().setUp()
+        with db.writer() as conn:
+            self.uid = conn.execute(
+                "INSERT INTO users(provider,provider_uid,login,status,created_at) "
+                "VALUES('github','links-fixture','links-fixture','active',1)").lastrowid
+            self.oid = conn.execute(
+                "INSERT INTO domain_ownership(user_id,host,method,token_hash,status,"
+                "created_at,verified_at) VALUES(?,?,'wellknown_file','fixture','verified',1,1)",
+                (self.uid, HOST)).lastrowid
+            self.mcp_row = {"slug": "links-mcp", "name": "Links MCP", "description": "fixture",
+                            "endpoint_url": "https://%s/mcp" % HOST, "health": "ok",
+                            "source": "submission", "source_id": "links:mcp"}
+            db.upsert_mcp_server(conn, dict(self.mcp_row))
+            db.upsert_service(conn, {"slug": "links-x402", "name": "Links x402", "description": "fixture",
+                                     "url": "https://%s/pay" % HOST, "health": "ok",
+                                     "source": "submission", "source_id": "links:x402"})
+            db.upsert_a2a_agent(conn, {"slug": "links-a2a", "name": "Links A2A",
+                                       "endpoint_url": "https://%s/a2a" % HOST,
+                                       "card_url": "https://%s/.well-known/agent-card.json" % HOST,
+                                       "source": "submission", "source_id": "links:a2a"})
+            self.ids = {kind: conn.execute("SELECT id FROM %s WHERE slug=?" % db._KIND_TABLE[kind],
+                                           ("links-" + kind,)).fetchone()[0]
+                        for kind in ("mcp", "x402", "a2a")}
+
+    def edit(self, kind, changes):
+        with db.writer() as conn:
+            return db.apply_listing_edits(conn, kind, self.ids[kind], self.uid, self.oid, changes, via="api")
+
+    def stored(self, kind):
+        with closing(db.connect(read_only=True)) as conn:
+            return db.stored_links(conn.execute("SELECT links FROM %s WHERE id=?" % db._KIND_TABLE[kind],
+                                                (self.ids[kind],)).fetchone()[0])
+
+    def test_every_kind_takes_lines_or_a_list(self):
+        text = "Buyer guide | %s\n%s\n\n" % (GUIDE, SITE)
+        expected = [{"label": "Buyer guide", "url": GUIDE}, {"label": "", "url": SITE}]
+        for kind in ("mcp", "x402", "a2a"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.edit(kind, {"links": text}), (["links"], []))
+                self.assertEqual(self.stored(kind), expected)
+                self.assertEqual(self.edit(kind, {"links": expected}), ([], []))
+                self.assertEqual(self.edit(kind, {"links": []}), (["links"], []))
+                self.assertEqual(self.stored(kind), [])
+
+    def test_bad_links_are_rejected_and_nothing_changes(self):
+        self.edit("mcp", {"links": GUIDE})
+        for value in ("http://insecure.example.com/", "https://127.0.0.1/admin", "https://localhost/x",
+                      "https://svc.internal/x", "https://user:pw@site.example.com/", "javascript:alert(1)",
+                      "Guide | https://ok.example.com/\u202egnp.exe", [{"label": "x" * 61, "url": GUIDE}],
+                      ["https://a%d.example.com/" % i for i in range(6)], [{"url": 5}], {"url": GUIDE}, 7):
+            with self.subTest(value=value):
+                applied, rejected = self.edit("mcp", {"links": value})
+                self.assertEqual(applied, [])
+                self.assertTrue(rejected)
+        self.assertEqual(self.stored("mcp"), [{"label": "", "url": GUIDE}])
+
+    def test_links_show_on_pages_and_in_the_api(self):
+        self.edit("mcp", {"links": [{"label": "Buyer guide", "url": GUIDE}]})
+        self.edit("x402", {"links": [{"label": "Official site", "url": SITE}]})
+        self.edit("a2a", {"links": [GUIDE]})
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app)
+        for page, api, text in (("/mcp/servers/links-mcp", "/api/v1/mcp/servers/links-mcp", "Buyer guide"),
+                                ("/services/links-x402", "/api/v1/services/links-x402", "Official site"),
+                                ("/a2a/agents/links-a2a", "/api/v1/a2a/agents/links-a2a", GUIDE)):
+            with self.subTest(page=page):
+                r = client.get(page)
+                self.assertEqual(r.status_code, 200)
+                section = r.text.split('id="links"', 1)[1].split("</section>", 1)[0]
+                self.assertIn(text, section)
+                self.assertIn('rel="nofollow ugc noopener"', section)
+                self.assertEqual(len(client.get(api).json()["links"]), 1)
+        items = client.get("/api/v1/export", params={"kind": "mcp"}).json()["items"]
+        self.assertEqual(items[0]["links"], [{"label": "Buyer guide", "url": GUIDE}])
+
+    def test_links_are_in_change_history_and_survive_a_recrawl(self):
+        self.edit("mcp", {"links": [GUIDE]})
+        with closing(db.connect(read_only=True)) as conn:
+            sources = [r[0] for r in conn.execute(
+                "SELECT source FROM listing_changes WHERE kind='mcp' AND listing_id=? AND field='links'",
+                (self.ids["mcp"],))]
+        self.assertEqual(sources, ["owner:api"])
+        with db.writer() as conn:
+            db.upsert_mcp_server(conn, dict(self.mcp_row, description="recrawled"))
+        self.assertEqual(self.stored("mcp"), [{"label": "", "url": GUIDE}])
+
+    def test_history_trigger_upgrade_replaces_the_old_ones(self):
+        with db.writer() as conn:
+            for name in ("services_changes_v1", "services_created_v1"):
+                conn.execute("DROP TRIGGER IF EXISTS %s" % name)
+                conn.execute("CREATE TRIGGER %s AFTER INSERT ON services BEGIN SELECT 1; END" % name)
+            db.ensure_change_history(conn)
+            names = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'services_%'")}
+        self.assertTrue({"services_changes_v2", "services_created_v2"} <= names)
+        self.assertFalse({"services_changes_v1", "services_created_v1"} & names)

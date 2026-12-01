@@ -246,6 +246,7 @@ def normalize_mcp_server(row: dict, include_sort_meta: bool = False) -> dict:
         "health_status": row.get("health") or "unknown",
         "confidence": row.get("confidence"),
         "call_hint": call_hint,
+        "links": db.stored_links(row.get("links")),
         "detail_url": f"https://agent-tools.cloud/api/v1/mcp/servers/{row.get('slug')}",
     }
     if not endpoint:

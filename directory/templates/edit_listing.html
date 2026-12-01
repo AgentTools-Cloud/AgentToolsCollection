@@ -22,7 +22,7 @@
         <span class="block font-medium mb-1">{{ f.label }}</span>
         {% if f.multiline %}
           <textarea name="{{ f.name }}" rows="4"
-                    {% if f.name == 'pricing' %}maxlength="32768" spellcheck="false"{% elif f.name == 'cost_hint' %}maxlength="2000"{% endif %}
+                    {% if f.name == 'pricing' %}maxlength="32768" spellcheck="false"{% elif f.name == 'cost_hint' %}maxlength="2000"{% elif f.name == 'links' %}maxlength="4000" spellcheck="false" placeholder="Official site | https://example.com"{% endif %}
                     class="w-full rounded border border-slate-300 px-3 py-2 text-sm">{{ f.value or '' }}</textarea>
         {% elif f.get('choices') %}
           <select name="{{ f.name }}" class="w-full rounded border border-slate-300 px-3 py-2 text-sm">

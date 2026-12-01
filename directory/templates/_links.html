@@ -1,0 +1,12 @@
+{# Owner-added links; the host shows where a labelled link really goes. #}
+{% if links %}
+<section class="svc-card p-6 mb-6" id="links">
+  <h2 class="text-base font-semibold mb-1">Links</h2>
+  <p class="text-xs text-slate-500 mb-3">Added by the owner of this listing.</p>
+  <ul class="space-y-1.5 text-sm">
+    {% for l in links %}
+    <li><a href="{{ l.url }}" target="_blank" rel="nofollow ugc noopener" class="text-blue-600 hover:underline break-all">{{ l.label or l.url }}</a>{% if l.label %} <span class="text-xs text-slate-400 mono">{{ url_host(l.url) }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}

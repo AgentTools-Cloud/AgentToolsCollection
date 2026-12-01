@@ -769,6 +769,7 @@ _FIELD_LABELS = {
     "price_usdc": "Primary price (USDC)",
     "cost_hint": "Cost",
     "tags": "Tags (comma-separated, up to 8)",
+    "links": "Links (up to 5, one per line: Label | https://… — for example your official site)",
     "auth_method": "Auth scheme (not credentials)",
     "pricing": "Operation pricing (JSON)",
     "resources": "Resources (JSON array)",
@@ -849,6 +850,7 @@ def editable_values(kind, row, *, user_id):
     if kind == "x402":
         values = owner_declarations.editable_fields(row)
         values["tags"] = db.stored_tags(row["tags"])
+        values["links"] = db.stored_links(row["links"])
         with db.connect(read_only=True) as conn:
             domain_scope = owner_declarations.has_domain_authority(conn, user_id, row["url"])
         return values if domain_scope else {name: value for name, value in values.items()
@@ -856,6 +858,7 @@ def editable_values(kind, row, *, user_id):
     values = {name: row[name] for name in db._EDITABLE_FIELDS[kind]}
     if "tags" in values:
         values["tags"] = db.stored_tags(values["tags"])
+    values["links"] = db.stored_links(values["links"])
     if kind == "mcp":
         from . import mcp_pricing
         value = values["pricing"]
@@ -890,12 +893,15 @@ def _edit_context(request, kind, slug, user, row, host, saved=None, error=None):
     values = editable_values(kind, row, user_id=user["id"])
     fields = [
         {"name": f, "label": _FIELD_LABELS.get(f, f), "value": values[f],
-         "multiline": f in ("description", "cost_hint", "pricing")}
+         "multiline": f in ("description", "cost_hint", "pricing", "links")}
         for f in db._EDITABLE_FIELDS[kind] if f not in owner_declarations.FIELDS
     ]
     for field in fields:
         if field["name"] == "tags":
             field["value"] = ", ".join(field["value"] or [])
+        elif field["name"] == "links":
+            field["value"] = "\n".join("%s | %s" % (link["label"], link["url"]) if link["label"] else link["url"]
+                                       for link in field["value"] or [])
     if kind == "mcp":
         from . import mcp_pricing
         for field in fields:

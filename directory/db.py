@@ -952,6 +952,10 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             # What the endpoint's own 402 challenge states (daily health probe).
             "ALTER TABLE services ADD COLUMN x402_version INTEGER",
             "ALTER TABLE services ADD COLUMN challenge_description TEXT",
+            # Links the owner adds (official site, docs, related listings); crawls never write them.
+            "ALTER TABLE services ADD COLUMN links TEXT",
+            "ALTER TABLE mcp_servers ADD COLUMN links TEXT",
+            "ALTER TABLE a2a_agents ADD COLUMN links TEXT",
         ):
             try:
                 c.execute(ddl)
@@ -1008,19 +1012,19 @@ CHANGE_HISTORY_FIELDS = {
         "name", "name_zh", "url", "description", "description_zh", "category",
         "chains", "price_min", "price_max", "currency", "facilitator", "mcp_url",
         "openapi_url", "well_known_url", "tags", "region", "resource_count",
-        "payment", "x402_version"),
+        "payment", "x402_version", "links"),
     ("mcp", "mcp_servers"): (
         "name", "description", "homepage_url", "endpoint_url", "transport",
         "auth_method", "cost_hint", "source_code_url", "package_registry",
         "package_name", "tags", "protocol_version", "tool_count", "pricing",
-        "license"),
+        "license", "links"),
     ("a2a", "a2a_agents"): (
         "name", "description", "provider_name", "provider_url", "card_url",
         "endpoint_url", "homepage_url", "documentation_url", "protocol_version",
         "preferred_transport", "skill_names", "capabilities", "default_input_modes",
-        "default_output_modes", "auth_schemes", "price_hint_usd", "payto"),
+        "default_output_modes", "auth_schemes", "price_hint_usd", "payto", "links"),
 }
-_CHANGE_TRIGGER_VERSION = 1
+_CHANGE_TRIGGER_VERSION = 2
 UNATTRIBUTED = "unattributed"
 
 
@@ -1035,7 +1039,8 @@ def ensure_change_history(c: sqlite3.Connection) -> None:
               "id INTEGER PRIMARY KEY CHECK (id = 1), source TEXT NOT NULL)")
     c.execute("INSERT OR IGNORE INTO change_context VALUES (1, ?)", (UNATTRIBUTED,))
     have = {r[0] for r in c.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE '%_changes_v%'")}
+        "SELECT name FROM sqlite_master WHERE type='trigger' "
+        "AND (name LIKE '%_changes_v%' OR name LIKE '%_created_v%')")}
     v = _CHANGE_TRIGGER_VERSION
     for (kind, table), fields in CHANGE_HISTORY_FIELDS.items():
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
@@ -1851,6 +1856,8 @@ def row_to_dict(row) -> dict:
                 d[k] = json.loads(d[k])
             except (TypeError, json.JSONDecodeError):
                 pass
+    if "links" in d:
+        d["links"] = stored_links(d["links"])
     _apply_resource_prices(d)
     return d
 
@@ -4009,6 +4016,8 @@ def a2a_row_to_dict(row) -> dict:
                 d[k] = json.loads(d[k])
             except (TypeError, json.JSONDecodeError):
                 pass
+    if "links" in d:
+        d["links"] = stored_links(d["links"])
     _sf = _safety_mark(d.get("name"), d.get("description"), d.get("skill_names"))
     if _sf:
         d["safety"] = _sf
@@ -4442,6 +4451,8 @@ def mcp_row_to_dict(row) -> dict:
     from . import mcp_pricing
     d = dict(row)
     d["pricing"] = mcp_pricing.read(d.get("pricing"), d.get("endpoint_url"))
+    if "links" in d:
+        d["links"] = stored_links(d["links"])
     for k in _MCP_JSON_COLS:
         if d.get(k):
             try:
@@ -5987,10 +5998,11 @@ def upsert_user(conn: sqlite3.Connection, provider: str, provider_uid: str,
 
 
 _EDITABLE_FIELDS = {
-    "x402": ("name", "description", "category", "tags", "url", "mcp_url",
+    "x402": ("name", "description", "category", "tags", "links", "url", "mcp_url",
              "method", "price_usdc", "resources", "well_known_url", "openapi_url"),
-    "mcp": ("name", "description", "tags", "homepage_url", "endpoint_url", "cost_hint", "auth_method", "pricing"),
-    "a2a": ("name", "description", "homepage_url", "documentation_url",
+    "mcp": ("name", "description", "tags", "links", "homepage_url", "endpoint_url", "cost_hint",
+            "auth_method", "pricing"),
+    "a2a": ("name", "description", "links", "homepage_url", "documentation_url",
             "provider_name", "endpoint_url", "card_url"),
 }
 
@@ -6070,6 +6082,66 @@ def normalize_owner_tags(value) -> list[str]:
     if len(tags) > MAX_OWNER_TAGS:
         raise ValueError("at most %d tags" % MAX_OWNER_TAGS)
     return tags
+
+
+MAX_OWNER_LINKS = 5
+
+
+def stored_links(value) -> list[dict]:
+    """Owner links as [{label, url}]; anything unreadable counts as none."""
+    try:
+        parsed = json.loads(value) if isinstance(value, str) and value else value
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [{"label": str(item.get("label") or ""), "url": item["url"]} for item in parsed
+            if isinstance(item, dict) and isinstance(item.get("url"), str)]
+
+
+def normalize_owner_links(value) -> list[dict]:
+    """Owner links: up to five public https URLs, each with an optional short label.
+
+    Accepts a list of {label, url} (or bare URLs) or text with one link per
+    line, written "Label | https://..." or just the URL.
+    """
+    import unicodedata
+    from urllib.parse import urlsplit
+    from . import public_http
+    if value is None or value == "":
+        items = []
+    elif isinstance(value, str):
+        items = []
+        for line in value.splitlines():
+            label, sep, url = line.strip().rpartition("|")
+            if url.strip():
+                items.append({"label": label if sep else "", "url": url})
+    elif isinstance(value, list):
+        items = [{"label": "", "url": item} if isinstance(item, str) else item for item in value]
+    else:
+        raise ValueError("links must be a list of {label, url} or one 'Label | https://...' per line")
+    links: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str) \
+                or not isinstance(item.get("label") or "", str):
+            raise ValueError("each link needs a url and an optional text label")
+        url, label = item["url"].strip(), " ".join(item["label"].split()) if item.get("label") else ""
+        if len(label) > 60 or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in label):
+            raise ValueError("link label %r must be plain text of at most 60 characters" % label[:40])
+        try:
+            parts = urlsplit(url)
+            parts.port
+        except ValueError:
+            parts = None
+        if (parts is None or parts.scheme.lower() != "https" or not parts.hostname or "@" in parts.netloc
+                or len(url) > 500 or any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf") for ch in url)
+                or public_http.static_block_reason(url)):
+            raise ValueError("link %r must be a public https URL" % url[:80])
+        if all(link["url"] != url for link in links):
+            links.append({"label": label, "url": url})
+    if len(links) > MAX_OWNER_LINKS:
+        raise ValueError("at most %d links" % MAX_OWNER_LINKS)
+    return links
 
 
 def owner_edit_state(conn, kind, listing_id, user_id, ownership_id):
@@ -6208,6 +6280,16 @@ def apply_listing_edits(conn: sqlite3.Connection, kind: str, listing_id: int,
             changes.pop("tags")
         else:
             changes["tags"] = json.dumps(tags, ensure_ascii=False) if tags else ""
+    if "links" in changes and "links" in allowed:
+        changes = dict(changes)
+        try:
+            links = normalize_owner_links(changes["links"])
+        except ValueError as exc:
+            return [], [str(exc)]
+        if links == stored_links(current["links"]):
+            changes.pop("links")
+        else:
+            changes["links"] = json.dumps(links, ensure_ascii=False) if links else ""
     if kind == "mcp":
         from . import mcp_pricing
         changes = dict(changes)

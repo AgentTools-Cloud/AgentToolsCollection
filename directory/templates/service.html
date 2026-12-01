@@ -279,6 +279,7 @@
   </div>
 </section>
 
+{% with links=svc.links %}{% include "_links.html" %}{% endwith %}
 {% with listings=svc.known_listings %}{% include "_known_listings.html" %}{% endwith %}
 {% include "_changes.html" %}
 {% endblock %}

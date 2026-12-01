@@ -143,6 +143,7 @@
     {% endif %}
   </div>
 </section>
+{% with links=m.links %}{% include "_links.html" %}{% endwith %}
 {% with listings=m.known_listings %}{% include "_known_listings.html" %}{% endwith %}
 {% include "_changes.html" %}
 {% endblock %}
