@@ -1,5 +1,5 @@
 [Unit]
-Description=agent-tools agent review of proposed listings before they are written (writes approved ones, takedown-lists refused ones, leaves unsettled ones for Notice)
+Description=agent-tools agent review of proposed listings before they are written (writes approved ones, keeps refused ones as queue records, leaves unsettled ones for Notice)
 After=network-online.target
 
 [Service]
