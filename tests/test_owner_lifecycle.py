@@ -116,12 +116,17 @@ class ScopedOwnershipTests(OwnershipFixture):
             self.assertEqual(applied, [])
             self.assertTrue(rejected)
 
-    def test_slash_variants_remain_distinct_listing_identities(self):
+    def test_slash_variants_are_one_listing(self):
+        # 2026-12-01: an address with or without a trailing slash is one listing.
         first = self.add_mcp('without-slash', 'https://platform.example/one/mcp')
-        second = self.add_mcp('with-slash', 'https://platform.example/one/mcp/')
-        self.assertNotEqual(first, second)
+        with db.writer() as conn:
+            created, second = db.upsert_mcp_server(conn, {
+                "name": "with-slash", "slug": "with-slash", "endpoint_url": "https://platform.example/one/mcp/",
+                "source": "fixture", "source_id": "with-slash", "confidence": 0.5})
+        self.assertFalse(created)
+        self.assertEqual(first, second)
         with closing(db.connect(read_only=True)) as conn:
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM mcp_servers').fetchone()[0], 2)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM mcp_servers').fetchone()[0], 1)
 
     def test_legacy_root_endpoint_and_pricing_edit_is_not_a_migration(self):
         listing_id = self.add_mcp('legacy-root-price', 'https://owned.example/')

@@ -857,6 +857,9 @@ def mcp_detail(request: Request, slug: str):
         )
     with _conn() as c:
         m = db.get_mcp_by_slug(c, slug)
+        moved = None if m else db.resolve_folded_slug(c, "mcp", slug)
+    if moved:
+        return Response(status_code=301, headers={"Location": f"/mcp/servers/{moved}"})
     if not m:
         retired = _retired_response(request, "mcp", slug)
         if retired is not None:
@@ -1019,6 +1022,9 @@ def a2a_page(
 def a2a_detail(request: Request, slug: str):
     with _conn() as c:
         a = db.get_a2a_by_slug(c, slug)
+        moved = None if a else db.resolve_folded_slug(c, "a2a", slug)
+    if moved:
+        return Response(status_code=301, headers={"Location": f"/a2a/agents/{moved}"})
     if not a:
         retired = _retired_response(request, "a2a", slug)
         if retired is not None:
@@ -1277,6 +1283,9 @@ def api_a2a_search(
 def api_a2a_agent(slug: str):
     with _conn() as c:
         row = db.get_a2a_by_slug(c, slug)
+        moved = None if row else db.resolve_folded_slug(c, "a2a", slug)
+    if moved:
+        return Response(status_code=301, headers={"Location": f"/api/v1/a2a/agents/{moved}"})
     if not row:
         suppressed = _privacy_suppressed_response(
             "a2a", slug, "A2A agent not found")
@@ -1409,6 +1418,9 @@ def api_mcp_server(slug: str):
             for _k in ("source", "source_id", "source_url"):
                 mcp.pop(_k, None)
             return mcp
+        moved = db.resolve_folded_slug(c, "mcp", slug)
+        if moved:
+            return Response(status_code=301, headers={"Location": f"/api/v1/mcp/servers/{moved}"})
         row = db.get_by_slug(c, slug)
     if not row or not (row.get("mcp_url") or "").strip():
         with _conn() as c:

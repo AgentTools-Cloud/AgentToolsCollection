@@ -447,6 +447,23 @@ CREATE TABLE IF NOT EXISTS service_folds (
 CREATE INDEX IF NOT EXISTS idx_service_folds_url ON service_folds(absorbed_url);
 CREATE INDEX IF NOT EXISTS idx_service_folds_survivor ON service_folds(survivor_id);
 
+-- A2A and MCP copies of one address folded into one listing (directory/listing_folds.py).
+-- One row per identity the copy was listed under: its slug answers 301 and its
+-- source keeps vouching for the survivor instead of re-creating the copy.
+CREATE TABLE IF NOT EXISTS listing_folds (
+  kind           TEXT NOT NULL,
+  absorbed_slug  TEXT NOT NULL,
+  absorbed_url   TEXT,
+  source         TEXT,
+  source_id      TEXT,
+  survivor_id    INTEGER NOT NULL,
+  folded_at      INTEGER NOT NULL,
+  UNIQUE (kind, absorbed_slug, source, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_listing_folds_identity ON listing_folds(kind, source, source_id);
+CREATE INDEX IF NOT EXISTS idx_listing_folds_url ON listing_folds(kind, absorbed_url);
+CREATE INDEX IF NOT EXISTS idx_listing_folds_survivor ON listing_folds(kind, survivor_id);
+
 CREATE TABLE IF NOT EXISTS listing_sources (
   kind        TEXT NOT NULL,          -- 'x402' | 'mcp' | 'a2a'
   listing_id  INTEGER NOT NULL,
@@ -774,6 +791,10 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
                       f"DELETE FROM listing_endpoint_observations WHERE kind='{kind}' AND listing_id=old.id; "
                       f"DELETE FROM listing_endpoint_transitions WHERE kind='{kind}' AND listing_id=old.id; "
                       f"DELETE FROM source_endpoint_warnings WHERE kind='{kind}' AND listing_id=old.id; END")
+            # Folds go with their survivor: a reused id must not inherit old copies.
+            c.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_listing_folds_delete "
+                      f"AFTER DELETE ON {table} BEGIN "
+                      f"DELETE FROM listing_folds WHERE kind='{kind}' AND survivor_id=old.id; END")
         # Every MCP delete path (registry removals, code-only prune, gone
         # packages) must take the listing's source pointers with it.
         c.execute("CREATE TRIGGER IF NOT EXISTS mcp_servers_listing_sources_delete "
@@ -1477,6 +1498,68 @@ def _exact_endpoint(url: str) -> str:
     return exact_endpoint(url)
 
 
+def _slash_variants(key: str) -> list:
+    """An endpoint key and the same address with/without a trailing slash: sources disagree on it."""
+    if not key or "?" in key or ";" in key:
+        return [key]
+    return [key, key[:-1] if key.endswith("/") else key + "/"]
+
+
+def same_listing_address(a: str, b: str) -> bool:
+    """A2A/MCP address equality: the exact key, ignoring only a trailing slash."""
+    key = _exact_endpoint(b or "")
+    return bool(key) and _exact_endpoint(a or "") in _slash_variants(key)
+
+
+_FOLD_TABLES = {"a2a": "a2a_agents", "mcp": "mcp_servers"}
+
+
+def listing_fold_survivor(conn, kind: str, row: dict):
+    """The A2A/MCP listing a copy was folded into, when a source sends that copy again."""
+    if row.get("source") and row.get("source_id"):
+        where, params = "source=? AND source_id=?", [str(row["source"]), str(row["source_id"])]
+    elif _exact_endpoint(row.get("endpoint_url") or ""):
+        where, params = "absorbed_url=?", [_exact_endpoint(row["endpoint_url"])]
+    else:
+        return None
+    for (survivor_id,) in conn.execute(
+            "SELECT survivor_id FROM listing_folds WHERE kind=? AND %s ORDER BY folded_at DESC" % where,
+            [kind, *params]).fetchall():
+        survivor = conn.execute("SELECT * FROM %s WHERE id=?" % _FOLD_TABLES[kind],
+                                (survivor_id,)).fetchone()
+        if survivor is not None:
+            return survivor
+    return None
+
+
+def touch_fold_survivor(conn, kind: str, survivor, row: dict) -> int:
+    """A source still lists a copy folded into `survivor`: one more source line and a fresh last_seen.
+
+    Never rewrites the survivor's data or a source row it already has.
+    """
+    lid, now = int(survivor["id"]), int(time.time())
+    source, source_id = row.get("source"), row.get("source_id")
+    if source and not (source_id and any(int(o["id"]) != lid for o in
+                                         _source_identity_rows(conn, kind, source, source_id))):
+        conn.execute("INSERT OR IGNORE INTO listing_sources (kind, listing_id, source, source_id, source_url, "
+                     "first_seen, last_seen) VALUES (?,?,?,?,?,?,?)",
+                     (kind, lid, str(source), source_id, row.get("source_url"), now, now))
+        conn.execute("UPDATE listing_sources SET last_seen=? WHERE kind=? AND listing_id=? AND source=? "
+                     "AND source_id IS ?", (now, kind, lid, str(source), source_id))
+    conn.execute("UPDATE %s SET last_seen=MAX(COALESCE(last_seen, 0), ?) WHERE id=?" % _FOLD_TABLES[kind],
+                 (now, lid))
+    return lid
+
+
+def resolve_folded_slug(conn, kind: str, slug: str):
+    """Current slug of the listing an A2A/MCP slug was folded into, or None."""
+    row = conn.execute(
+        "SELECT t.slug FROM listing_folds f JOIN %s t ON t.id=f.survivor_id "
+        "WHERE f.kind=? AND f.absorbed_slug=? ORDER BY f.folded_at DESC LIMIT 1" % _FOLD_TABLES[kind],
+        (kind, slug or "")).fetchone()
+    return row[0] if row and row[0] != slug else None
+
+
 def visible_source_endpoint_warnings(conn) -> list[dict]:
     """Privacy-gated rendering data for read-only watchdog observations."""
     from .source_lifecycle import visible_warning_rows
@@ -1503,17 +1586,21 @@ def _find_exact_endpoint_row(conn, table: str, columns: tuple[str, ...],
     key = _exact_endpoint(url)
     if not key:
         return None
-    exact_where = " OR ".join("%s=?" % column for column in columns)
-    exact_params: list[Any] = [key] * len(columns)
-    if exclude_id is not None:
-        exact_where = "(%s) AND id<>?" % exact_where
-        exact_params.append(int(exclude_id))
-    exact = conn.execute(
-        "SELECT * FROM %s WHERE %s ORDER BY id LIMIT 1"
-        % (table, exact_where), exact_params,
-    ).fetchone()
-    if exact is not None:
-        return exact
+    # A2A/MCP: an address with or without a trailing slash is one listing (2026-12-01).
+    variants = _slash_variants(key) if table in _FOLD_TABLES.values() else [key]
+    for candidate in variants:
+        exact_where = " OR ".join("%s=?" % column for column in columns)
+        exact_params: list[Any] = [candidate] * len(columns)
+        if exclude_id is not None:
+            exact_where = "(%s) AND id<>?" % exact_where
+            exact_params.append(int(exclude_id))
+        exact = conn.execute(
+            "SELECT * FROM %s WHERE %s ORDER BY id LIMIT 1"
+            % (table, exact_where), exact_params,
+        ).fetchone()
+        if exact is not None:
+            return exact
+    keys = set(variants)
     # Compatibility for rows stored before write-time canonicalization.
     prefix = _endpoint_authority(key) + "%"
     clauses = ["%s LIKE ? COLLATE NOCASE" % column for column in columns]
@@ -1526,7 +1613,7 @@ def _find_exact_endpoint_row(conn, table: str, columns: tuple[str, ...],
         where = " OR ".join(clauses)
     return next((row for row in conn.execute(
         "SELECT * FROM %s WHERE %s ORDER BY id" % (table, where), params
-    ) if any(_exact_endpoint(row[column] or "") == key for column in columns)),
+    ) if any(_exact_endpoint(row[column] or "") in keys for column in columns)),
         None)
 
 
@@ -3056,6 +3143,12 @@ def _privacy_audit_rowids(conn, hosts: set[str], slugs: set[str]) -> dict:
                 add("page_views", row["_privacy_rowid"])
 
     for row in conn.execute(
+            "SELECT rowid AS _privacy_rowid,* FROM listing_folds"):
+        if (str(row["absorbed_slug"] or "").lower() in slugs_lower
+                or _contains_sensitive_text(row["absorbed_url"], hosts, ())):
+            add("listing_folds", row["_privacy_rowid"])
+
+    for row in conn.execute(
             "SELECT rowid AS _privacy_rowid,* FROM tool_calls"):
         if (str(row["result_slug"] or "").lower() in slugs_lower
                 or _contains_sensitive_text(row["args"], hosts, ())):
@@ -3969,6 +4062,10 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     the corrected slug back. Pass a copy if you need the original.
     """
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
+    folded = listing_fold_survivor(conn, "a2a", row)
+    if folded is not None:
+        # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
+        return False, touch_fold_survivor(conn, "a2a", folded, row)
     assert_listing_not_retired(conn, "a2a", row)
     now = int(time.time())
     _src = (row.get("source"), row.get("source_id"), row.get("source_url"))
@@ -4070,6 +4167,11 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
         if row.get(_keep) is None:
             row[_keep] = existing[_keep]
     row["x402_supported"] = existing["x402_supported"]
+    # As for MCP: a slash-only variant must not flip a stored address our probe found healthy.
+    for field in ("endpoint_url", "card_url"):
+        old, new = existing[field] or "", row.get(field) or ""
+        if old and new and old != new and old.rstrip("/") == new.rstrip("/") and existing["health"] == "ok":
+            row[field] = old
     _restore_owner_edits(row, existing)
     _keep_owned_slug(cur, "a2a_agents", row, existing)
     if (len(source_identity_rows) == 1 and existing["source"] == row.get("source")
@@ -4414,6 +4516,10 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
     the corrected slug back. Pass a copy if you need the original.
     """
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
+    folded = listing_fold_survivor(conn, "mcp", row)
+    if folded is not None:
+        # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
+        return False, touch_fold_survivor(conn, "mcp", folded, row)
     assert_listing_not_retired(conn, "mcp", row)
     now = int(time.time())
     # Must be read before the cross-source branch below rewrites row["source"]

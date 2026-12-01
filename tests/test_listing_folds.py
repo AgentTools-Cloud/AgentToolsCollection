@@ -1,0 +1,162 @@
+"""One address is one A2A/MCP listing that lists every source (2026-12-01)."""
+
+from contextlib import closing
+from copy import deepcopy
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from directory import db, listing_folds, routes
+from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row, _upsert
+
+TABLE = {"a2a": "a2a_agents", "mcp": "mcp_servers"}
+PAGE = {"a2a": "/a2a/agents/", "mcp": "/mcp/servers/"}
+API = {"a2a": "/api/v1/a2a/agents/", "mcp": "/api/v1/mcp/servers/"}
+
+
+class ListingFoldTests(TemporaryDatabaseTestCase):
+    def upsert(self, kind, row):
+        with db.writer() as conn:
+            return _upsert(kind)(conn, deepcopy(row))
+
+    def row(self, kind, lid):
+        return self.query(f"SELECT * FROM {TABLE[kind]} WHERE id=?", (lid,))
+
+    def source_names(self, kind, lid):
+        return {s["source"] for s in self.query(
+            "SELECT source FROM listing_sources WHERE kind=? AND listing_id=?", (kind, lid))}
+
+    def fold(self, kind, retired=False):
+        with db.writer(immediate=True) as conn:
+            return (listing_folds.fold_retired_duplicates if retired else listing_folds.fold_groups)(conn, kind)
+
+    def test_slash_variant_from_another_source_joins_the_listing(self):
+        for kind in ("a2a", "mcp"):
+            with self.subTest(kind=kind):
+                lid = self.seed(kind, _row(kind, kind + "-slash", endpoint=f"https://slash-{kind}.example/rpc/",
+                                           source="registry-a"))
+                self.assertEqual(self.upsert(kind, _row(kind, kind + "-slash-b", source="registry-b",
+                                                        endpoint=f"https://slash-{kind}.example/rpc")),
+                                 (False, lid))
+                self.assertEqual(self.source_names(kind, lid), {"registry-a", "registry-b"})
+
+    def test_copies_fold_into_one_listing_and_stay_folded(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app)
+        for kind in ("a2a", "mcp"):
+            with self.subTest(kind=kind):
+                old = _row(kind, kind + "-old", endpoint=f"https://same-{kind}.example/rpc", source="registry-a")
+                copy = _row(kind, kind + "-copy", endpoint=f"https://same-{kind}.example/rpc/", source="registry-a")
+                other = _row(kind, kind + "-other", endpoint=f"https://same-{kind}.example/rpc", source="registry-c")
+                keep = self.legacy(kind, old)
+                self.legacy(kind, copy)
+                self.legacy(kind, other)
+                before = self.row(kind, keep)
+                out = self.fold(kind)
+                self.assertEqual((out["groups"], out["folded"]), (1, 2))
+                self.assertEqual([r["id"] for r in self.query(f"SELECT id FROM {TABLE[kind]}")], [keep])
+                self.assertEqual(self.row(kind, keep), before)
+                self.assertEqual(self.source_names(kind, keep), {"registry-a", "registry-c"})
+                with closing(db.connect(read_only=True)) as conn:
+                    self.assertEqual(db.resolve_folded_slug(conn, kind, copy["slug"]), old["slug"])
+                for prefix in (PAGE[kind], API[kind]):
+                    r = client.get(prefix + copy["slug"], follow_redirects=False)
+                    self.assertEqual((r.status_code, r.headers["location"]), (301, prefix + old["slug"]))
+                # The sources list the copies again: they vouch for the survivor and change nothing else.
+                self.assertEqual(self.upsert(kind, dict(copy, description="changed")), (False, keep))
+                self.assertEqual(self.upsert(kind, dict(other, description="changed")), (False, keep))
+                self.assertEqual(len(self.query(f"SELECT id FROM {TABLE[kind]}")), 1)
+                self.assertEqual(self.row(kind, keep)[0]["description"], before[0]["description"])
+                # The survivor's own source still updates it.
+                self.upsert(kind, dict(old, description="fresh"))
+                self.assertEqual(self.row(kind, keep)[0]["description"], "fresh")
+
+    def test_claimed_listings_are_never_folded_and_only_gain_a_source(self):
+        copy = self.legacy("a2a", _row("a2a", "claimed-copy", endpoint="https://claimed.example/a2a/",
+                                       source="registry-b"))
+        claimed = self.legacy("a2a", _row("a2a", "claimed", endpoint="https://claimed.example/a2a",
+                                          source="registry-a"), owner_verified=1)
+        first = self.legacy("a2a", _row("a2a", "both-a", endpoint="https://both.example/a2a"), owner_verified=1)
+        second = self.legacy("a2a", _row("a2a", "both-b", endpoint="https://both.example/a2a/"),
+                             owner_edited='["description"]')
+        third = self.legacy("a2a", _row("a2a", "both-c", endpoint="https://both.example/a2a", source="registry-c"))
+        before = {lid: self.row("a2a", lid) for lid in (claimed, first, second)}
+        out = self.fold("a2a")
+        self.assertEqual(out["folded"], 2)
+        self.assertEqual(out["left_alone"], [["both-a", "both-b"]])
+        self.assertEqual({lid: self.row("a2a", lid) for lid in before}, before)
+        self.assertEqual(self.row("a2a", copy) + self.row("a2a", third), [])
+        self.assertEqual(self.source_names("a2a", claimed), {"registry-a", "registry-b"})
+        self.assertEqual(self.source_names("a2a", first), {"fixture", "registry-c"})
+
+    def test_reviewed_listing_survives_over_an_older_copy(self):
+        older = self.legacy("mcp", _row("mcp", "older", endpoint="https://reviewed.example/mcp/"))
+        reviewed = self.legacy("mcp", _row("mcp", "reviewed", endpoint="https://reviewed.example/mcp",
+                                           source="registry-b"))
+        with db.writer() as conn:
+            conn.execute("INSERT INTO agent_reviews (kind,listing_id,endpoint,mode,action,created_at) "
+                         "VALUES('mcp',?,?,'offline','keep',1)", (reviewed, "https://reviewed.example/mcp"))
+        self.fold("mcp")
+        self.assertEqual([r["id"] for r in self.query("SELECT id FROM mcp_servers")], [reviewed])
+        self.assertEqual(self.row("mcp", older), [])
+
+    def test_wellknown_copy_comes_back_to_the_survivor_after_the_fold(self):
+        from directory import wellknown_binding
+        for kind in ("a2a", "mcp"):
+            with self.subTest(kind=kind):
+                keep = self.legacy(kind, _row(kind, kind + "-wk-keep", endpoint=f"https://wk-{kind}.example/x",
+                                              source="registry-a"))
+                copy = _row(kind, kind + "-wk-copy", endpoint=f"https://wk-{kind}.example/x/", source="wellknown")
+                self.legacy(kind, copy)
+                before = self.row(kind, keep)
+                self.fold(kind)
+                with db.writer() as conn:
+                    self.assertEqual(wellknown_binding.upsert_listing(conn, kind, deepcopy(copy)), (False, keep))
+                self.assertEqual(self.source_names(kind, keep), {"registry-a", "wellknown"})
+                self.assertEqual({k: v for k, v in self.row(kind, keep)[0].items() if k != "last_seen"},
+                                 {k: v for k, v in before[0].items() if k != "last_seen"})
+
+    def test_a2a_slash_variant_does_not_flip_a_healthy_address(self):
+        lid = self.seed("a2a", _row("a2a", "healthy", endpoint="https://healthy.example/a2a"), health="ok")
+        self.assertEqual(self.upsert("a2a", _row("a2a", "healthy-2", endpoint="https://healthy.example/a2a/")),
+                         (False, lid))
+        self.assertEqual(self.row("a2a", lid)[0]["endpoint_url"], "https://healthy.example/a2a")
+
+    def test_command_dry_run_changes_nothing_and_apply_folds_in_batches(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        for n in range(3):
+            self.legacy("mcp", _row("mcp", "cli-%d" % n, endpoint="https://cli-%d.example/mcp" % n))
+            self.legacy("mcp", _row("mcp", "cli-%d-copy" % n, endpoint="https://cli-%d.example/mcp/" % n,
+                                    source="registry-b"))
+
+        def run(*args):
+            buf = io.StringIO()
+            with redirect_stdout(buf), patch.object(listing_folds, "BATCH", 2):
+                self.assertEqual(listing_folds.main(["--kind", "mcp", *args]), 0)
+            return json.loads(buf.getvalue())
+        dry = run()
+        self.assertEqual((dry["groups"], dry["folded"], dry["left_alone"], dry["dry_run"]), (3, 3, [], True))
+        self.assertEqual(len(self.query("SELECT id FROM mcp_servers")), 6)
+        self.assertEqual(run("--apply")["folded"], 3)
+        self.assertEqual(sorted(r["slug"] for r in self.query("SELECT slug FROM mcp_servers")),
+                         ["cli-0", "cli-1", "cli-2"])
+
+    def test_duplicate_retired_before_folds_becomes_a_fold(self):
+        keep = self.seed("a2a", _row("a2a", "kept", endpoint="https://kept.example/a2a", source="registry-a"))
+        dup = _row("a2a", "dup", endpoint="https://dup.example/", source="registry-b")
+        self.seed("a2a", dup)
+        with db.writer() as conn:
+            db.retire_listing(conn, "a2a", "dup", "Duplicate of kept: the A2A address this agent answers on is "
+                              "already listed there.", "admin:test", reason_code="duplicate")
+        out = self.fold("a2a", retired=True)
+        self.assertEqual((out["retired_duplicates"], out["folded"]), (1, 1))
+        self.assertEqual(self.source_names("a2a", keep), {"registry-a", "registry-b"})
+        with closing(db.connect(read_only=True)) as conn:
+            self.assertEqual(db.resolve_folded_slug(conn, "a2a", "dup"), "kept")
+        self.assertEqual(self.upsert("a2a", dup), (False, keep))
+        self.assertEqual(len(self.query("SELECT id FROM a2a_agents")), 1)
+        self.assertEqual(self.fold("a2a", retired=True)["folded"], 0)

@@ -1,0 +1,240 @@
+"""Fold A2A and MCP listings that are one address into one listing (2026-12-01).
+
+  python -m directory.listing_folds --kind a2a|mcp [--retired] [--apply]
+
+Dry run by default. One address means the same endpoint up to a trailing slash. The survivor
+is the oldest claimed listing, else one the protocol review confirmed, else a healthy one, else
+the oldest. Claimed listings are never folded or changed: a group that holds two of them keeps
+both (reported for the owner). The survivor's own data is not changed:
+each copy's source pointers, owner edits, well-known bindings and claim invitations move to it,
+its health history is dropped and its row deleted. The copy's slug and source identities go to
+listing_folds, so its page answers 301 and its source keeps vouching for the survivor instead
+of re-creating the copy.
+
+--retired does the same for copies retired as duplicates before folds existed: their sources are
+added to the listing the retirement names (or the one holding its address) and recorded as folds;
+the retirement stays on record.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import time
+from collections import defaultdict
+from contextlib import closing
+
+from . import db
+
+TABLES = {"a2a": "a2a_agents", "mcp": "mcp_servers"}
+GROUP_COLUMNS = "id, slug, endpoint_url, health, owner_verified, owner_edited"
+# Groups per write transaction: folding all MCP groups at once held the writer for 21 s.
+BATCH = 50
+HEALTH_HISTORY = {"a2a": ("a2a_health_history", "agent_id"), "mcp": ("mcp_health_history", "server_id")}
+MOVED = ("listing_sources", "listing_edits", "wellknown_endpoint_sources", "wellknown_reviewed_aliases")
+# Repointed, but a row that would collide with the survivor's own stays as sent-mail history.
+INVITES = ("claim_invite_candidates", "claim_invite_items", "claim_invite_outbox")
+ACTOR = "admin:listing-folds"
+
+
+def _claimed(row) -> bool:
+    return bool(row["owner_verified"] or row["owner_edited"])
+
+
+def _identities(conn, kind, row) -> set:
+    found = {(row["source"], row["source_id"])} if row["source"] else set()
+    found.update((s, i) for s, i in conn.execute(
+        "SELECT source, source_id FROM listing_sources WHERE kind=? AND listing_id=?", (kind, row["id"])))
+    return found
+
+
+def _record_folds(conn, kind, slug, url, identities, survivor_id) -> None:
+    now = int(time.time())
+    for source, source_id in sorted(identities, key=str) or [(None, None)]:
+        conn.execute(
+            "INSERT OR IGNORE INTO listing_folds (kind, absorbed_slug, absorbed_url, source, source_id, "
+            "survivor_id, folded_at) VALUES (?,?,?,?,?,?,?)",
+            (kind, slug, db._exact_endpoint(url or "") or None, source,
+             None if source_id is None else str(source_id), survivor_id, now))
+
+
+def fold_into(conn, kind: str, survivor_id: int, absorbed_id: int) -> dict:
+    table = TABLES[kind]
+    keep = conn.execute("SELECT * FROM %s WHERE id=?" % table, (survivor_id,)).fetchone()
+    drop = conn.execute("SELECT * FROM %s WHERE id=?" % table, (absorbed_id,)).fetchone()
+    if keep is None or drop is None or survivor_id == absorbed_id:
+        raise ValueError("fold_into: %s/%s not two listings" % (survivor_id, absorbed_id))
+    if _claimed(drop):
+        raise ValueError("fold_into: a claimed listing is never folded into another")
+    # The survivor's own identities must keep updating it, so they are never recorded as folds.
+    _record_folds(conn, kind, drop["slug"], drop["endpoint_url"],
+                  _identities(conn, kind, drop) - _identities(conn, kind, keep), survivor_id)
+    conn.execute("UPDATE listing_folds SET survivor_id=? WHERE kind=? AND survivor_id=?",
+                 (survivor_id, kind, absorbed_id))
+    for tbl in MOVED + INVITES:
+        conn.execute("UPDATE OR IGNORE %s SET listing_id=? WHERE kind=? AND listing_id=?" % tbl,
+                     (survivor_id, kind, absorbed_id))
+        if tbl in MOVED:
+            conn.execute("DELETE FROM %s WHERE kind=? AND listing_id=?" % tbl, (kind, absorbed_id))
+    history, column = HEALTH_HISTORY[kind]
+    conn.execute("DELETE FROM %s WHERE %s=?" % (history, column), (absorbed_id,))
+    conn.execute("DELETE FROM %s WHERE id=?" % table, (absorbed_id,))
+    return {"survivor": keep["slug"], "absorbed": drop["slug"]}
+
+
+def _group_key(url) -> str:
+    key = db._exact_endpoint(url or "")
+    return key[:-1] if key.endswith("/") and "?" not in key and ";" not in key else key
+
+
+def same_address_groups(conn, kind: str) -> list:
+    groups = defaultdict(list)
+    for row in conn.execute("SELECT %s FROM %s WHERE COALESCE(endpoint_url,'')<>'' ORDER BY id"
+                            % (GROUP_COLUMNS, TABLES[kind])):
+        key = _group_key(row["endpoint_url"])
+        if key:
+            groups[key].append(row)
+    return [rows for rows in groups.values() if len(rows) > 1]
+
+
+def pick_survivor(conn, kind: str, rows: list):
+    claimed = [r for r in rows if _claimed(r)]
+    if claimed:
+        return min(claimed, key=lambda r: r["id"])
+
+    def confirmed(r):
+        return conn.execute("SELECT 1 FROM agent_reviews WHERE kind=? AND listing_id=? AND endpoint=? "
+                            "AND action IN ('keep','fix_address')",
+                            (kind, r["id"], r["endpoint_url"] or "")).fetchone() is not None
+    return min(rows, key=lambda r: (not confirmed(r), r["health"] != "ok", r["id"]))
+
+
+def fold_groups(conn, kind: str, id_groups=None) -> dict:
+    """Fold every same-address group, or only `id_groups` (re-read; skipped if no longer one address)."""
+    folded, left = [], []
+    if id_groups is None:
+        groups = same_address_groups(conn, kind)
+    else:
+        groups = []
+        for ids in id_groups:
+            rows = conn.execute("SELECT %s FROM %s WHERE id IN (%s) ORDER BY id" % (
+                GROUP_COLUMNS, TABLES[kind], ",".join("?" * len(ids))), list(ids)).fetchall()
+            if len(rows) > 1 and len({_group_key(r["endpoint_url"]) for r in rows}) == 1:
+                groups.append(rows)
+    for rows in groups:
+        keep = pick_survivor(conn, kind, rows)
+        folded += [fold_into(conn, kind, keep["id"], r["id"]) for r in rows
+                   if r["id"] != keep["id"] and not _claimed(r)]
+        if sum(1 for r in rows if _claimed(r)) > 1:
+            left.append([r["slug"] for r in rows if _claimed(r)])
+    return {"groups": len(groups), "folded": len(folded), "left_alone": left, "sample": folded[:5]}
+
+
+def _snapshot(retirement) -> dict:
+    snap = retirement["snapshot"]
+    return json.loads(snap) if isinstance(snap, str) else (snap or {})
+
+
+def plan_retired_duplicates(conn, kind: str) -> tuple:
+    """Read-only: (count, [(retirement_id, survivor_id)], left_alone). Address lookups are slow on big hosts."""
+    table = TABLES[kind]
+    plan, left = [], []
+    retired = conn.execute("SELECT * FROM retired_listings WHERE kind=? AND status='active' "
+                           "AND reason_code='duplicate' ORDER BY id", (kind,)).fetchall()
+    for r in retired:
+        if conn.execute("SELECT 1 FROM listing_folds WHERE kind=? AND absorbed_slug=?",
+                        (kind, r["slug"])).fetchone():
+            continue
+        row = _snapshot(r).get("row") or {}
+        if row.get("owner_verified") or row.get("owner_edited"):
+            left.append((r["slug"], "claimed"))
+            continue
+        survivor = None
+        named = re.search(r"Duplicate of ([a-z0-9][a-z0-9-]*)", r["reason"] or "")
+        if named:
+            slug = named.group(1)
+            slug = db.resolve_folded_slug(conn, kind, slug) or slug
+            survivor = conn.execute("SELECT id FROM %s WHERE slug=?" % table, (slug,)).fetchone()
+        if survivor is None:
+            for (url,) in conn.execute("SELECT normalized_url FROM retired_listing_urls WHERE retirement_id=?",
+                                       (r["id"],)).fetchall():
+                survivor = db._find_exact_endpoint_row(conn, table, db._RETIREMENT_TABLES[kind][1], url)
+                if survivor is not None:
+                    break
+        if survivor is None:
+            left.append((r["slug"], "no live listing"))
+            continue
+        plan.append((int(r["id"]), int(survivor["id"])))
+    return len(retired), plan, left
+
+
+def fold_retired_duplicates(conn, kind: str, plan=None) -> dict:
+    total, items, left = plan or plan_retired_duplicates(conn, kind)
+    table = TABLES[kind]
+    folded = []
+    for retirement_id, survivor_id in items:
+        r = conn.execute("SELECT * FROM retired_listings WHERE id=? AND status='active'",
+                         (retirement_id,)).fetchone()
+        survivor = conn.execute("SELECT * FROM %s WHERE id=?" % table, (survivor_id,)).fetchone()
+        if r is None or survivor is None or conn.execute(
+                "SELECT 1 FROM listing_folds WHERE kind=? AND absorbed_slug=?", (kind, r["slug"])).fetchone():
+            continue
+        snap = _snapshot(r)
+        row = snap.get("row") or {}
+        own = _identities(conn, kind, survivor)
+        sources = [s for s in snap.get("sources") or [] if s.get("source")]
+        now = int(time.time())
+        for s in sources:
+            if (s["source"], s.get("source_id")) in own or (s.get("source_id") and any(
+                    int(o["id"]) != int(survivor["id"])
+                    for o in db._source_identity_rows(conn, kind, s["source"], s["source_id"]))):
+                continue
+            conn.execute("INSERT OR IGNORE INTO listing_sources (kind, listing_id, source, source_id, source_url, "
+                         "first_seen, last_seen) VALUES (?,?,?,?,?,?,?)",
+                         (kind, survivor["id"], s["source"], s.get("source_id"), s.get("source_url"),
+                          s.get("first_seen") or now, s.get("last_seen") or now))
+        identities = {(s["source"], s.get("source_id")) for s in sources}
+        if row.get("source"):
+            identities.add((row["source"], row.get("source_id")))
+        _record_folds(conn, kind, r["slug"], row.get("endpoint_url"), identities - own, survivor["id"])
+        folded.append({"absorbed": r["slug"], "survivor": survivor["slug"]})
+    return {"retired_duplicates": total, "folded": len(folded), "left_alone": left, "sample": folded[:5]}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--kind", choices=sorted(TABLES), required=True)
+    ap.add_argument("--retired", action="store_true", help="fold copies already retired as duplicates")
+    ap.add_argument("--apply", action="store_true")
+    a = ap.parse_args(argv)
+    if a.retired:
+        with closing(db.connect(read_only=True)) as ro:
+            plan = plan_retired_duplicates(ro, a.kind)
+        with db.writer(immediate=True) as conn:
+            db.set_change_source(conn, ACTOR)
+            out = fold_retired_duplicates(conn, a.kind, plan)
+            db._reset_change_source(conn)
+            if not a.apply:
+                conn.rollback()
+    else:
+        with closing(db.connect(read_only=True)) as ro:
+            id_groups = [[r["id"] for r in rows] for rows in same_address_groups(ro, a.kind)]
+        out = {"groups": len(id_groups), "folded": 0, "left_alone": [], "sample": []}
+        for start in range(0, len(id_groups), BATCH):
+            with db.writer(immediate=True) as conn:
+                db.set_change_source(conn, ACTOR)
+                part = fold_groups(conn, a.kind, id_groups[start:start + BATCH])
+                db._reset_change_source(conn)
+                if not a.apply:
+                    conn.rollback()
+            out["folded"] += part["folded"]
+            out["left_alone"] += part["left_alone"]
+            out["sample"] = (out["sample"] + part["sample"])[:5]
+    if not a.apply:
+        out["dry_run"] = True
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

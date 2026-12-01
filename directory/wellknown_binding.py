@@ -35,7 +35,7 @@ def _reconcile_existing_target(conn, kind, endpoint, binding, target, owners):
     candidates = [row for row in conn.execute(
         f'SELECT * FROM {table} WHERE endpoint_url LIKE ? COLLATE NOCASE ORDER BY id',
         (db._endpoint_authority(endpoint) + '%',),
-    ) if db._exact_endpoint(row['endpoint_url']) == endpoint]
+    ) if db.same_listing_address(row['endpoint_url'], endpoint)]
     if len(candidates) != 1:
         raise SourceBindingConflict('wellknown_binding_target_changed')
     replacement = candidates[0]
@@ -128,6 +128,10 @@ def _reviewed_alias_target(conn, kind, table, ih, eh, legacy_eh=None):
 
 
 def upsert_listing(conn, kind, row):
+    folded = db.listing_fold_survivor(conn, kind, row)
+    if folded is not None:
+        # A copy folded into another listing: vouch for the survivor, never re-mint or rebind it.
+        return False, db.touch_fold_survivor(conn, kind, folded, row)
     db.assert_listing_not_retired(conn, kind, row)
     validate_endpoint(row.get('endpoint_url'))
     table = {'mcp': 'mcp_servers', 'a2a': 'a2a_agents'}[kind]
@@ -152,20 +156,20 @@ def upsert_listing(conn, kind, row):
     target = None
     if binding:
         target = conn.execute(f'SELECT * FROM {table} WHERE id=?', (binding['listing_id'],)).fetchone()
-        if target is None or db._exact_endpoint(target['endpoint_url']) != endpoint:
+        if target is None or not db.same_listing_address(target['endpoint_url'], endpoint):
             from .source_lifecycle import stale_proof
             if stale_proof(conn, kind, binding):
                 candidates = [candidate for candidate in conn.execute(
                     f'SELECT endpoint_url FROM {table} WHERE endpoint_url LIKE ? COLLATE NOCASE',
                     (db._endpoint_authority(endpoint) + '%',),
-                ) if db._exact_endpoint(candidate['endpoint_url']) == endpoint]
+                ) if db.same_listing_address(candidate['endpoint_url'], endpoint)]
                 if not candidates:
                     raise StaleSourceBinding('wellknown_stale_endpoint')
                 # A genuinely independent old endpoint still exists: use the
                 # original exact-target reconciliation/ambiguity guards.
             target = _reconcile_existing_target(conn, kind, endpoint, binding, target, owners)
     if target is None:
-        matching = [o for o in owners if db._exact_endpoint(o['endpoint_url']) == endpoint]
+        matching = [o for o in owners if db.same_listing_address(o['endpoint_url'], endpoint)]
         if matching:
             # Keep the existing upstream-owned listing when present. This does
             # not merge duplicate rows or modify any endpoint/owner/slug.
@@ -186,7 +190,7 @@ def upsert_listing(conn, kind, row):
                 raise SourceBindingConflict('wellknown_synthetic_card_collision')
         created, lid = (db.upsert_mcp_server if kind == 'mcp' else db.upsert_a2a_agent)(conn, row)
         target = conn.execute(f'SELECT * FROM {table} WHERE id=?', (lid,)).fetchone()
-    if target is None or db._exact_endpoint(target['endpoint_url']) != endpoint:
+    if target is None or not db.same_listing_address(target['endpoint_url'], endpoint):
         raise SourceBindingConflict('wellknown_endpoint_mismatch')
     db.assert_listing_not_retired(conn, kind, dict(target))
     now = int(time.time())

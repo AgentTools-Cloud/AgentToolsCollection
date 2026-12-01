@@ -782,18 +782,16 @@ class WellknownBindingTests(TemporaryDatabaseTestCase):
                 self.assertEqual(self.bindings(kind)[0]["listing_id"], lid)
                 self.assertEqual(self.issues(), [])
 
-    def test_non_root_slash_variant_does_not_overwrite_legacy_metadata_or_owner(self):
+    def test_non_root_slash_variant_binds_to_the_listing_without_touching_metadata_or_owner(self):
+        # 2026-12-01: an address with or without a trailing slash is one listing.
         for kind in ('mcp', 'a2a'):
             with self.subTest(kind=kind):
                 original = _row(kind, 'slash-legacy-' + kind, source='catalog')
                 original_id = self.seed(kind, original, owner_verified=42, owner_edited='["description"]')
                 before = self.listings(kind)
                 incoming = _row(kind, 'slash-new-' + kind, original['endpoint_url'] + '/', source='wellknown')
-                created, new_id = self.bind(kind, incoming)
-                self.assertTrue(created)
-                self.assertNotEqual(new_id, original_id)
-                current = [row for row in self.listings(kind) if row['id'] == original_id]
-                self.assertEqual(current, before)
+                self.assertEqual(self.bind(kind, incoming), (False, original_id))
+                self.assertEqual(self.listings(kind), before)
 
     def test_matching_legacy_source_slot_only_refreshes_last_seen(self):
         for kind in ("mcp", "a2a"):
@@ -992,17 +990,14 @@ class WellknownBindingTests(TemporaryDatabaseTestCase):
         self.assert_hold("a2a", incoming, "wellknown_synthetic_card_collision")
         self.assert_no_listing_artifacts("a2a", incoming)
 
-    def test_slash_variant_a2a_card_is_distinct_and_preserves_existing_listing(self):
+    def test_slash_variant_a2a_card_is_the_same_card_and_is_held(self):
         existing = _row('a2a', 'slash-card-original', 'https://agent.example/a2a', source='a2a-registry',
                         card_url='https://agent.example/.well-known/agent-card.json')
-        original_id = self.seed('a2a', existing)
-        before = self.listings('a2a')
+        self.seed('a2a', existing)
         incoming = _row('a2a', 'slash-card-new', 'https://agent.example/other', source='wellknown',
                         card_url=existing['card_url'] + '/')
-        created, new_id = self.bind('a2a', incoming)
-        self.assertTrue(created)
-        self.assertNotEqual(new_id, original_id)
-        self.assertEqual([row for row in self.listings('a2a') if row['id'] == original_id], before)
+        self.assert_hold('a2a', incoming, 'wellknown_synthetic_card_collision')
+        self.assert_no_listing_artifacts('a2a', incoming)
 
     def test_missing_upstream_identity_is_rejected_without_listing_or_binding(self):
         for kind in ("mcp", "a2a"):
