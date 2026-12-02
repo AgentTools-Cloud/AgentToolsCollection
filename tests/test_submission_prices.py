@@ -9,6 +9,8 @@ from directory import crawlers, db, jobs, reverify_x402
 
 
 USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+USDC_SOLANA = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+SOLANA_MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
 USDT0_XLAYER = "0x779ded0c9e1022225f8e0630b35a9b54be713736"
 
 
@@ -804,6 +806,27 @@ class SubmissionPriceTests(unittest.TestCase):
         payment = crawlers._extract_payment(payment_required)
         self.assertIsNone(payment["max_amount_usdc"])
         self.assertIsNone(payment["currency"])
+
+    def test_solana_usdc_price_requires_exact_mint_and_mainnet(self):
+        cases = (
+            (SOLANA_MAINNET, USDC_SOLANA, 0.06, "USDC"),
+            (SOLANA_MAINNET, "e" + USDC_SOLANA[1:], None, None),
+            ("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", USDC_SOLANA, None, None),
+        )
+        for network, mint, price, currency in cases:
+            with self.subTest(network=network, mint=mint):
+                payment_required = _payment_required()
+                payment_required["accepts"][0].update({
+                    "network": network,
+                    "asset": mint,
+                    "amount": "60000",
+                    "payTo": "2" * 44,
+                    "extra": {},
+                })
+                payment = crawlers._extract_payment(payment_required)
+                self.assertEqual(payment["max_amount_usdc"], price)
+                self.assertEqual(payment["currency"], currency)
+                self.assertEqual(payment["asset"], mint)
 
     def test_xlayer_usdt0_amount_is_priced_without_relabeling_as_usdc(self):
         payment_required = _payment_required()
