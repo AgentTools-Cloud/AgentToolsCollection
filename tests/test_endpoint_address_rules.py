@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from directory import crawlers, db, ingestion, intake_gate, public_http
+from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row
 
 
 class StaticBlockReasonTests(unittest.TestCase):
@@ -70,6 +71,37 @@ class AddressFactsTests(unittest.TestCase):
                              {"host": "mcp.example.org", "dns": "resolves to public addresses"})
         with patch.object(crawlers, "_host_safety", return_value="unresolvable"):
             self.assertEqual(intake_gate.address_facts("https://gone.example.net/mcp")["dns"], "does not resolve")
+
+
+class PastedCredentialTests(unittest.TestCase):
+    def test_a_credential_in_the_query_drops_the_query(self):
+        cases = {
+            "https://agentbay.example.com/sse?APIKEY=akm-0123456789abcdef&IMAGEID=windows_latest":
+                "https://agentbay.example.com/sse",
+            "https://api.example.com/mcp?api_key=wsk_0123456789ab": "https://api.example.com/mcp",
+            "https://notes.example.com/p/page?token=nsp_0123456789abcdefghij": "https://notes.example.com/p/page",
+        }
+        for url, kept in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(db.strip_pasted_credentials(url), (kept, True))
+
+    def test_words_flags_and_short_values_stay(self):
+        for url in ("https://hosait.example.com/mcp?auth=required",
+                    "https://mcp.example.com/mcp?read_only=false&services_scope=all&allow_secrets=false",
+                    "https://mcp.example.com/mcp?session=abc", "https://mcp.example.com/mcp"):
+            with self.subTest(url=url):
+                self.assertEqual(db.strip_pasted_credentials(url), (url, False))
+
+
+class PastedCredentialWriteTests(TemporaryDatabaseTestCase):
+    def test_every_source_stores_the_address_without_the_key(self):
+        with db.writer() as conn:
+            db.upsert_mcp_server(conn, _row("mcp", "keyed", "https://keyed.example/sse?APIKEY=akm-0123456789abcdef"))
+            db.upsert_a2a_agent(conn, _row("a2a", "agent", "https://agent.example/a2a?token=tok_0123456789"))
+        (mcp,) = self.query("SELECT endpoint_url, auth_method FROM mcp_servers")
+        self.assertEqual((mcp["endpoint_url"], mcp["auth_method"]), ("https://keyed.example/sse", "required"))
+        (a2a,) = self.query("SELECT endpoint_url FROM a2a_agents")
+        self.assertEqual(a2a["endpoint_url"], "https://agent.example/a2a")
 
 
 if __name__ == "__main__":

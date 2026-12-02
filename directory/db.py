@@ -25,7 +25,7 @@ import unicodedata
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from .url_identity import exact_endpoint
 
@@ -1796,6 +1796,32 @@ def request_intake_review() -> None:
         logging.getLogger(__name__).warning("intake review request not written: %s", exc)
 
 
+# Same parameter names crawlers._remote_endpoint drops; here for every source (12-02: an Agenstry row carried
+# someone's working ?APIKEY= into MCP #62017's address, its page and the daily health check).
+_URL_SECRET_PARAM = re.compile(r"key|token|secret|passw|pwd|auth|sig|session|credential|access", re.I)
+
+
+def strip_pasted_credentials(url: str) -> tuple[str, bool]:
+    """(address without its query, True) when a parameter named like a credential carries a value that looks
+    like one (8+ characters, not a plain word such as "required"); otherwise (address, False)."""
+    try:
+        p = urlparse(url)
+        params = parse_qsl(p.query, keep_blank_values=True)
+    except ValueError:
+        return url, False
+    if any(_URL_SECRET_PARAM.search(k) and len(v) >= 8 and not v.isalpha() for k, v in params):
+        return p._replace(query="", fragment="").geturl(), True
+    return url, False
+
+
+def _drop_pasted_credentials(kind: str, row: dict) -> None:
+    for col in ("endpoint_url", "card_url") if kind == "a2a" else ("endpoint_url",):
+        if row.get(col):
+            row[col], dropped = strip_pasted_credentials(str(row[col]))
+            if dropped and kind == "mcp":
+                row["auth_method"] = row.get("auth_method") or "required"
+
+
 def _intake_address_change(conn, kind: str, existing, row: dict, now: int, src: tuple) -> None:
     """A source moved an existing listing to a new address: keep the stored one until the
     review approves the move."""
@@ -3563,6 +3589,7 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     approved = bool(row.pop("_intake_approved", False))
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
     _plain_row_text(row)
+    _drop_pasted_credentials("a2a", row)
     folded = listing_fold_survivor(conn, "a2a", row)
     if folded is not None:
         # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
@@ -4022,6 +4049,7 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
     approved = bool(row.pop("_intake_approved", False))
     set_change_source(conn, "source:%s" % (row.get("source") or "unknown"))
     _plain_row_text(row)
+    _drop_pasted_credentials("mcp", row)
     folded = listing_fold_survivor(conn, "mcp", row)
     if folded is not None:
         # The source still lists a copy that was folded into this listing; the survivor keeps its own data.
