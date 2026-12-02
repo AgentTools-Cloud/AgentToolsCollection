@@ -397,7 +397,8 @@ def assess_mcp(row: dict, *, uptime_ok: int = 0, uptime_total: int = 0,
                sources=(), now: int | None = None) -> dict:
     now = int(now or time.time())
     d = dict(row)
-    h, sc, conf = d.get("health"), d.get("http_status"), d.get("conformance")
+    from .db import probe_health
+    h, sc, conf = probe_health(d), d.get("http_status"), d.get("conformance")
     names = source_names(sources)
     # Behind auth the anonymous probe cannot measure these items: say so, but they still score 0.
     gate = None
@@ -532,7 +533,8 @@ def assess_x402(row: dict, *, uptime_ok: int = 0, uptime_total: int = 0,
     from . import db as _db
     now = int(now or time.time())
     d = dict(row)
-    h, sc = d.get("health"), d.get("http_status")
+    from .db import probe_health
+    h, sc = probe_health(d), d.get("http_status")
     names = source_names(sources)
     pay = _json(d.get("payment"))
 

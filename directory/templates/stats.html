@@ -484,7 +484,7 @@
         <h3 class="text-sm font-semibold text-slate-800">{{ kind_label[kind] }}</h3>
         <dl class="grid grid-cols-2 gap-2 mt-2 text-sm">
           <div><dt class="text-xs text-slate-500">New in 7 days</dt><dd class="font-bold mono">{{ g.new_7d|num }}</dd></div>
-          <div><dt class="text-xs text-slate-500">Went down in 7 days</dt><dd class="font-bold mono">{{ g.went_down_7d|num }}</dd></div>
+          <div><dt class="text-xs text-slate-500">Stopped answering in 7 days</dt><dd class="font-bold mono">{{ g.went_down_7d|num }}</dd></div>
         </dl>
         <svg viewBox="0 0 {{ series|length * 4 }} 40" class="w-full h-16 mt-3" preserveAspectRatio="none" role="img" aria-label="New listings per day, last {{ period }} days">
           {% for d, n in series %}<rect x="{{ loop.index0 * 4 }}" y="{{ 40 - 40 * n / top }}" width="3" height="{{ 40 * n / top }}" fill="#2563eb"><title>{{ d }}: {{ n }}</title></rect>{% endfor %}

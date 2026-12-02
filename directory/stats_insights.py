@@ -90,7 +90,7 @@ def x402_earners(conn, now=None):
             SELECT p.chain, p.address, s.id, s.slug, s.name, s.payment, s.price_min,
                    COALESCE(s.quality_score, 0)
             FROM service_paytos p JOIN services s ON s.id = p.service_id
-            WHERE p.last_seen >= ? AND s.health IN ('ok','degraded')""", (now - 30 * 86400,)):
+            WHERE p.last_seen >= ? AND s.health IN ('ok','degraded') AND s.down_since IS NULL""", (now - 30 * 86400,)):
         listings[(chain, addr)].append((q, sid, slug, name, _price(payment, price_min)))
     ranked = []
     for chain, addr, tx, payers in _q(conn, """
@@ -309,7 +309,7 @@ def lifespan(conn, now):
                 continue
             c = coh[m]
             c["n"] += 1
-            if health in ("ok", "degraded"):
+            if health in ("ok", "degraded") and not down_since:
                 c["reachable"] += 1
             if down_since and down_since <= now - 14 * 86400:
                 c["down_14d"] += 1

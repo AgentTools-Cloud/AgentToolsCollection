@@ -639,7 +639,7 @@ _STATUS_BUCKET_SQL = """CASE
     WHEN http_status = 404 THEN 'not_found'
     WHEN http_status >= 500 THEN 'server_error'
     WHEN http_status >= 400 AND http_status != 402 THEN 'client_error'
-    WHEN http_status IS NULL AND health NOT IN ('ok', 'degraded') THEN 'no_response'
+    WHEN http_status IS NULL AND (health NOT IN ('ok', 'degraded') OR down_since IS NOT NULL) THEN 'no_response'
     ELSE 'answered' END"""
 
 
@@ -1341,7 +1341,7 @@ def _kind_headlines(snap, kind):
                       f"{grades.get('F', 0)}% grade F."),
         "reliability": (f"Median response for {label} is {rel['latency']['p50']} ms; p95 is {rel['latency']['p95']} ms."
                         if rel["latency"]["p50"] is not None else f"No latency recorded for {label} yet."),
-        "growth": f"{g['new_7d']:,} {label} were first seen in the last 7 days; {g['went_down_7d']:,} went down.",
+        "growth": f"{g['new_7d']:,} {label} were first seen in the last 7 days; {g['went_down_7d']:,} stopped answering.",
     }
     prot = snap["protocols"]
     if kind == "x402":

@@ -161,40 +161,36 @@ def _filter_claimed_resource_items(items: list[dict], source: str) -> list[dict]
     return kept
 
 
-def _maintain_down_since(table: str, probed_since: int | None = None) -> None:
-    """Track when a listing started failing, and grade the failure by its length.
+def _record_failures(c, table: str, ids, now: int) -> None:
+    """Right after a batch's probe verdicts are written: a failed probe starts (or keeps) down_since,
+    any other verdict clears it, and a failure younger than DOWN_AFTER_DAYS is shown as degraded."""
+    ids = [int(i) for i in ids]
+    cutoff = now - DOWN_AFTER_DAYS * 86400
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        only = "id IN (%s)" % ",".join("?" * len(chunk))
+        c.execute(f"UPDATE {table} SET down_since=NULL WHERE {only} "
+                  f"AND health!='down' AND down_since IS NOT NULL", chunk)
+        c.execute(f"UPDATE {table} SET down_since=? WHERE {only} "
+                  f"AND health='down' AND down_since IS NULL", [now, *chunk])
+        c.execute(f"UPDATE {table} SET health='degraded' WHERE {only} "
+                  f"AND health='down' AND down_since > ?", [*chunk, cutoff])
 
-    Run after each health pass; `probed_since` is the pass's start, so rows the
-    pass just wrote hold the probe's own verdict. A probe that fails starts (or
-    keeps) down_since; any other verdict from this pass clears it. A listing that
-    has been failing for less than DOWN_AFTER_DAYS shows "degraded"; only after
-    DOWN_AFTER_DAYS of consecutive failure is it "down" (2026-12-02, user rule).
-    Rows not probed in this pass keep their down_since, so a failing listing
-    shown as degraded is not mistaken for a recovered one. A row whose
-    down_since is older than QUARANTINE_DAYS is "quarantined": the normal health
-    pass skips it and the daily quarantine pass probes it.
-    """
+
+def _maintain_down_since(table: str) -> None:
+    """Whole-table sweep after a health pass (2026-12-02 user rule): a listing that has failed for
+    DOWN_AFTER_DAYS in a row becomes "down", a younger failure stays "degraded", and a row whose
+    down_since passed QUARANTINE_DAYS is probed by the daily quarantine pass only."""
     _now = int(time.time())
     cutoff = _now - DOWN_AFTER_DAYS * 86400
 
     def op():
         with db.writer() as c:
-            if probed_since is None:
-                c.execute(f"UPDATE {table} SET down_since=NULL "
-                          f"WHERE health='ok' AND down_since IS NOT NULL")
-            else:
-                c.execute(f"UPDATE {table} SET down_since=NULL WHERE health!='down' "
-                          f"AND down_since IS NOT NULL AND health_checked >= ?", (probed_since,))
-            c.execute(
-                f"UPDATE {table} SET down_since=? "
-                f"WHERE health='down' AND down_since IS NULL",
-                (_now,),
-            )
-            c.execute(f"UPDATE {table} SET health='degraded' "
-                      f"WHERE health='down' AND down_since > ?", (cutoff,))
+            c.execute(f"UPDATE {table} SET down_since=NULL WHERE health='ok' AND down_since IS NOT NULL")
+            c.execute(f"UPDATE {table} SET down_since=? WHERE health='down' AND down_since IS NULL", (_now,))
+            c.execute(f"UPDATE {table} SET health='degraded' WHERE health='down' AND down_since > ?", (cutoff,))
             c.execute(f"UPDATE {table} SET health='down' "
-                      f"WHERE health='degraded' AND down_since IS NOT NULL AND down_since <= ?",
-                      (cutoff,))
+                      f"WHERE health='degraded' AND down_since IS NOT NULL AND down_since <= ?", (cutoff,))
     db.with_retry(op)
 
 
@@ -775,7 +771,6 @@ def _health_snapshot_matches(snapshot, current):
 
 def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> int:
     n_ok = n_down = n_degraded = 0
-    pass_start = int(time.time()) - 1
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     if quarantined_only:
         sql = (
@@ -890,6 +885,7 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> in
                     "challenge_description=COALESCE(?, challenge_description) WHERE id=?",
                     [update for update in updates if update[-1] in accepted],
                 )
+                _record_failures(c, "services", accepted, now)
                 c.executemany(
                     "INSERT INTO health_history "
                     "(service_id, checked_at, status, latency_ms, http_status, x402) "
@@ -914,7 +910,7 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> in
     cmd_ownership_recheck()
     cmd_rescore()
 
-    _maintain_down_since("services", pass_start)
+    _maintain_down_since("services")
     log.info("health: ok=%d degraded=%d down=%d", n_ok, n_degraded, n_down)
     # The single agent-tools-health timer also refreshes A2A + MCP liveness.
     if not only_unknown and not quarantined_only:
@@ -1099,7 +1095,6 @@ def cmd_readiness(kinds=("mcp", "x402")) -> int:
 
 def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -> int:
     """Liveness-probe indexed A2A agents (card / endpoint reachability)."""
-    pass_start = int(time.time()) - 1
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     cols = ("SELECT id, card_url, endpoint_url, owner_verified, last_seen, "
             "x402_supported FROM a2a_agents ")
@@ -1232,6 +1227,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
                     "WHERE id=?",
                     [updates[i] for i in idx],
                 )
+                _record_failures(c, "a2a_agents", [updates[i][-1] for i in idx], int(time.time()))
                 c.executemany(
                     "UPDATE a2a_agents SET readiness_score=?, readiness_grade=?, "
                     "readiness_json=?, readiness_checked=? WHERE id=?",
@@ -1269,7 +1265,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
                  len(card_refresh))
     db.delete_older("a2a_health_history", "checked_at", now - 120 * 86400)
     log.info("a2a readiness: scored=%d", len(readiness_rows))
-    _maintain_down_since("a2a_agents", pass_start)
+    _maintain_down_since("a2a_agents")
     log.info("a2a health: ok=%d degraded=%d down=%d conformant=%d",
              n_ok, n_deg, n_down, n_conf)
     return 0
@@ -1436,7 +1432,6 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
 
     `ids` checks only those listings, quarantined or not (a fresh submission).
     """
-    pass_start = int(time.time()) - 1
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     sql = ("SELECT id, endpoint_url, name, description, tools_text, auth_discovery_checked, "
            "protocol_version FROM mcp_servers WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
@@ -1558,6 +1553,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
                     "server_info=COALESCE(?, server_info) WHERE id=?",
                     updates,
                 )
+                _record_failures(c, "mcp_servers", [u[-1] for u in updates], now)
                 c.executemany(
                     "INSERT INTO mcp_health_history(server_id, checked_at, status, latency_ms, "
                     "http_status) VALUES(?,?,?,?,?)",
@@ -1573,7 +1569,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
                     srow = c.execute(
                         "SELECT health, conformance, tool_count, tools_json, "
                         "source_code_url, package_name, transport, safety_verdict, "
-                        "owner_verified "
+                        "owner_verified, down_since "
                         "FROM mcp_servers WHERE id=?", (r["id"],)).fetchone()
                     if srow is None:
                         # a concurrent crawl can merge this row away mid-pass
@@ -1587,7 +1583,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
                  min(start + batch_size, len(rows)), len(rows), n_ok, n_deg, n_down, n_conf)
 
     if ids is not None:
-        return 0  # history pruning and down-since upkeep are the daily run's
+        return 0  # history pruning and the 14-day down sweep are the daily run's
 
     # prune history older than 30 days
     def prune():
@@ -1595,7 +1591,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
             c.execute("DELETE FROM mcp_health_history WHERE checked_at < ?",
                       (now - 30 * 86400,))
     db.with_retry(prune)
-    _maintain_down_since("mcp_servers", pass_start)
+    _maintain_down_since("mcp_servers")
     log.info("mcp health: ok=%d degraded=%d down=%d conformant=%d safety_flagged=%d",
              n_ok, n_deg, n_down, n_conf, n_flagged)
     return 0

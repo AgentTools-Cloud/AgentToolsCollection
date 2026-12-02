@@ -97,12 +97,13 @@ class PaytoSharedTests(unittest.TestCase):
         self.c = sqlite3.connect(":memory:")
         self.c.row_factory = sqlite3.Row
         self.c.executescript(
-            "CREATE TABLE services(id INTEGER PRIMARY KEY, health TEXT, payto_shared INTEGER);"
+            "CREATE TABLE services(id INTEGER PRIMARY KEY, health TEXT, payto_shared INTEGER, down_since INT);"
             "CREATE TABLE service_paytos(service_id INT, chain TEXT, address TEXT, last_seen INT);")
         self.now = 10 ** 9
 
-    def add(self, sid, health, addr, chain="base", age_days=0):
-        self.c.execute("INSERT OR IGNORE INTO services(id, health) VALUES(?,?)", (sid, health))
+    def add(self, sid, health, addr, chain="base", age_days=0, down_since=None):
+        self.c.execute("INSERT OR IGNORE INTO services(id, health, down_since) VALUES(?,?,?)",
+                       (sid, health, down_since))
         self.c.execute("INSERT INTO service_paytos VALUES(?,?,?,?)",
                        (sid, chain, addr, self.now - age_days * 86400))
 
@@ -116,10 +117,12 @@ class PaytoSharedTests(unittest.TestCase):
         self.add(3, "down", "0xaa")              # dead copy does not dilute
         self.add(4, "ok", "0xaa", age_days=40)   # stale
         self.add(5, "ok", "0xaa", chain="eth")   # other chain
+        self.add(6, "degraded", "0xaa", down_since=1)  # not answering, shown degraded for 14 days
         out = self.shared()
         self.assertEqual(out[1], 2)
         self.assertEqual(out[2], 2)
         self.assertEqual(out[3], 2)
+        self.assertEqual(out[6], 2)
         self.assertIsNone(out[4])
         self.assertIsNone(out[5])
 

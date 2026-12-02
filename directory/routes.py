@@ -71,15 +71,16 @@ SEARCH_SORT_DOC = (
 )
 
 HEALTH_DOC = (
-    "Filter by liveness from the most recent probe. One of: "
+    "Filter by liveness from our daily probe. One of: "
     "`ok` — the endpoint answered a live probe. For MCP, a successful "
     "`initialize` handshake counts as ok, and so does an intentional "
     "401/402/403 auth challenge (BYO API key / OAuth / paid access), because "
     "the remote server is reachable and credential-gated rather than broken; "
     "`degraded` — reachable but the probe could not fully complete for a "
     "non-auth reason, such as a protocol/method mismatch or other 4xx reply "
-    "to the MCP probe; "
-    "`down` — unreachable, timed out, or returned 5xx; "
+    "to the MCP probe, or it has stopped answering (unreachable, timed out "
+    "or 5xx) for less than 14 days in a row; "
+    "`down` — it has not answered for 14 days or more in a row; "
     "`unknown` — not probed yet. "
     "Omit to include every status. Results are always ranked "
     "ok > degraded > unknown > down. The same value is returned per result as "

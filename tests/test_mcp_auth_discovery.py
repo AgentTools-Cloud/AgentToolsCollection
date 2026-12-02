@@ -211,7 +211,7 @@ class HealthJob(TemporaryDatabaseTestCase):
         gated = self.query("SELECT id FROM mcp_servers WHERE slug='gated'")[0]["id"]
         self.assertEqual(jobs.cmd_health_mcp(ids=[gated]), 0)
         rows = {r["slug"]: r for r in self.query("SELECT slug, health, health_checked, down_since FROM mcp_servers")}
-        self.assertEqual((rows["gated"]["health"], rows["gated"]["down_since"]), ("ok", 1))
+        self.assertEqual((rows["gated"]["health"], rows["gated"]["down_since"]), ("ok", None))
         self.assertIsNone(rows["other"]["health_checked"])
         self.assertEqual(len(self.query("SELECT * FROM mcp_health_history")), 1)
 

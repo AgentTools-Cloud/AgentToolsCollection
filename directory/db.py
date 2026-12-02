@@ -4495,6 +4495,13 @@ def _mcp_descriptor_parts(row) -> list:
     ]
 
 
+def probe_health(row) -> str | None:
+    """The last probe's own verdict: a listing still failing shows "degraded" for its first 14 days."""
+    d = row if isinstance(row, dict) else dict(row)
+    health = d.get("health")
+    return "down" if health == "degraded" and d.get("down_since") else health
+
+
 def mcp_quality_score(row, p95_ms=None):
     """0..100 = availability(25) + conformance(25) + performance(30)
     + descriptor(20).
@@ -4506,8 +4513,9 @@ def mcp_quality_score(row, p95_ms=None):
     d = row if isinstance(row, dict) else dict(row)
     if p95_ms is None:
         p95_ms = d.get("latency_p95_ms")
-    avail = 25 if d.get("health") == "ok" else (
-        10 if d.get("health") == "degraded" else 0)
+    health = probe_health(d)
+    avail = 25 if health == "ok" else (
+        10 if health == "degraded" else 0)
     conf = 25 if d.get("conformance") == "pass" else (
         10 if d.get("conformance") == "partial" else 0)
     if p95_ms is None:
@@ -4603,9 +4611,10 @@ def _a2a_perf(latency_ms) -> float:
 
 def _score_a2a(row) -> float:
     d = row if isinstance(row, dict) else dict(row)
-    reachable = d.get("health") in ("ok", "degraded")
-    avail = 30 if d.get("health") == "ok" else (
-        12 if d.get("health") == "degraded" else 0)
+    health = probe_health(d)
+    reachable = health in ("ok", "degraded")
+    avail = 30 if health == "ok" else (
+        12 if health == "degraded" else 0)
     conf = 20 if d.get("conformance") == "pass" else (
         8 if d.get("conformance") == "partial" else 0)
     card = sum(w for _l, w, ok in _a2a_card_parts(d) if ok) * (15.0 / 30.0)
@@ -4818,7 +4827,7 @@ def _demand(row) -> float:
 def _x402_perf(row) -> float:
     """0..1 from the last probe latency; only a reachable endpoint earns it."""
     lat = row.get("latency_ms")
-    if row.get("health") not in ("ok", "degraded") or lat is None:
+    if probe_health(row) not in ("ok", "degraded") or lat is None:
         return 0.0
     if lat <= _X402_FAST_MS:
         return 1.0
@@ -4830,7 +4839,7 @@ def _x402_perf(row) -> float:
 def _x402_ready(row) -> float:
     """0..1 readiness score; scored only while the endpoint is reachable, so a
     dead listing does not climb on paperwork."""
-    if row.get("health") not in ("ok", "degraded"):
+    if probe_health(row) not in ("ok", "degraded"):
         return 0.0
     r = row.get("readiness_score")
     try:
@@ -4841,12 +4850,13 @@ def _x402_ready(row) -> float:
 
 def _score_x402(row) -> float:
     d = row if isinstance(row, dict) else dict(row)
-    avail = {"ok": 1.0, "degraded": 0.45, "unknown": 0.22}.get(d.get("health"), 0.0)
+    health = probe_health(d)
+    avail = {"ok": 1.0, "degraded": 0.45, "unknown": 0.22}.get(health, 0.0)
     score = (_W_AVAIL * avail + _W_PAY * _payability(d)
              + _W_DEMAND * _demand(d) + _W_PERF * _x402_perf(d)
              + _W_READY * _x402_ready(d)
              + (_W_TRUST if d.get("owner_verified") else 0.0))
-    if d.get("health") == "down":
+    if health == "down":
         score = min(score, _band_ceiling("x402", "D"))
     return round(score, 1)
 
@@ -4854,7 +4864,7 @@ def _score_x402(row) -> float:
 def score_breakdown(row) -> dict:
     """Per-signal explanation of an x402 grade, for the public detail page."""
     d = row if isinstance(row, dict) else dict(row)
-    health = d.get("health")
+    health = probe_health(d)
     avail_f = {"ok": 1.0, "degraded": 0.45, "unknown": 0.22}.get(health, 0.0)
 
     http_status = d.get("http_status")
@@ -4926,7 +4936,7 @@ def score_breakdown(row) -> dict:
              "points": round(_W_PERF * _x402_perf(d), 1),
              "note": (f"Last probe answered in {d.get('latency_ms')} ms "
                       f"(full marks at {_X402_FAST_MS} ms or less)"
-                      if d.get("health") in ("ok", "degraded")
+                      if health in ("ok", "degraded")
                       and d.get("latency_ms") is not None
                       else "No latency from a reachable probe yet")},
             {"name": "Readiness", "max": _W_READY,
@@ -5072,7 +5082,7 @@ def payto_shared_changes(conn, now: int | None = None) -> tuple[list[tuple], int
         " SELECT q.chain, " + key.format("q.address") + " a,"
         " COUNT(DISTINCT q.service_id) n"
         " FROM service_paytos q JOIN services s ON s.id=q.service_id"
-        " WHERE q.last_seen>=? AND s.health IN ('ok','degraded')"
+        " WHERE q.last_seen>=? AND s.health IN ('ok','degraded') AND s.down_since IS NULL"
         " GROUP BY 1, 2"
         ") c ON c.chain=p.chain AND c.a=" + key.format("p.address") + " "
         "WHERE p.last_seen>=? GROUP BY p.service_id", (since, since)).fetchall()
@@ -5094,7 +5104,7 @@ def _service_scores(conn) -> list[tuple]:
     rows = conn.execute(
         "SELECT id, health, x402_ok, well_known_url, payment, tx_30d, "
         "payto_tx_30d, payto_payers_30d, payto_checked, payto_shared, "
-        "latency_ms, readiness_score, owner_verified, quality_score FROM services").fetchall()
+        "latency_ms, readiness_score, owner_verified, quality_score, down_since FROM services").fetchall()
     return [_scored(r, _score_x402) for r in rows]
 
 
@@ -5106,7 +5116,7 @@ def _mcp_scores(conn) -> list[tuple]:
     rows = conn.execute(
         "SELECT id, health, conformance, latency_p95_ms, tool_count, tools_json, "
         "source_code_url, package_name, transport, safety_verdict, "
-        "owner_verified, quality_score FROM mcp_servers").fetchall()
+        "owner_verified, quality_score, down_since FROM mcp_servers").fetchall()
     return [_scored(r, mcp_quality_score) for r in rows]
 
 

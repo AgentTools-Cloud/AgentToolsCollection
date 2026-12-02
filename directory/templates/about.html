@@ -114,6 +114,12 @@
     <p class="text-sm">Every listing carries a 0–100 score and a letter grade, built
     only from signals we measure ourselves. We do not re-export another directory's
     rating.</p>
+    <p class="text-sm mt-2">Health comes from our daily probe: <span class="mono">ok</span> — it
+    answered; <span class="mono">degraded</span> — it answered only in part, or it has stopped
+    answering for less than 14 days in a row; <span class="mono">down</span> — it has not answered
+    for 14 days or more; <span class="mono">unknown</span> — not probed yet. Scores follow the
+    probe itself, so an endpoint that is not answering scores as down even while it is shown as
+    degraded.</p>
 
     <h3 class="text-sm font-semibold mt-4 mb-1">x402 services</h3>
     <table class="text-sm w-full">
@@ -152,7 +158,7 @@
         </tr>
       </tbody>
     </table>
-    <p class="text-sm mt-2">A service whose endpoint is <span class="mono">down</span> is held
+    <p class="text-sm mt-2">A service whose endpoint is not answering is held
       at D regardless of the other components.</p>
 
     <h3 class="text-sm font-semibold mt-4 mb-1">MCP servers</h3>
