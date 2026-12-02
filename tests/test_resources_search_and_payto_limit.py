@@ -49,6 +49,33 @@ class _TempDB(unittest.TestCase):
 
 
 class ResourcesTextSearch(_TempDB):
+    def test_solana_filter_matches_verified_mainnet_chain_ids(self):
+        mainnet = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+        networks = {
+            "exact": mainnet,
+            "legacy": "solana",
+            "devnet": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+            "base": "base",
+        }
+        with db.writer() as c:
+            for slug, network in networks.items():
+                db.upsert_service(c, {
+                    "slug": slug, "name": f"Regional research {slug}",
+                    "url": f"https://{slug}.example/v1/research",
+                    "mcp_url": f"https://{slug}.example/mcp",
+                    "source": "fixture", "source_id": slug, "chains": [network],
+                })
+
+        with closing(db.connect(read_only=True)) as c:
+            for query in (None, "regional research", "regional quangle"):
+                with self.subTest(query=query):
+                    self.assertEqual({row["slug"] for row in db.search(c, q=query, chain="solana")},
+                                     {"exact", "legacy"})
+                    self.assertEqual(db.count_mcp_search(c, q=query, chain="solana"), 2)
+            self.assertEqual([row["slug"] for row in db.search(c, chain=mainnet)], ["exact"])
+            self.assertEqual([row["slug"] for row in db.search(c, chain=networks["devnet"])], ["devnet"])
+            self.assertEqual([row["slug"] for row in db.search(c, chain="base")], ["base"])
+
     def test_endpoint_description_finds_the_origin_listing(self):
         with db.writer() as c:
             db.upsert_service(c, {
