@@ -349,6 +349,21 @@ class ScopeTests(_TempDB):
         self.assertIsNotNone(by["weather-remote"]["grade"])
 
 
+
+class RefusedOperatorTests(_TempDB):
+    def test_rows_from_refusing_operators_are_recognised(self):
+        for row in ({"source_code_url": "https://github.com/ToolOracle/rankoracle"},
+                    {"source_code_url": "https://github.com/feedoracle/feedoracle-mcp"},
+                    {"homepage_url": "https://tooloracle.io/weather/mcp/"},
+                    {"homepage_url": "https://api.feedoracle.io/"}):
+            with self.subTest(row=row):
+                self.assertTrue(code_mcp.refused(row))
+        for row in ({"source_code_url": "https://github.com/acme/tooloracle"},
+                    {"homepage_url": "https://nottooloracle.io/"}, {}):
+            with self.subTest(row=row):
+                self.assertFalse(code_mcp.refused(row))
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

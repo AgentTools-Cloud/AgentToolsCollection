@@ -493,6 +493,10 @@ def cmd_crawl_code(github_limit: int | None = None, npm_limit: int | None = None
             log.info("code mcp: fetch saved to %s", path)
         except Exception as e:  # noqa: BLE001 - a resume file is a convenience
             log.warning("code mcp: could not save the fetch: %r", e)
+    refused = [r for r in rows if code_mcp.refused(r)]
+    if refused:
+        rows = [r for r in rows if not code_mcp.refused(r)]
+        log.info("code mcp: %d rows from operators that refuse our checker left out", len(refused))
     # Before classification, so the model judges the text we list.
     # What we show for an ecosyste.ms-discovered package comes from its own
     # registry (code_meta); ecosyste.ms data stays only where that failed.

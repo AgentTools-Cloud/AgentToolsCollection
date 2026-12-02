@@ -52,6 +52,27 @@ ECOSYSTEMS = {"npm": "npm", "pypi": "pypi", "cargo": "cargo", "go": "go",
               "maven": "maven", "nuget": "nuget", "rubygems": "rubygems"}
 PACKAGE_SOURCES = tuple(dict.fromkeys([*ECOSYSTEMS.values(), "oci", "mcpb"]))
 OWN_SOURCES = ("github", *PACKAGE_SOURCES)
+# Operators whose servers refuse our checker: their remote listings were taken off on 12-01 and,
+# by the user's decision of 12-02, their code repositories are not listed either.
+REFUSED_HOSTS = frozenset({"tooloracle.io", "feedoracle.io"})
+REFUSED_GITHUB_OWNERS = frozenset({"tooloracle", "feedoracle"})
+
+
+def refused(row: dict) -> bool:
+    """A code row from an operator in REFUSED_HOSTS / REFUSED_GITHUB_OWNERS (homepage or repository)."""
+    for key in ("homepage_url", "source_code_url"):
+        try:
+            parts = urllib.parse.urlsplit(str(row.get(key) or ""))
+        except ValueError:
+            continue
+        host = (parts.hostname or "").lower()
+        if any(host == h or host.endswith("." + h) for h in REFUSED_HOSTS):
+            return True
+        if host == "github.com":
+            owner = parts.path.strip("/").split("/", 1)[0].lower()
+            if owner in REFUSED_GITHUB_OWNERS:
+                return True
+    return False
 PACKAGE_PAGES = {
     "npm": "https://www.npmjs.com/package/{pkg}",
     "pypi": "https://pypi.org/project/{pkg}/",
