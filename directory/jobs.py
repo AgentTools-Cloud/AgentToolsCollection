@@ -39,9 +39,10 @@ from . import wellknown as wellknown_mod
 from . import peers as peers_mod
 from . import mcp_auth_discovery, mcp_safety
 
-# agenstry.com reverse-crawl: register its MCP page crawler as a source so
-# `python -m directory.jobs crawl-mcp agenstry` works like any other source.
-crawlers.MCP_CRAWLERS["agenstry"] = agenstry_mod.fetch_agenstry_mcp
+# agenstry.com reverse-crawl. Its MCP servers come from the export feed
+# ("agenstry-feed"). The anonymous /api/mcp-servers window (50 rows, 48 of
+# them also in the feed on 2026-12-03) was dropped: it answered 429 on 12-02
+# and 12-03 even after 9 quiet hours and only refreshed rows the feed covers.
 crawlers.MCP_CRAWLERS["prowl"] = prowl_mod.fetch_prowl_mcp
 crawlers.MCP_CRAWLERS["wellknown"] = wellknown_mod.fetch_wellknown_mcp
 crawlers.MCP_CRAWLERS["capkey"] = capkey_mod.fetch_capkey_mcp
@@ -751,7 +752,7 @@ def cmd_crawl_agenstry() -> int:
     # MCP via the standard MCP pipeline (upsert + health probe) for the
     # newly-registered agenstry source.
     try:
-        cmd_crawl_mcp("agenstry")
+        cmd_crawl_mcp("agenstry-feed")
     except Exception as e:
         log.warning("agenstry mcp crawl failed: %r", e)
     if added:

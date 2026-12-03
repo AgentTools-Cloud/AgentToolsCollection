@@ -22,7 +22,7 @@ MAX_HISTORY = 1000
 SEVERITIES = {'info', 'warning', 'error'}
 KINDS = {'x402': 'services', 'mcp': 'mcp_servers', 'a2a': 'a2a_agents'}
 # Removed sources keep their history in crawl_runs but are no longer crawled.
-RETIRED_CRAWL_SOURCES = {'agenstry:crawl', 'mcp:mcp-catalog', 'mcp:pulsemcp', 'a2a:wellknown'}
+RETIRED_CRAWL_SOURCES = {'agenstry:crawl', 'mcp:agenstry', 'mcp:mcp-catalog', 'mcp:pulsemcp', 'a2a:wellknown'}
 # A rejection is only cleared when the same identity later ingests cleanly, so
 # rows the upstream deleted, and every superseded content version, would stay
 # "unresolved" for good. Rejections need no action: count them as active only
