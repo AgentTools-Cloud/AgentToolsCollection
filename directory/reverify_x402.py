@@ -305,6 +305,71 @@ def _canonical_seller_for_resource(conn, service: dict):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _same_origin_seller(conn, service: dict):
+    """The one listing on this origin that is the same seller as the mirror.
+
+    Same origin and the same payTo on the same chain (2026-11-27), with the
+    guards the owner-verified fold keeps (2026-12-03): no join when more than
+    one listing qualifies, when another tenant's path is listed on an
+    unreviewed host, or when the listing is the owner's and does not declare
+    this paid URL.
+    """
+    paid_url = db._exact_endpoint(service.get("url") or "")
+    origin = db._endpoint_authority(paid_url or "")
+    incoming = _current_payment_identities(service)
+    if not paid_url or not origin or not incoming or db.is_gateway_origin(conn, origin):
+        return None
+    host = (urlparse(paid_url).hostname or "").lower()
+    if db.is_shared_host(conn, host):
+        return None
+    candidates = []
+    for row in conn.execute(
+            "SELECT * FROM services WHERE (url = ? COLLATE NOCASE OR url LIKE ? "
+            "COLLATE NOCASE) ORDER BY id", (origin, origin + "/%")):
+        row = dict(row)
+        if db._endpoint_authority(row.get("url") or "") != origin:
+            continue
+        if not incoming <= _current_payment_identities(row):
+            continue
+        if row.get("owner_verified"):
+            samples = row.get("resource_samples")
+            if isinstance(samples, str):
+                try:
+                    samples = json.loads(samples)
+                except (TypeError, json.JSONDecodeError):
+                    samples = []
+            declared = {db._exact_endpoint(s.get("url") or "")
+                        for s in (samples or []) if isinstance(s, dict)}
+            if paid_url not in declared:
+                continue
+        candidates.append(row)
+    if len(candidates) != 1:
+        return None
+    reviewed = conn.execute(
+        "SELECT verdict FROM shared_hosts WHERE host=?", (host,),
+    ).fetchone()
+    if not reviewed or reviewed["verdict"] != "single_operator":
+        # Paths other listings hold on this host, leaving out the mirror's own
+        # paid URL and its delivery endpoint: two of them means tenants.
+        own = {paid_url, db._exact_endpoint(service.get("mcp_url") or ""),
+               db._exact_endpoint(service.get("a2a_url") or "")}
+        paths: set[str] = set()
+        for sql in (
+            "SELECT url FROM services WHERE lower(url) LIKE ?",
+            "SELECT endpoint_url FROM mcp_servers WHERE lower(endpoint_url) LIKE ?",
+            "SELECT COALESCE(endpoint_url,card_url) FROM a2a_agents "
+            "WHERE lower(COALESCE(endpoint_url,card_url)) LIKE ?",
+        ):
+            for (value,) in conn.execute(sql, ("%" + host + "%",)):
+                parsed = urlparse(value or "")
+                if (parsed.hostname or "").lower() != host or db._exact_endpoint(value or "") in own:
+                    continue
+                paths.add((parsed.path.rstrip("/") or "/") + ("?" + parsed.query if parsed.query else ""))
+        if len(paths) > 1:
+            return None
+    return candidates[0]
+
+
 def _fold_into_canonical_seller(conn, service: dict):
     canonical = _canonical_seller_for_resource(conn, service)
     if canonical is None:
@@ -378,9 +443,7 @@ def _mirror_service_in_tx(conn, service: dict, protect_owner=None,
         # "<slug>-x402" row per path. Without this, every directory that lists
         # a site's root grew a twin row the night reverify found the paid path
         # (436 such pairs by 2026-11-27, 370 of them since the 11-03 fold).
-        payment = service.get("payment")
-        pay_to = payment.get("pay_to") if isinstance(payment, dict) else None
-        same = db.find_same_origin_service(conn, service.get("url"), pay_to)
+        same = _same_origin_seller(conn, service)
         if same is not None:
             recorded = db._record_source(conn, "x402", int(same["id"]), (
                 service.get("source"), service.get("source_id"),

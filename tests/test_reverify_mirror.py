@@ -256,7 +256,8 @@ def test_owner_canonical_seller_absorbs_declared_mcp_paid_resource(tmp_path):
             "SELECT id,url,mcp_url,name FROM services ORDER BY id"
         ).fetchall()
         assert len(rows) == 1
-        assert rows[0]["url"] == f"https://{host}"
+        # upsert_service stores a bare origin with a trailing slash.
+        assert rows[0]["url"].rstrip("/") == f"https://{host}"
         assert rows[0]["mcp_url"] == mcp
         assert rows[0]["name"] == "Canonical seller"
 
