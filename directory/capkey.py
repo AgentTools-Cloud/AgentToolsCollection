@@ -23,7 +23,9 @@ PAGE_LIMIT = 50
 MAX_PAGES = 500
 MAX_PAGE_BYTES = 1024 * 1024
 MAX_SECONDS = 300
-SEARCH_SECONDS = 900
+# 12-03: 900 s covered 8,817/8,892 (12-02) and 8,403/8,892 (12-03); the full catalog is cut by
+# the server at ~41 s (88,864 bytes, no range support), so search must finish on its own.
+SEARCH_SECONDS = 1800
 SORTS = ("score", "name", "newest")
 MAX_PASSES = 8
 PAGE_DELAY = 0.2
