@@ -1425,6 +1425,28 @@ class OwnerLifecycleTests(OwnershipFixture):
                                             "old-lifecycle", self.state()["version"], self.request_id)
         self.assertEqual(again, result)
 
+    def test_pending_migration_stays_an_active_notice_until_closed(self):
+        from directory import notices
+        with db.writer() as conn:
+            db.upsert_service(conn, {"slug": "old-lifecycle", "name": "Old",
+                                     "url": "https://old.example/ping", "source": "old"})
+        lifecycle.request_migration("x402", "owned-lifecycle", self.uid,
+                                    "old-lifecycle", self.state()["version"], self.request_id)
+
+        def pending_notices():
+            with closing(db.connect(read_only=True)) as conn:
+                return [item for item in notices.export_feed(conn)["notices"]
+                        if item["status"] == "active" and "迁移申请" in item["title"]]
+        active = pending_notices()
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["occurrences"], 1)
+        self.assertNotIn("old-lifecycle", json.dumps(active, ensure_ascii=False))
+        with closing(db.connect(read_only=True)) as conn:
+            entry = lifecycle.review_requests(conn)[0]
+        with db.writer(immediate=True) as conn:
+            lifecycle.close_review(conn, entry["request_id"], entry["review_version"], "handled")
+        self.assertEqual(pending_notices(), [])
+
     def test_migration_requests_are_removed_with_their_deleted_source(self):
         with db.writer() as conn:
             _, old_id = db.upsert_service(conn, {"slug": "old-lifecycle", "name": "Old",

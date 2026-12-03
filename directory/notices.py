@@ -452,6 +452,21 @@ def _active_rows(conn, now):
                                       'jobs intake-resolve 处理；地址和理由只留在来源主机。',
                            'first_seen': row['first_seen'], 'last_seen': row['last_seen'],
                            'occurrences': row['n'], 'data': {'listings': row['n']}})
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='owner_lifecycle_requests'").fetchone():
+        # Owner migration requests wait for staff (jobs owner-migrations); they stay active
+        # until closed or until a listing is deleted (the delete trigger drops the request).
+        for row in conn.execute("SELECT kind,COUNT(*) n,MIN(created_at) first_seen,MAX(created_at) last_seen "
+                                "FROM owner_lifecycle_requests WHERE action='migration' AND status='pending' "
+                                'GROUP BY kind'):
+            key = json.dumps(['owner_migration', row['kind'], 'pending'])
+            result.append({'id': hashlib.sha256(key.encode()).hexdigest(), 'category': 'review',
+                           'severity': 'warning', 'status': 'active',
+                           'title': f'{row["kind"]} · 所有者迁移申请待处理',
+                           'summary': f'已认领主机的所有者申请把旧条目并入新条目，共 {row["n"]} 条。'
+                                      '在来源主机上用 jobs owner-migrations 查看；合并或拒绝后用 '
+                                      '--close 关闭。条目编号和账号只留在来源主机。',
+                           'first_seen': row['first_seen'], 'last_seen': row['last_seen'],
+                           'occurrences': row['n'], 'data': {'listings': row['n']}})
     disk = conn.execute("SELECT * FROM internal_notices WHERE category='disk' "
                         'ORDER BY last_seen DESC,id DESC LIMIT 1').fetchone()
     if disk is not None and disk['last_seen'] >= now - DISK_REPORT_ACTIVE_DAYS * 86400:
