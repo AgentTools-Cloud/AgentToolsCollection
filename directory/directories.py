@@ -334,6 +334,11 @@ def fetch_aegis(page_size: int = 50, gap: float = 1.0) -> list:
 AGENTGATES_API = "https://agentgates.ai/api/directory"
 AGENTGATES_PASSES = 8          # 5 passes completed a 318-row host on 2026-11-04
 AGENTGATES_MAX_HOST_ROWS = 2000  # a host query matching more is free text gone wide
+# Ties in its sort put the same row at several page boundaries for a given page
+# size, so repeating one size never reaches the row it displaces (delx.ai stuck at
+# 1022/1026 and dns.intel.rallylive.ca at 489/490 every day, 2026-12-02/03; a
+# 37-row walk found the missing row). Later passes therefore change the size.
+AGENTGATES_PASS_SIZES = (37, 61, 83, 53, 71, 41, 97)
 
 
 def _agentgates_host(row: dict) -> str:
@@ -351,17 +356,18 @@ def _agentgates_host_rows(client: httpx.Client, host: str, page_size: int,
                           gap: float) -> tuple[list, str | None]:
     seen: dict = {}
     total = 0
-    for _ in range(AGENTGATES_PASSES):
+    for n in range(AGENTGATES_PASSES):
+        size = page_size if n == 0 else min(page_size, AGENTGATES_PASS_SIZES[(n - 1) % len(AGENTGATES_PASS_SIZES)])
         offset = 0
         while True:
             data = _get_json(client, f"{AGENTGATES_API}/resources",
-                             {"q": host, "limit": page_size, "offset": offset}, gap)
+                             {"q": host, "limit": size, "offset": offset}, gap)
             total = (data.get("pagination") or {}).get("total") or 0
             if total > AGENTGATES_MAX_HOST_ROWS:
                 return [], f"query matched {total} rows"
             items = [x for x in data.get("items") or [] if isinstance(x, dict)]
             seen.update(((x.get("id") or x.get("resource")), x) for x in items)
-            offset += page_size
+            offset += size
             if not items or offset >= total:
                 break
         if len(seen) >= total:

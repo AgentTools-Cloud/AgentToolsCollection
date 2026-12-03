@@ -74,6 +74,11 @@ class FetcherTests(OfflineCase):
                 batch = rng.sample(rows, min(len(rows), params["limit"]))
             elif paging == "stuck":
                 batch = rows[:params["limit"]]
+            elif paging == "boundary" and params["limit"] == 100:
+                # Live 2026-12-03: at 100 rows a page, row 99 shows again where
+                # row 150 belongs, so row 150 never comes back at that size.
+                view = rows[:150] + [rows[99]] + rows[151:]
+                batch = view[params["offset"]:params["offset"] + params["limit"]]
             else:
                 batch = rows[params["offset"]:params["offset"] + params["limit"]]
             return page("items", batch, pagination={"total": len(rows)})
@@ -117,6 +122,12 @@ class FetcherTests(OfflineCase):
         self.assertEqual(rows[0]["resource_count"], 250)
         self.assertLessEqual(sum(1 for path, _, _ in calls if path == "resources"),
                              3 * d.AGENTGATES_PASSES)
+
+    def test_agentgates_changes_page_size_when_one_size_hides_a_row(self):
+        rows, calls = self.agentgates(["big.example"], self.big_host(250), paging="boundary")
+        self.assertIsInstance(rows, list)
+        self.assertEqual(rows[0]["resource_count"], 250)
+        self.assertEqual(sum(1 for path, _, _ in calls if path == "resources"), 3 + 7)
 
     def test_agentgates_host_that_never_completes_is_partial_and_keeps_rows(self):
         error, _ = self.agentgates(["big.example"], self.big_host(250), paging="stuck")
