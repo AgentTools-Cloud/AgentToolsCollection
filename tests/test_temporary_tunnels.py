@@ -10,7 +10,8 @@ from test_ingestion_pipeline import TemporaryDatabaseTestCase
 
 PINGGY = "https://wrpxx-159-89-4-32.free.pinggy.net/evidence"
 REFUSED = (PINGGY, "https://uljtt-30-47-152-61.run.pinggy-free.link/x", "https://abcd.a.free.pinggy.link/x",
-           "https://1a2b3c.lhr.life/mcp", "https://xyz.tunnelmole.net/a2a", "https://X.LHR.LIFE./x")
+           "https://1a2b3c.lhr.life/mcp", "https://xyz.tunnelmole.net/a2a", "https://X.LHR.LIFE./x",
+           "https://curly-wolverine-95.loca.lt/v1/mprices")
 KEPT = ("https://made-particle-issues-adjust.trycloudflare.com/x", "https://a.ngrok-free.dev/x",
         "https://a.serveousercontent.com/x", "https://box.tail1234.ts.net/x", "https://1-2-3-4.sslip.io/x",
         "https://pinggy.io/x", "https://example.com/?lang=en&lhr.life")

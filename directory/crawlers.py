@@ -1959,14 +1959,17 @@ def url_retired(url: str) -> bool:
 
 # Free tunnel addresses that are random and close within an hour (pinggy free: 60 min). On 12-01
 # none of 7,825 such listings had been up on two checks, so intake refuses them outright.
+# LocalTunnel (loca.lt) joined on 12-03: one submitter re-listed /v1/mprices under a new random
+# subdomain after every restart (9 listings since 11-16, 7 already degraded).
 REJECTED_TUNNEL_SUFFIXES = (".free.pinggy.net", ".run.pinggy-free.link", ".free.pinggy.link",
-                            ".lhr.life", ".tunnelmole.net")
-TEMPORARY_TUNNEL_MESSAGE = ("Temporary tunnel addresses (pinggy free, localhost.run, tunnelmole) "
-                            "change within an hour; submit a stable URL.")
+                            ".lhr.life", ".tunnelmole.net", ".loca.lt")
+TEMPORARY_TUNNEL_MESSAGE = ("Temporary tunnel addresses (pinggy free, localhost.run, tunnelmole, "
+                            "LocalTunnel loca.lt) "
+                            "get a new name when they restart; submit a stable URL.")
 
 # Quick tunnels change name on every restart; listing them only adds dead rows.
 EPHEMERAL_SUFFIXES = (".trycloudflare.com", ".ngrok-free.app", ".ngrok-free.dev", ".ngrok.io",
-                      ".ngrok.app", ".loca.lt", ".hostc.app", ".serveo.net",
+                      ".ngrok.app", ".hostc.app", ".serveo.net",
                       ".serveousercontent.com", ".localhost.run") + REJECTED_TUNNEL_SUFFIXES
 
 
