@@ -127,9 +127,15 @@ with db.writer() as c:
     uid = 900001
     x = mkservice(c, "fixture-tenant-a", "/tenant-a")
     y = mkservice(c, "fixture-tenant-b", "/tenant-b")
-    applied, rejected = move(c, x, uid, own, "/tenant-b")
+    # A whole-host claim does not cover a shared host, so the edit is refused
+    # before the collision check is reached.
+    try:
+        applied, rejected = move(c, x, uid, own, "/tenant-b")
+    except PermissionError as exc:
+        applied, rejected = [], [str(exc)]
     check("edit rejected", not applied and rejected and
-          "already used" in rejected[0], "%s %s" % (applied, rejected))
+          ("already used" in rejected[0] or "ownership" in rejected[0]),
+          "%s %s" % (applied, rejected))
     both = c.execute("SELECT COUNT(*) FROM services WHERE id IN (?,?)",
                      (x, y)).fetchone()[0]
     check("nothing was deleted", both == 2, "rows=%s" % both)

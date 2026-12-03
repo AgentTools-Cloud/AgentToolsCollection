@@ -260,13 +260,13 @@ Steps and proof methods: https://agent-tools.cloud/docs/claim
 
 ## Paid verification
 
-Requires an account key and a signed authorization from the buyer's wallet.
-Base USDC, at most $1, paid directly to the service. We do not hold funds or sign.
-Prepare at POST /api/v1/services/{slug}/paid-verifications; execute at
-POST /api/v1/paid-verifications/{id}/execute; read at GET /api/v1/paid-verifications/{id}.
-The request is rechecked and sent once, never retried.
-MCP: prepare_paid_verification(slug, payer) -> execute_paid_verification(id, signature)
--> get_paid_verification(id).
+API key and buyer's wallet signature; Base USDC, at most $1, paid to the service.
+GET, or POST with the listing's public JSON probe_body (<=16KiB).
+POST /api/v1/services/{slug}/paid-verifications -> POST /api/v1/paid-verifications/{id}/execute
+-> GET /api/v1/paid-verifications/{id}. Never retried; public 30 days.
+Settled needs Base-USDC AuthorizationUsed and Transfer events.
+Evidence is hidden if the listing changes.
+MCP: prepare_paid_verification(slug, payer) -> execute_paid_verification.
 
 ## References
 
@@ -687,8 +687,8 @@ def _build_openapi() -> dict[str, Any]:
         "get_owned_listing and edit_owned_listing. Use Authorization: Bearer <API_KEY>, "
         "not key arguments. Verification covers only the claimed path and query, not other services. "
         "Whole-host claims use /api/v1/claims and are unavailable on shared hosts. "
-        "Paid verification requires the buyer's signed wallet authorization and is never retried. "
-        "MCP provides prepare_paid_verification, execute_paid_verification and get_paid_verification. "
+        "Paid verification: POST /api/v1/services/{slug}/paid-verifications with the buyer's "
+        "signed wallet authorization; never retried. MCP: prepare/execute/get_paid_verification. "
         "MCP-only clients can mint a key with the create_api_key tool. "
         "Proof methods: https://agent-tools.cloud/docs/claim."
     )

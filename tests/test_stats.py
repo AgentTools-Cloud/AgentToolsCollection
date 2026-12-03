@@ -493,10 +493,23 @@ class AccountTierTests(unittest.TestCase):
         self.assertEqual(len(s["searches"]["top"]), 30)
 
 
+def _join_search_term_flushes():
+    """record() flushes on a daemon thread; let any in flight land first.
+
+    Otherwise a flush started elsewhere writes into this test's temporary
+    database while it is being removed (OSError: Directory not empty).
+    """
+    import threading
+    for thread in threading.enumerate():
+        if thread.name == "search-terms-flush" and thread is not threading.current_thread():
+            thread.join(10)
+
+
 class SearchTermTests(unittest.TestCase):
     def setUp(self):
         from directory import search_terms
         self.st = search_terms
+        _join_search_term_flushes()
         with search_terms._lock:  # searches made by other tests
             search_terms._pending.clear()
             search_terms._pending_tags.clear()
@@ -506,6 +519,10 @@ class SearchTermTests(unittest.TestCase):
         os.environ["AGENT_TOOLS_SEARCH_TERMS_DB"] = os.path.join(self.tmp.name, "st.db")
 
     def tearDown(self):
+        _join_search_term_flushes()
+        with self.st._lock:
+            self.st._pending.clear()
+            self.st._pending_tags.clear()
         if self._old is None:
             os.environ.pop("AGENT_TOOLS_SEARCH_TERMS_DB", None)
         else:

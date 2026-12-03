@@ -34,8 +34,8 @@ class _TempDB(unittest.TestCase):
         self.enterContext(patch.object(db, "DEFAULT_DB_PATH", self.path))
         real_connect, real_writer = db.connect, db.writer
         self.real_connect = real_connect
-        self.enterContext(patch.object(db, "connect", side_effect=lambda db_path=None, read_only=False, set_wal=True: real_connect(self.path, read_only=read_only, set_wal=set_wal)))
-        self.enterContext(patch.object(db, "writer", side_effect=lambda db_path=None, immediate=False: real_writer(self.path, immediate=immediate)))
+        self.enterContext(patch.object(db, "connect", side_effect=lambda db_path=None, read_only=False, set_wal=True, **kw: real_connect(self.path, read_only=read_only, set_wal=set_wal, **kw)))
+        self.enterContext(patch.object(db, "writer", side_effect=lambda db_path=None, immediate=False, **kw: real_writer(self.path, immediate=immediate, **kw)))
         self.enterContext(patch.object(db.time, "sleep"))
         db.init_db(self.path)
 

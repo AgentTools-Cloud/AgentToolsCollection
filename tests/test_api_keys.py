@@ -111,8 +111,10 @@ check("GET without credentials is 401", c.get(URL).status_code == 401)
 
 r = c.get(URL, headers=STRANGER)
 check("GET with a key that owns nothing is 403", r.status_code == 403)
-check("the 403 says where to claim the host",
-      "/api/v1/claims" in json.dumps(r.json()))
+# Since 2e4bd9a (2026-11-10) the refusal points at the URL-scoped claim.
+check("the 403 says where to claim the listing",
+      '"/api/v1/listing-claims"' in json.dumps(r.json()),
+      json.dumps(r.json())[:200])
 
 r = c.get(URL, headers=OWN)
 check("the owner reads the fields PATCH expects back",

@@ -22,6 +22,48 @@ assert_on_copy(COPY)
 
 db.init_db()
 
+# The checks used live rows (two "Agent Trust API" agents, builda.company,
+# 2s.io) that later merges and removals took out of production. Seed the copy
+# with the same shapes instead, after clearing any live rows of these names.
+FIXTURE_NAMES = ("Agent Trust API", "builda.company", "2s.io")
+TRUST = ("https://agent-trust-api-496e.onrender.com/a2a",
+         "https://agent-trust-api-production.up.railway.app/a2a")
+TRUST_TEXT = "Zqfixture on-chain reputation wallets trust scores"
+with db.writer() as c:
+    for table in ("services", "mcp_servers", "a2a_agents"):
+        c.execute("DELETE FROM %s WHERE lower(trim(name)) IN (?,?,?)" % table,
+                  tuple(n.lower() for n in FIXTURE_NAMES))
+    def _seed(kind, slug, name, url, text="fixture"):
+        row = {"slug": slug, "name": name, "description": text,
+               "source": "fixture", "source_id": "exact-name:" + slug}
+        if kind == "x402":
+            row["url"] = url
+            _, lid = db.upsert_service(c, row)
+            table = "services"
+        elif kind == "mcp":
+            row["endpoint_url"] = url
+            _, lid = db.upsert_mcp_server(c, row)
+            table = "mcp_servers"
+        else:
+            row["endpoint_url"] = url
+            row["card_url"] = url.rsplit("/", 1)[0] + "/.well-known/agent-card.json"
+            _, lid = db.upsert_a2a_agent(c, row)
+            table = "a2a_agents"
+        c.execute("UPDATE %s SET health='ok' WHERE id=?" % table, (lid,))
+    # Agent Trust API: two products, each listed under more than one protocol.
+    _seed("x402", "fixture-trust-a-x402", "Agent Trust API", TRUST[0], TRUST_TEXT)
+    _seed("mcp", "fixture-trust-b-mcp", "Agent Trust API", TRUST[1], TRUST_TEXT)
+    _seed("a2a", "fixture-trust-a-a2a", "Agent Trust API", TRUST[0], TRUST_TEXT)
+    _seed("a2a", "fixture-trust-b-a2a", "Agent Trust API", TRUST[1], TRUST_TEXT)
+    # builda.company: several listings of one URL collapse to one product.
+    _seed("x402", "fixture-builda-x402", "builda.company", "https://builda.company/")
+    _seed("mcp", "fixture-builda-mcp", "builda.company", "https://builda.company/")
+    _seed("a2a", "fixture-builda-a2a", "builda.company", "https://builda.company/")
+    # 2s.io: three listings at two URLs are two products.
+    _seed("x402", "fixture-2s-x402", "2s.io", "https://2s.io/")
+    _seed("mcp", "fixture-2s-mcp", "2s.io", "https://2s.io/")
+    _seed("a2a", "fixture-2s-a2a", "2s.io", "https://api.2s.io/a2a")
+
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from directory.routes import router  # noqa: E402
@@ -49,10 +91,7 @@ with db.connect(read_only=True) as conn:
     collapsed = resources.exact_name_matches(conn, "builda.company")
     two_urls = resources.exact_name_matches(conn, "2s.io")
 
-expected = {
-    "https://agent-trust-api-496e.onrender.com",
-    "https://agent-trust-api-production.up.railway.app",
-}
+expected = set(TRUST)
 check("case/space-normalized exact query returns a group", group is not None)
 check("all distinct products are returned", group and group["count"] == 2)
 check("the two known URLs identify the products",
@@ -62,9 +101,9 @@ check("each product has host, protocol and listing link",
                     for x in group["matches"]))
 check("the response promises a complete group", group and group["complete"] is True)
 check("a unique full name does not claim ambiguity", unique is None)
-check("1916 rows at one URL collapse to one product/no warning", collapsed is None)
-check("884 rows at two URLs return two products, not 884",
-      two_urls and two_urls["count"] == 2 and two_urls["listing_count"] == 884)
+check("several rows at one URL collapse to one product/no warning", collapsed is None)
+check("3 rows at two URLs return two products, not 3",
+      two_urls and two_urls["count"] == 2 and two_urls["listing_count"] == 3)
 
 with db.connect(read_only=True) as conn:
     discovered = resources.exact_name_groups(
@@ -112,7 +151,7 @@ check("ordinary search hits expand the complete duplicate-name group",
       match and match["count"] == 2 and match["query_exact"] is False)
 
 response = client.get("/api/v1/a2a/search",
-                      params={"q": "on-chain reputation wallets", "limit": 100})
+                      params={"q": "Zqfixture reputation wallets", "limit": 100})
 body = response.json()
 agent_names = [agent.get("name") for agent in body.get("agents", [])]
 match = next((group for group in body.get("exact_name_groups", [])

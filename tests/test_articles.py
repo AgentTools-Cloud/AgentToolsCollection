@@ -1793,7 +1793,8 @@ class ArticleRouteTests(unittest.TestCase):
         environment = {"ARTICLES_ENABLED": "1", "ARTICLE_DB_PATH": str(self.store.path), "PYTHON_DOTENV_DISABLED": "1"}
         with patch.dict(os.environ, environment), patch.object(db, "connect", side_effect=local_connect):
             db.init_db(directory_path)
-            server = importlib.import_module("server")
+            import fresh_server
+            server = fresh_server.load()
             with patch.object(routes, "_home_cache", {"at": 0.0, "payload": None}):
                 with TestClient(server.app) as client:
                     self.assertEqual(client.get("/healthz").status_code, 200)

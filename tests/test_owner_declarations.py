@@ -610,7 +610,8 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         self.assertIsNone(self.row()['owner_declaration'])
 
     def test_full_application_owner_key_keeps_edit_page_private(self):
-        from server import app
+        import fresh_server
+        app = fresh_server.load().app
         with db.writer() as conn:
             key = db.create_api_key(conn, self.uid, name='owner-fixture')
         initialize = db.init_db

@@ -89,12 +89,20 @@ count, samples = row()
 check("a poorer crawl cannot lower the count", count == 43, "got %s" % count)
 check("and cannot replace the richer samples", "/a" in samples, samples[:44])
 
+# Since 92d817f (2026-10-08) another source that lists the same URL only adds
+# its provenance; the row's own source decides the fields.
 crawl("x402scan", "rf:3", 77, [{"url": "https://resource-floor.example/c"}])
 count, samples = row()
-check("a richer crawl still raises it", count == 77, "got %s" % count)
+check("another source's richer count only adds provenance", count == 43,
+      "got %s" % count)
+
+crawl("cdp-bazaar", "rf:1", 77, [{"url": "https://resource-floor.example/c"}])
+count, samples = row()
+check("a richer crawl from the owning source raises it", count == 77,
+      "got %s" % count)
 check("and brings its samples", "/c" in samples, samples[:44])
 
-crawl("awesome-x402", "rf:4", None, None)
+crawl("cdp-bazaar", "rf:1", None, None)
 check("a crawl with nothing to say changes nothing", row()[0] == 77,
       "got %s" % row()[0])
 

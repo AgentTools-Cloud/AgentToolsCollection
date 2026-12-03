@@ -30,3 +30,7 @@ def assert_on_copy(copy_path):
         cleanup()
         raise SystemExit("ABORT: directory.db writes to %s, not the copy %s" % (db.DEFAULT_DB_PATH, copy_path))
     atexit.register(cleanup)
+    # The copy inherits production's intake gate (on since 2026-12-01), which
+    # would hold every fixture these scripts write in intake_candidates.
+    with db.writer() as conn:
+        db.set_meta(conn, "intake_gate", "off")
