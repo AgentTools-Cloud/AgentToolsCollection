@@ -289,7 +289,12 @@ def query_url(url: str, decl: dict | None) -> str:
 
 
 def merge(stored: Any, found: dict[str, dict], source: str, now: int) -> dict:
-    """Merge newly seen declarations into a listing's stored map.
+    """Merge newly seen declarations into a listing's stored map."""
+    return merge_with_changes(stored, found, source, now)[0]
+
+
+def merge_with_changes(stored: Any, found: dict[str, dict], source: str, now: int) -> tuple[dict, bool]:
+    """Return the refreshed map and whether its declarations or provenance changed.
 
     A declaration read from our own probe of the resource ("challenge") is
     first-hand and is not replaced by a feed copy ("cdp-bazaar") for 30 days.
@@ -299,7 +304,8 @@ def merge(stored: Any, found: dict[str, dict], source: str, now: int) -> dict:
             stored = json.loads(stored)
         except (TypeError, ValueError):
             stored = {}
-    out = dict(stored) if isinstance(stored, dict) else {}
+    previous = stored if isinstance(stored, dict) else {}
+    out = previous.copy()
     for url_key, decl in found.items():
         if not url_key or not isinstance(decl, dict):
             continue
@@ -312,7 +318,16 @@ def merge(stored: Any, found: dict[str, dict], source: str, now: int) -> dict:
     if len(out) > MAX_PER_LISTING:
         keep = sorted(out.items(), key=lambda kv: -int(kv[1].get("seen") or 0))[:MAX_PER_LISTING]
         out = dict(keep)
-    return out
+    if out.keys() != previous.keys():
+        return out, True
+    for url_key, entry in out.items():
+        old = previous[url_key]
+        if entry is old:
+            continue
+        if (not isinstance(old, dict) or old.get("source") != entry["source"]
+                or _encoded(old.get("decl")) != _encoded(entry["decl"])):
+            return out, True
+    return out, False
 
 
 def listing_keys(row: dict) -> set[str]:

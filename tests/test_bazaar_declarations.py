@@ -133,7 +133,17 @@ class MergeTests(unittest.TestCase):
     def test_entries_are_capped(self):
         found = {f"https://h.test/{i}": {"type": "http", "method": "GET"}
                  for i in range(bazaar.MAX_PER_LISTING + 5)}
-        self.assertEqual(len(bazaar.merge({}, found, "cdp-bazaar", 1)), bazaar.MAX_PER_LISTING)
+        stored = bazaar.merge({}, found, "cdp-bazaar", 1)
+        self.assertEqual(len(stored), bazaar.MAX_PER_LISTING)
+        refreshed, changed = bazaar.merge_with_changes(stored, found, "cdp-bazaar", 2)
+        self.assertFalse(changed)
+        self.assertEqual(refreshed.keys(), stored.keys())
+        self.assertTrue(all(entry["seen"] == 2 for entry in refreshed.values()))
+        extra = next(key for key in found if key not in stored)
+        replaced, changed = bazaar.merge_with_changes(refreshed, {extra: found[extra]}, "cdp-bazaar", 3)
+        self.assertTrue(changed)
+        self.assertIn(extra, replaced)
+        self.assertEqual(len(replaced), bazaar.MAX_PER_LISTING)
 
 
 def _row_with(decl, url=ENDPOINT):
@@ -257,14 +267,40 @@ class FeedTests(_DbCase):
             {"resource": other, "extensions": {"bazaar": GET_EXT}},
             {"resource": "https://bystander.example.test/api", "extensions": {"bazaar": {"bad": 1}}},
         ]
-        stats = crawlers.apply_feed_declarations(raw)
+        first_seen = 1_700_000_000
+        with patch.object(db.time, "time", return_value=first_seen):
+            stats = crawlers.apply_feed_declarations(raw)
         self.assertEqual(stats, {"declared": 2, "listings": 1, "updated": 1})
         stored = self.declared(sid)
         self.assertEqual(set(stored), {bazaar.key(ENDPOINT)})
-        self.assertEqual(stored[bazaar.key(ENDPOINT)]["source"], "cdp-bazaar")
+        entry = stored[bazaar.key(ENDPOINT)]
+        self.assertEqual((entry["source"], entry["seen"]), ("cdp-bazaar", first_seen))
         self.assertIsNone(self.declared(bystander))
-        # Re-applying the same feed changes nothing.
-        self.assertEqual(crawlers.apply_feed_declarations(raw)["updated"], 0)
+        with patch.object(db.time, "time", return_value=first_seen + 1):
+            repeated = crawlers.apply_feed_declarations(raw)
+        self.assertEqual(repeated, {**stats, "updated": 0})
+        self.assertEqual(self.declared(sid), {bazaar.key(ENDPOINT): {**entry, "seen": first_seen + 1}})
+
+    def test_content_and_source_changes_count_but_observations_only_refresh_seen(self):
+        service_id = self.add("seller", ENDPOINT)
+        url_key = bazaar.key(ENDPOINT)
+        day = 86400
+        first_seen = 1_700_000_000
+
+        def observe(extension, source, timestamp):
+            with patch.object(db.time, "time", return_value=timestamp), db.writer() as conn:
+                return db.merge_service_declarations(conn, service_id, {url_key: bazaar.extract(extension)}, source)
+
+        self.assertTrue(observe(GET_EXT, "cdp-bazaar", first_seen))
+        self.assertTrue(observe(POST_EXT, "cdp-bazaar", first_seen))
+        self.assertTrue(observe(POST_EXT, "challenge", first_seen))
+        self.assertFalse(observe(POST_EXT, "challenge", first_seen + day))
+        self.assertFalse(observe(GET_EXT, "cdp-bazaar", first_seen + 30 * day))
+        protected = self.declared(service_id)[url_key]
+        self.assertEqual((protected["source"], protected["decl"]["method"], protected["seen"]),
+                         ("challenge", "POST", first_seen + day))
+        self.assertTrue(observe(GET_EXT, "cdp-bazaar", first_seen + 31 * day))
+        self.assertEqual(self.declared(service_id)[url_key]["decl"]["method"], "GET")
 
     def test_search_filters_on_declared_method(self):
         post = self.add("post-seller", ENDPOINT)

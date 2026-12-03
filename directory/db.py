@@ -2002,7 +2002,8 @@ def merge_service_declarations(conn: sqlite3.Connection, service_id: int,
 
     Only keys the listing owns (its URL and resource samples) are kept, so a
     feed entry for another path on the same host never lands on this card.
-    Returns whether the stored value changed. Caller owns the transaction.
+    Returns whether declaration content or source changed, not just the last
+    observation time. Caller owns the transaction.
     """
     from . import bazaar
     row = conn.execute(
@@ -2014,12 +2015,11 @@ def merge_service_declarations(conn: sqlite3.Connection, service_id: int,
     found = {k: v for k, v in (found or {}).items() if k in owned}
     if not found:
         return False
-    merged = bazaar.merge(row["declared"], found, source, int(time.time()))
+    merged, changed = bazaar.merge_with_changes(row["declared"], found, source, int(time.time()))
     encoded = json.dumps(merged, ensure_ascii=False, sort_keys=True)
-    if encoded == (row["declared"] or ""):
-        return False
-    conn.execute("UPDATE services SET declared=? WHERE id=?", (encoded, int(service_id)))
-    return True
+    if encoded != (row["declared"] or ""):
+        conn.execute("UPDATE services SET declared=? WHERE id=?", (encoded, int(service_id)))
+    return changed
 
 
 def row_to_dict(row) -> dict:
