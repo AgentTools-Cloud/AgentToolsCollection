@@ -8,94 +8,95 @@
 
 {% set active = active_type or 'x402' %}
 <div class="max-w-2xl">
-  <div class="flex gap-1 p-1 bg-slate-100 rounded-xl mb-5 text-sm font-medium">
-    <button type="button" data-tab="x402" class="submit-tab flex-1 px-3 py-2 rounded-lg">x402 Service</button>
-    <button type="button" data-tab="mcp"  class="submit-tab flex-1 px-3 py-2 rounded-lg">MCP Server</button>
-    <button type="button" data-tab="a2a"  class="submit-tab flex-1 px-3 py-2 rounded-lg">A2A Agent</button>
+  <div role="group" aria-label="Listing type" class="flex gap-1 p-1 bg-slate-100 rounded-xl mb-5 text-sm font-medium">
+    {% for key,label in [('x402','x402 Service'),('mcp','MCP Server'),('a2a','A2A Agent')] %}
+    <button type="button" data-tab="{{ key }}" aria-controls="form-{{ key }}" aria-pressed="{{ 'true' if key == active else 'false' }}" class="submit-tab flex-1 px-3 py-2 rounded-lg">{{ label }}</button>
+    {% endfor %}
   </div>
+  <noscript><p>Submitting this form requires JavaScript. The API endpoints are listed below.</p><style>.submit-panel button[type=submit]{display:none}</style></noscript>
 
   <!-- ============ x402 ============ -->
-  <form id="form-x402" class="submit-panel svc-card p-6 space-y-4" onsubmit="return submitX402(event)">
+  <form id="form-x402" method="post" class="submit-panel svc-card p-6 space-y-4{% if active != 'x402' %} hidden{% endif %}" onsubmit="return submitX402(event)">
     <p class="text-sm text-slate-500 -mt-1">A paid HTTP API that answers <span class="mono">402 Payment Required</span> with x402 payment details. We auto-verify it, and list it once our review has checked it.</p>
     <div>
-      <label class="block text-sm font-medium mb-1">Name <span class="text-rose-500">*</span></label>
-      <input name="name" required class="inp">
+      <label for="x402-name" class="block text-sm font-medium mb-1">Name <span class="text-rose-500">*</span></label>
+      <input id="x402-name" name="name" required class="inp">
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">URL <span class="text-rose-500">*</span></label>
-      <input name="url" type="url" required placeholder="https://api.example.com/endpoint" class="inp mono text-sm">
+      <label for="x402-url" class="block text-sm font-medium mb-1">URL <span class="text-rose-500">*</span></label>
+      <input id="x402-url" name="url" type="url" required placeholder="https://api.example.com/endpoint" class="inp mono text-sm">
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Description</label>
-      <textarea name="description" rows="3" class="inp"></textarea>
+      <label for="x402-description" class="block text-sm font-medium mb-1">Description</label>
+      <textarea id="x402-description" name="description" rows="3" class="inp"></textarea>
     </div>
     <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
       <div>
-        <label class="block text-sm font-medium mb-1">Category</label>
-        <input name="category" placeholder="weather / data / inference / …" class="inp">
+        <label for="x402-category" class="block text-sm font-medium mb-1">Category</label>
+        <input id="x402-category" name="category" placeholder="weather / data / inference / …" class="inp">
       </div>
       <div>
-        <label class="block text-sm font-medium mb-1">Price (USDC / call)</label>
-        <input name="price_usdc" type="number" step="0.0001" min="0" class="inp mono">
+        <label for="x402-price" class="block text-sm font-medium mb-1">Price (USDC / call)</label>
+        <input id="x402-price" name="price_usdc" type="number" step="0.000001" min="0" class="inp mono">
       </div>
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Chains (comma-separated)</label>
-      <input name="chains" placeholder="base, solana" class="inp mono text-sm">
+      <label for="x402-chains" class="block text-sm font-medium mb-1">Chains (comma-separated)</label>
+      <input id="x402-chains" name="chains" placeholder="base, solana" class="inp mono text-sm">
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Contact email (required)</label>
-      <input name="contact" type="email" required placeholder="you@example.com" class="inp">
+      <label for="x402-contact" class="block text-sm font-medium mb-1">Contact email (required)</label>
+      <input id="x402-contact" name="contact" type="email" autocomplete="email" required placeholder="you@example.com" class="inp">
     </div>
     <div class="flex items-center gap-3">
-      <button type="submit" class="btn-primary">Submit service</button>
-      <div class="submit-result text-sm"></div>
+      <button type="submit" class="btn-primary">Submit for review</button>
+      <div class="submit-result text-sm" role="status" aria-atomic="true"></div>
     </div>
   </form>
 
   <!-- ============ MCP ============ -->
-  <form id="form-mcp" class="submit-panel svc-card p-6 space-y-4 hidden" onsubmit="return submitMcp(event)">
+  <form id="form-mcp" method="post" class="submit-panel svc-card p-6 space-y-4{% if active != 'mcp' %} hidden{% endif %}" onsubmit="return submitMcp(event)">
     <p class="text-sm text-slate-500 -mt-1">A remotely callable MCP server (streamable-http endpoint). We probe it with an <span class="mono">initialize</span> request and index it with its live health status once our review has checked it.</p>
     <div>
-      <label class="block text-sm font-medium mb-1">Endpoint URL <span class="text-rose-500">*</span></label>
-      <input name="url" type="url" required placeholder="https://mcp.example.com/mcp" class="inp mono text-sm">
+      <label for="mcp-url" class="block text-sm font-medium mb-1">Endpoint URL <span class="text-rose-500">*</span></label>
+      <input id="mcp-url" name="url" type="url" required placeholder="https://mcp.example.com/mcp" class="inp mono text-sm">
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Name <span class="text-slate-400 font-normal">(optional — derived from host if blank)</span></label>
-      <input name="name" class="inp">
+      <label for="mcp-name" class="block text-sm font-medium mb-1">Name <span class="text-slate-600 font-normal">(optional — defaults to the host)</span></label>
+      <input id="mcp-name" name="name" class="inp">
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Description</label>
-      <textarea name="description" rows="3" class="inp"></textarea>
+      <label for="mcp-description" class="block text-sm font-medium mb-1">Description</label>
+      <textarea id="mcp-description" name="description" rows="3" class="inp"></textarea>
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Transport</label>
-      <input name="transport" placeholder="streamable-http" class="inp mono text-sm">
+      <label for="mcp-transport" class="block text-sm font-medium mb-1">Transport</label>
+      <input id="mcp-transport" name="transport" placeholder="streamable-http" class="inp mono text-sm">
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Contact email (required)</label>
-      <input name="contact" type="email" required placeholder="you@example.com" class="inp">
+      <label for="mcp-contact" class="block text-sm font-medium mb-1">Contact email (required)</label>
+      <input id="mcp-contact" name="contact" type="email" autocomplete="email" required placeholder="you@example.com" class="inp">
     </div>
     <div class="flex items-center gap-3">
-      <button type="submit" class="btn-primary">Index server</button>
-      <div class="submit-result text-sm"></div>
+      <button type="submit" class="btn-primary">Submit for review</button>
+      <div class="submit-result text-sm" role="status" aria-atomic="true"></div>
     </div>
   </form>
 
   <!-- ============ A2A ============ -->
-  <form id="form-a2a" class="submit-panel svc-card p-6 space-y-4 hidden" onsubmit="return submitA2a(event)">
+  <form id="form-a2a" method="post" class="submit-panel svc-card p-6 space-y-4{% if active != 'a2a' %} hidden{% endif %}" onsubmit="return submitA2a(event)">
     <p class="text-sm text-slate-500 -mt-1">An agent that publishes an A2A Agent Card. Give us the base URL (or the card URL) and we read <span class="mono">/.well-known/agent-card.json</span> — name, skills, and capabilities come from the card.</p>
     <div>
-      <label class="block text-sm font-medium mb-1">Agent URL <span class="text-rose-500">*</span></label>
-      <input name="url" type="url" required placeholder="https://agent.example.com" class="inp mono text-sm">
+      <label for="a2a-url" class="block text-sm font-medium mb-1">Agent URL <span class="text-rose-500">*</span></label>
+      <input id="a2a-url" name="url" type="url" required placeholder="https://agent.example.com" class="inp mono text-sm">
     </div>
     <div>
-      <label class="block text-sm font-medium mb-1">Contact email (required)</label>
-      <input name="contact" type="email" required placeholder="you@example.com" class="inp">
+      <label for="a2a-contact" class="block text-sm font-medium mb-1">Contact email (required)</label>
+      <input id="a2a-contact" name="contact" type="email" autocomplete="email" required placeholder="you@example.com" class="inp">
     </div>
     <div class="flex items-center gap-3">
-      <button type="submit" class="btn-primary">Index agent</button>
-      <div class="submit-result text-sm"></div>
+      <button type="submit" class="btn-primary">Submit for review</button>
+      <div class="submit-result text-sm" role="status" aria-atomic="true"></div>
     </div>
   </form>
 
@@ -104,9 +105,9 @@
 
 <style>
   .inp { width:100%; padding:.625rem .75rem; border:1px solid #e2e8f0; border-radius:.75rem; outline:none; }
-  .inp:focus { border-color:#94a3b8; }
+  .inp:focus-visible { border-color:#2563eb; outline:2px solid #2563eb; outline-offset:2px; }
   .submit-tab { color:#475569; transition:all .12s; }
-  .submit-tab.active { background:#fff; color:#0f172a; box-shadow:0 1px 2px rgba(0,0,0,.06); }
+  .submit-tab[aria-pressed=true] { background:#fff; color:#0f172a; box-shadow:0 1px 2px rgba(0,0,0,.06); }
 </style>
 
 <script>
@@ -119,40 +120,74 @@
   };
   function show(type) {
     Object.keys(panels).forEach(k => panels[k].classList.toggle("hidden", k !== type));
-    tabs.forEach(t => t.classList.toggle("active", t.dataset.tab === type));
+    tabs.forEach(tab => tab.setAttribute("aria-pressed", String(tab.dataset.tab === type)));
     try { history.replaceState(null, "", "/submit?type=" + type); } catch (e) {}
   }
   tabs.forEach(t => t.addEventListener("click", () => show(t.dataset.tab)));
   show({{ active | tojson }});
 })();
 
-function _result(form) { return form.querySelector(".submit-result"); }
-
-function _esc(v) {
-  return String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+function submissionError(form, data, status) {
+  const detail = data && data.detail;
+  if (!Array.isArray(detail)) {
+    return (typeof detail === 'string' && detail) || (detail && typeof detail.message === 'string' && detail.message) ||
+      (data && typeof data.message === 'string' && data.message) || `Unable to submit (HTTP ${status}).`;
+  }
+  const messages = [];
+  let firstField;
+  for (const issue of detail) {
+    const field = form.elements.namedItem(issue?.loc?.[1]);
+    const message = typeof issue?.msg === 'string' ? issue.msg : 'Check this value.';
+    if (!field || !field.id) { messages.push(message); continue; }
+    if (field.hasAttribute('aria-invalid')) continue;
+    const hint = document.createElement('p');
+    hint.id = field.id + '-error'; hint.className = 'field-error text-sm text-rose-700'; hint.textContent = message;
+    field.after(hint); field.setAttribute('aria-invalid', 'true'); field.setAttribute('aria-describedby', hint.id);
+    messages.push(field.labels[0].textContent.replace('*', '').trim() + ': ' + message);
+    firstField ||= field;
+  }
+  firstField?.focus();
+  return messages.join(' ') || 'Check the form and try again.';
 }
 
-async function _post(url, body, form, ok) {
-  const out = _result(form);
+async function _post(url, body, form) {
+  const out = form.querySelector('.submit-result');
+  const button = form.querySelector('button[type=submit]');
+  if (button.disabled) return false;
+  button.disabled = true;
+  form.querySelectorAll('.field-error').forEach(hint => hint.remove());
+  form.querySelectorAll('[aria-invalid]').forEach(field => { field.removeAttribute('aria-invalid'); field.removeAttribute('aria-describedby'); });
   out.textContent = "Submitting…"; out.className = "submit-result text-sm text-slate-500";
   try {
     const r = await fetch(url, {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify(body),
     });
-    const data = await r.json().catch(() => ({}));
-    if (r.ok) {
-      out.innerHTML = ok(data);
-      out.className = "submit-result text-sm text-emerald-600";
-      if (data.status === "listed") form.reset();
+    const data = await r.json().catch(() => null);
+    if (!r.ok) {
+      out.textContent = submissionError(form, data, r.status);
+    } else if (data && ['listed', 'updated', 'already_listed'].includes(data.status)) {
+      out.textContent = {listed: 'Your listing is live.', updated: 'The listing was updated.', already_listed: 'Already in the directory.'}[data.status];
+      if (data.slug) {
+        const base = {'form-x402':'/services/', 'form-mcp':'/mcp/servers/', 'form-a2a':'/a2a/agents/'}[form.id];
+        const link = document.createElement('a'); link.href = base + encodeURIComponent(data.slug);
+        link.textContent = 'View listing'; link.className = 'underline'; out.append(' ', link);
+      }
+      out.className = 'submit-result text-sm text-emerald-700';
+      if (data.status === 'listed') form.reset();
+      return false;
+    } else if (data && ['queued_for_review', 'already_pending', 'pending'].includes(data.status)) {
+      out.textContent = {queued_for_review:'Received. This listing is queued for review.', already_pending:'This URL is already awaiting review.', pending:'Received. Verification is still pending.'}[data.status];
+      return false;
     } else {
-      const msg = (data.detail && (data.detail.message || data.detail)) || data.message || (await r.text());
-      out.textContent = "Failed: " + msg;
-      out.className = "submit-result text-sm text-rose-600";
+      out.textContent = data?.status === 'rejected' ? (data.message || 'Not listed. Protocol support could not be confirmed.') : 'No submission status was returned. Check the directory before submitting again.';
     }
-  } catch (err) {
-    out.textContent = "Failed: " + err;
-    out.className = "submit-result text-sm text-rose-600";
+    out.className = 'submit-result text-sm text-rose-700';
+  } catch {
+    out.textContent = 'No response received. Check your connection and the directory before submitting again.';
+    out.className = 'submit-result text-sm text-rose-700';
+  } finally {
+    button.disabled = false;
   }
   return false;
 }
@@ -169,11 +204,7 @@ function submitX402(e) {
     price_usdc: f.get("price_usdc") ? Number(f.get("price_usdc")) : null,
     contact: f.get("contact") || null,
   };
-  return _post("/api/v1/submit", body, e.target, d =>
-    (d.status === "listed") ? "Auto-verified — your service is live." :
-    (d.status === "already_listed") ? "Already in the directory." :
-    (d.status === "rejected") ? "Couldn't confirm x402 support." :
-    _esc(d.message || "Submitted · pending verification."));
+  return _post("/api/v1/submit", body, e.target);
 }
 
 function submitMcp(e) {
@@ -186,18 +217,14 @@ function submitMcp(e) {
     transport: f.get("transport") || null,
     contact: f.get("contact") || null,
   };
-  return _post("/api/v1/mcp/submit", body, e.target, d =>
-    (d.status === "queued_for_review") ? _esc(d.message) :
-    `Indexed (health: ${_esc(d.health || "unknown")}). <a class="underline" href="${_esc(d.view_url)}">View →</a>`);
+  return _post("/api/v1/mcp/submit", body, e.target);
 }
 
 function submitA2a(e) {
   e.preventDefault();
   const f = new FormData(e.target);
   const body = { url: f.get("url"), contact: f.get("contact") || null };
-  return _post("/api/v1/a2a/submit", body, e.target, d =>
-    (d.status === "queued_for_review") ? _esc(d.message) :
-    `Indexed “${_esc(d.name || d.slug)}”. <a class="underline" href="${_esc(d.view_url)}">View →</a>`);
+  return _post("/api/v1/a2a/submit", body, e.target);
 }
 </script>
 {% endblock %}

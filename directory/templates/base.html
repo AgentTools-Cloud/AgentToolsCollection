@@ -34,9 +34,9 @@
   <link rel="ard" type="application/ard+json" href="/.well-known/ard.json">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/htmx.org@2.0.3"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+  <link rel="stylesheet" href="/assets/site-v1.css">
+  <script src="/assets/htmx-2.0.3.min.js" defer></script>
   <style>
     :root { color-scheme: light; }
     /* Absolutely positioned children (sr-only) must not escape a scroll box. */
@@ -111,7 +111,7 @@
 
       {# Below 1024px: CTA + a no-JS disclosure menu. #}
       <div class="lg:hidden ml-auto flex items-center gap-2">
-        <a href="/submit" class="nav-cta">List</a>
+        <a href="/submit" class="nav-cta">Submit</a>
         <details class="mnav relative">
           <summary class="w-11 h-11 -mr-2 flex items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100" aria-label="Menu">
             <svg class="mnav-open w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
@@ -139,7 +139,7 @@
     <div class="max-w-6xl mx-auto px-5 py-10 grid gap-8 sm:grid-cols-2 lg:grid-cols-4 text-sm">
       <div>
         <div class="font-semibold text-slate-800">agent-tools.cloud</div>
-        <div class="text-xs text-slate-500 mt-2 leading-relaxed">Open, agent-readable directory of x402 services, MCP servers and A2A agents. Crawled, health-checked and safety-scanned — free to search and use.</div>
+        <div class="text-xs text-slate-500 mt-2 leading-relaxed">An open directory of x402 APIs, MCP servers and A2A agents. Browse hosted endpoints with probe results or find packages to install locally.</div>
       </div>
       <div>
         <div class="font-semibold text-slate-700 mb-2">Directory</div>
@@ -156,7 +156,7 @@
         <div class="font-semibold text-slate-700 mb-2">For agents</div>
         <ul class="space-y-1.5 text-slate-500">
           <li><a href="/openapi.json" class="hover:text-blue-600">OpenAPI</a></li>
-          <li><a href="/mcp-discovery/" class="hover:text-blue-600">MCP discovery endpoint</a></li>
+          <li><a href="/about#install" class="hover:text-blue-600">Connect an MCP client</a></li>
           <li><a href="/.well-known/agent-tools.json" class="hover:text-blue-600 mono text-xs">/.well-known/agent-tools.json</a></li>
           <li><a href="/.well-known/mcp.json" class="hover:text-blue-600 mono text-xs">/.well-known/mcp.json</a></li>
           <li><a href="/sitemap.xml" class="hover:text-blue-600">Sitemap</a></li>

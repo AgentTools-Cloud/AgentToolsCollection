@@ -41,6 +41,7 @@
     {% if m.endpoint_url %}
       <a href="{{ m.endpoint_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all mt-2 inline-block">{{ m.endpoint_url }}</a>
     {% endif %}
+    <p class="mt-1 text-xs text-slate-600">Access: {{ m.auth_method or 'not declared' }}.{% if m.health_checked %} Endpoint last checked {{ m.health_checked|utc_minute }}.{% endif %}</p>
   </div>
   <div class="flex items-center gap-2">
     {% if m.health == 'ok' %}

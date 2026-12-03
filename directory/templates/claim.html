@@ -1,9 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Claim and edit your listing — Agent Tools{% endblock %}
-{% block head_extra %}
-<meta name="description" content="Claim a service URL or a host on Agent Tools, publish the verification token, and edit your listing through the web, REST API, or HTTP MCP.">
-<link rel="canonical" href="https://agent-tools.cloud/docs/claim">
-{% endblock %}
+{% block desc %}Claim a service URL or host, publish the verification token, and edit your listing through the web, REST API, or HTTP MCP.{% endblock %}
 {% block content %}
 <div class="max-w-3xl space-y-8 text-slate-700">
   <div>
@@ -14,8 +11,8 @@
   <div>
     <h2 class="text-lg font-semibold text-slate-900 mb-2">How it works</h2>
     <ol class="list-decimal ml-5 text-sm space-y-2">
-      <li>Open <a class="text-blue-600 hover:underline" href="/account">/account</a>. Sign in with GitHub,
-        or continue without an account: we set one up and show its access key once.</li>
+      <li>Open <a class="text-blue-700 underline" href="/account">/account</a>. Sign in with GitHub,
+        use an existing access key, or create an account with an access key. A new key is shown once.</li>
       <li>Enter the full service URL, or the host you control.</li>
       <li>Publish the issued verification token using a method below.</li>
       <li>Click verify, then open the listing's edit link.</li>
@@ -82,7 +79,7 @@
     <h2 class="text-lg font-semibold text-slate-900 mb-2">Use the REST API</h2>
     <p class="text-sm">Send <span class="mono">Authorization: Bearer &lt;API_KEY&gt;</span>.
       Obtain a key with <span class="mono">POST /api/v1/keys</span>.</p>
-    <pre class="text-xs bg-slate-50 border border-slate-200 rounded p-3 mt-3 overflow-x-auto mono">POST /api/v1/listing-claims
+    <pre tabindex="0" role="region" aria-label="REST API claim example" class="text-xs bg-slate-50 border border-slate-200 rounded p-3 mt-3 overflow-x-auto mono">POST /api/v1/listing-claims
 {"url":"https://provider.example/team/service/mcp"}
 
 POST /api/v1/listing-claims/&lt;CLAIM_ID&gt;/verify
@@ -92,15 +89,15 @@ GET /api/v1/listings/&lt;KIND&gt;/&lt;SLUG&gt;
 PATCH /api/v1/listings/&lt;KIND&gt;/&lt;SLUG&gt;
 {"description":"Updated description"}</pre>
     <p class="text-sm mt-2">For a whole host, use <span class="mono">POST /api/v1/claims</span> and its verify endpoint.
-      Methods: <a class="text-blue-600 hover:underline" href="/api/v1/claim-methods">/api/v1/claim-methods</a>.
-      Schemas: <a class="text-blue-600 hover:underline" href="/openapi.json">OpenAPI</a>.</p>
+      Methods: <a class="text-blue-700 underline" href="/api/v1/claim-methods">/api/v1/claim-methods</a>.
+      Schemas: <a class="text-blue-700 underline" href="/openapi.json">OpenAPI</a>.</p>
     <p class="text-sm mt-2">An account or API key alone grants no listing edit rights; every edit right comes from a verified claim.</p>
   </div>
   <div>
     <h2 class="text-lg font-semibold text-slate-900 mb-2">Use HTTP MCP</h2>
     <p class="text-sm">Connect to <span class="mono">/mcp-discovery/</span> with the same Bearer header.
       API keys are not tool arguments.</p>
-    <pre class="text-xs bg-slate-50 border border-slate-200 rounded p-3 mt-3 overflow-x-auto mono">claim_service_url(url, method=None)
+    <pre tabindex="0" role="region" aria-label="MCP claim example" class="text-xs bg-slate-50 border border-slate-200 rounded p-3 mt-3 overflow-x-auto mono">claim_service_url(url, method=None)
 publish the returned token
 verify_service_url(claim_id, token)
 get_owned_listing(kind, slug)
@@ -109,8 +106,8 @@ edit_owned_listing(kind, slug, fields)</pre>
   <div class="text-sm">
     <p>Old Smithery proxies are retired. Use the current vendor URL; historical associations require separate review.</p>
     <p class="mt-2">Never put private credentials in a URL or proof document.
-      <a class="text-blue-600 hover:underline" href="/privacy">Privacy</a> ·
-      <a class="text-blue-600 hover:underline" href="mailto:admin@agent-tools.cloud">Contact support</a>.</p>
+      <a class="text-blue-700 underline" href="/privacy">Privacy</a> ·
+      <a class="text-blue-700 underline" href="mailto:admin@agent-tools.cloud">Contact support</a>.</p>
   </div>
 </div>
 {% endblock %}

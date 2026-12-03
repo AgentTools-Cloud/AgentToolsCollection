@@ -349,7 +349,7 @@ def create_article_router(store: ArticleStore, templates: Jinja2Templates | None
     def author_orders(request: Request, page: int = 1):
         require_payments()
         return author_view(request, "article_orders.html", lambda author_id: {
-            "pricing": False, "result": store.list_orders(author_id, page=page)})
+            "pricing": False, "result": store.list_orders(author_id, page=page)}, page=page)
 
     @router.get("/admin/article-orders", include_in_schema=False)
     @router.get("/admin/article-orders/alerts", include_in_schema=False)
@@ -507,13 +507,14 @@ def create_article_router(store: ArticleStore, templates: Jinja2Templates | None
             raise article_error(error) from None
         return JSONResponse({"received": True}, headers=PRIVATE_HEADERS)
 
-    def author_view(request: Request, template_name: str, load):
+    def author_view(request: Request, template_name: str, load, *, page: int = 1):
         try:
             user = article_user(request)
             require_tool_claim(int(user["id"]))
         except HTTPException as error:
             if error.status_code == 401:
-                return RedirectResponse("/auth/github/login?" + urlencode({"next": request.url.path}),
+                target = request.url.path + ("?" + urlencode({"page": page}) if page > 1 else "")
+                return RedirectResponse(auth._signin_url(target),
                                         status_code=302, headers=PRIVATE_HEADERS)
             raise
         try:
@@ -535,7 +536,7 @@ def create_article_router(store: ArticleStore, templates: Jinja2Templates | None
     @router.get("/account/articles", include_in_schema=False)
     def author_management(request: Request, page: int = 1):
         return author_view(request, "article_admin.html",
-                           lambda author_id: {"result": store.list_for_author(author_id, page=page)})
+                           lambda author_id: {"result": store.list_for_author(author_id, page=page)}, page=page)
 
     @router.get("/account/articles/new", include_in_schema=False)
     def author_new_editor(request: Request):

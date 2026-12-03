@@ -103,6 +103,8 @@ but no safety scans or listing claims) — see its [README](agent-tools-mcp/READ
 
 Runs behind nginx as a systemd service (see `deploy/`).
 
+The directory serves its CSS and HTMX from the same origin. After changing utility classes or dependencies, run `npm ci --ignore-scripts` and `npm run build:ui` and include the generated files under `directory/static/` with the release. The server does not need Node.js at runtime.
+
 ```bash
 cd <install-dir>
 sudo git pull --ff-only

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text %}
 {% block title %}{{ a.name }} — A2A agent — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (a.description or a.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}<script type="application/ld+json">{{ {
@@ -44,6 +44,8 @@
     {% if a.card_url %}
       <a href="{{ a.card_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all mt-2 inline-block">{{ a.card_url }}</a>
     {% endif %}
+    {% if a.health_checked %}<p class="mt-1 text-xs text-slate-600">Last checked {{ a.health_checked|utc_minute }}.</p>{% endif %}
+    {% if a.endpoint_url %}<p class="mt-1 text-sm">Endpoint: <code class="break-all">{{ a.endpoint_url }}</code></p>{% endif %}
   </div>
   <div class="flex items-center gap-2">
     {% if a.health == 'ok' %}
@@ -76,7 +78,7 @@
   <div class="stat-card">
     <div class="text-xs text-slate-500 mb-1">Price</div>
     <div class="font-semibold mono text-sm">
-      {% if a.price_hint_usd is not none %}${{ "%.4f"|format(a.price_hint_usd) }} / call{% else %}—{% endif %}
+      {% if a.price_hint_usd is not none %}${{ price_text(a.price_hint_usd) }} / call{% else %}—{% endif %}
     </div>
   </div>
 </section>

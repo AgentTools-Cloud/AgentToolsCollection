@@ -1,0 +1,10 @@
+<p class="mb-3 text-sm text-slate-600" role="status">{% if first %}Showing {{ first }}–{{ last }}{% else %}No results on this page{% endif %}</p>
+{% include grid %}
+{% if previous_url or next_url or refine %}
+<nav class="mt-5 flex flex-wrap items-center gap-4 text-sm" aria-label="Result pages">
+  {% if previous_url %}<a class="pill" rel="prev" href="{{ previous_url }}#results">Previous</a>{% endif %}
+  <span>Page {{ page }}</span>
+  {% if next_url %}<a class="pill" rel="next" href="{{ next_url }}#results">Next</a>{% endif %}
+  {% if refine %}<span>Narrow your search to see more matches.</span>{% endif %}
+</nav>
+{% endif %}

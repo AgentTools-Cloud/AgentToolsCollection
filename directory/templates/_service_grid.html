@@ -1,4 +1,4 @@
-{% from "_macros.html" import access_badge, grade_badge, score_pill %}
+{% from "_macros.html" import access_badge, grade_badge, score_pill, price_text %}
 {% include "_exact_name_matches.html" %}
 {% if services and view == 'table' %}
 <div class="bg-white border border-slate-200 rounded-2xl overflow-x-auto">
@@ -18,7 +18,7 @@
         <td class="px-2 py-2.5">{{ grade_badge(svc.grade) }}</td>
         <td class="px-2 py-2.5">{{ score_pill(svc.score) }}</td>
         <td class="px-2 py-2.5 hidden md:table-cell text-xs text-slate-500">{{ svc.category or '—' }}</td>
-        <td class="px-4 py-2.5 hidden sm:table-cell mono text-xs text-slate-600">{% if svc.price_min is not none %}${{ "%.4f"|format(svc.price_min) }}{% if svc.price_max and svc.price_max != svc.price_min %}–${{ "%.4f"|format(svc.price_max) }}{% endif %}{% else %}—{% endif %}</td>
+        <td class="px-4 py-2.5 hidden sm:table-cell mono text-xs text-slate-600">{% if svc.price_min is not none %}${{ price_text(svc.price_min) }}{% if svc.price_max and svc.price_max != svc.price_min %}–${{ price_text(svc.price_max) }}{% endif %}{% else %}—{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -57,9 +57,9 @@
       {% if svc.price_min is not none %}
         <span class="ml-auto mono text-[12px] text-slate-700 bg-slate-50 ring-1 ring-slate-200 rounded-md px-2 py-1">
           {% if svc.price_max and svc.price_max != svc.price_min %}
-            ${{ "%.4f"|format(svc.price_min) }}–${{ "%.4f"|format(svc.price_max) }} {{ svc.currency or "USDC" }}
+            ${{ price_text(svc.price_min) }}–${{ price_text(svc.price_max) }} {{ svc.currency or "USDC" }}
           {% else %}
-            ${{ "%.4f"|format(svc.price_min) }} {{ svc.currency or "USDC" }} / call
+            ${{ price_text(svc.price_min) }} {{ svc.currency or "USDC" }} / call
           {% endif %}
         </span>
       {% endif %}

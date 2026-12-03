@@ -2316,7 +2316,7 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
     # Select s.* plus an FTS snippet when we have a query. The snippet
     # uses [[ and ]] as match markers (less likely to collide with code).
     select_cols = ["s.*"]
-    sql_parts: list[str]
+    source = " FROM services s"
     where: list[str] = []
     params: list = []
 
@@ -2334,14 +2334,8 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
         if sort == "relevance":
             select_cols.append(_search_priority_sql("services_fts", "s") + " AS search_priority")
             select_cols.append(service_rank + " AS search_rank")
-            params.extend(["{name name_zh} : (" + fts_query + ")",
-                           "{description description_zh} : (" + fts_query + ")"])
-        sql_parts = ["SELECT " + ", ".join(select_cols) + " FROM services s"]
-        sql_parts.append("JOIN services_fts f ON f.rowid = s.id")
+        source += " JOIN services_fts f ON f.rowid = s.id"
         where.append("services_fts MATCH ?")
-        params.append(fts_query)
-    else:
-        sql_parts = ["SELECT " + ", ".join(select_cols) + " FROM services s"]
 
     if category:
         where.append("s.category=?"); params.append(category)
@@ -2361,7 +2355,7 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
         where.append("s.declared LIKE ?")
         params.append('%"method": "' + str(declared_method).upper() + '"%')
     if where:
-        sql_parts.append("WHERE " + " AND ".join(where))
+        source += " WHERE " + " AND ".join(where)
     # Quality-aware ordering (P1-4):
     #   1. healthy AND has real 30-day traffic — the strongest "this thing
     #      actually works" signal we have. Bumped above bare health=ok so
@@ -2379,54 +2373,29 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
         "s.confidence DESC, "
         "COALESCE(s.payto_payers_30d, 0) DESC, "
         "COALESCE(s.tx_30d, 0) DESC, "
-        "s.updated_at DESC"
+        "s.updated_at DESC, s.id ASC"
     )
-    sql_parts.append("ORDER BY " + _search_order(
+    order = _search_order(
         sort, "s", service_default_order,
         service_rank if fts_query is not None else None,
-        "search_priority" if sort == "relevance" and fts_query is not None else None))
-    sql_parts.append("LIMIT ? OFFSET ?")
-    params.extend([limit, offset])
-    rows = conn.execute(" ".join(sql_parts), params).fetchall()
+        "search_priority" if sort == "relevance" and fts_query is not None else None)
+    page_sql = "SELECT " + ", ".join(select_cols) + source + " ORDER BY " + order + " LIMIT ? OFFSET ?"
+
+    def fetch_page(expression):
+        bindings = []
+        if expression is not None:
+            if sort == "relevance":
+                bindings.extend(["{name name_zh} : (" + expression + ")",
+                                 "{description description_zh} : (" + expression + ")"])
+            bindings.append(expression)
+        return conn.execute(page_sql, [*bindings, *params, limit, offset]).fetchall()
+
+    rows = fetch_page(fts_query)
     if not rows and q and fts_query is not None:
         relaxed = _expand_fts_query_relaxed(q)
-        if relaxed:
-            select_cols = [
-                "s.*",
-                "snippet(services_fts, -1, '[[', ']]', '…', 12) AS match_snippet",
-            ]
-            sql_parts = ["SELECT " + ", ".join(select_cols) + " FROM services s"]
-            sql_parts.append("JOIN services_fts f ON f.rowid = s.id")
-            where = ["services_fts MATCH ?"]
-            params = [relaxed]
-            if category:
-                where.append("s.category=?"); params.append(category)
-            _add_service_chain_filter(where, params, chain)
-            if region:
-                where.append("s.region=?"); params.append(region)
-            if health:
-                where.append("s.health=?"); params.append(health)
-            if min_confidence is not None:
-                where.append("s.confidence >= ?"); params.append(float(min_confidence))
-            if has_mcp:
-                where.append("s.mcp_url IS NOT NULL AND s.mcp_url != ''")
-            sql_parts.append("WHERE " + " AND ".join(where))
-            if sort == "relevance":
-                select_cols.append(_search_priority_sql("services_fts", "s") + " AS search_priority")
-                select_cols.append(service_rank + " AS search_rank")
-                params[:0] = ["{name name_zh} : (" + relaxed + ")",
-                              "{description description_zh} : (" + relaxed + ")"]
-                sql_parts[0] = "SELECT " + ", ".join(select_cols) + " FROM services s"
-            if sort == "default":
-                # Preserve the pre-sort-option fallback order exactly.
-                order = "bm25(services_fts), " + service_default_order
-            else:
-                order = _search_order(sort, "s", service_default_order, service_rank,
-                                      "search_priority" if sort == "relevance" else None)
-            sql_parts.append("ORDER BY " + order)
-            sql_parts.append("LIMIT ? OFFSET ?")
-            params.extend([limit, offset])
-            rows = conn.execute(" ".join(sql_parts), params).fetchall()
+        if relaxed and (not offset or not conn.execute(
+                "SELECT 1" + source + " LIMIT 1", [fts_query, *params]).fetchone()):
+            rows = fetch_page(relaxed)
     out: list[dict] = []
     for r in rows:
         d = row_to_dict(r)
@@ -2701,7 +2670,7 @@ def save_kpi_backfill(conn, rows: dict[str, dict], method: str) -> int:
 
 def stats(conn):
     cur = conn.cursor()
-    total = cur.execute("SELECT COUNT(*) AS n FROM services").fetchone()["n"]
+    total, last_probe_at = cur.execute("SELECT COUNT(*), MAX(health_checked) FROM services").fetchone()
     healthy = cur.execute("SELECT COUNT(*) AS n FROM services WHERE health='ok'").fetchone()["n"]
     by_chain_rows = cur.execute("SELECT chains FROM services WHERE chains IS NOT NULL").fetchall()
     chains = {}
@@ -2711,7 +2680,7 @@ def stats(conn):
                 chains[c] = chains.get(c, 0) + 1
         except Exception:
             pass
-    return {"total": total, "healthy": healthy, "by_chain": chains}
+    return {"total": total, "healthy": healthy, "by_chain": chains, "last_probe_at": last_probe_at}
 
 
 def record_crawl_start(conn, source):
@@ -3881,7 +3850,7 @@ def find_a2a_by_card_url(conn, card_url: str) -> dict | None:
 
 def a2a_stats(conn):
     cur = conn.cursor()
-    total = cur.execute("SELECT COUNT(*) AS n FROM a2a_agents").fetchone()["n"]
+    total, last_probe_at = cur.execute("SELECT COUNT(*), MAX(health_checked) FROM a2a_agents").fetchone()
     healthy = cur.execute(
         "SELECT COUNT(*) AS n FROM a2a_agents WHERE health='ok'"
     ).fetchone()["n"]
@@ -3922,7 +3891,7 @@ def a2a_stats(conn):
     _acc = {r["t"]: r["n"] for r in cur.execute(
         "SELECT " + _access_case("a2a_agents", "a2a") + " AS t, COUNT(*) AS n "
         "FROM a2a_agents GROUP BY t").fetchall()}
-    return {"total": total, "healthy": healthy, "x402_capable": x402,
+    return {"total": total, "healthy": healthy, "x402_capable": x402, "last_probe_at": last_probe_at,
             "conformant": conformant, "new_7d": new_7d,
             "access_open": _acc.get("open", 0), "access_key": _acc.get("key", 0),
             "access_x402": _acc.get("x402", 0),
@@ -4252,7 +4221,7 @@ def search_mcp(conn, q=None, health=None, x402_only=False, kind=None,
     """Search standalone MCP servers. Ranks healthy + remotely callable first.
 
     `scope` picks the sub-directory: remote (default), code or all."""
-    sort = effective_search_sort(q, sort)
+    sort = "default" if scope == "code" and sort == "stars" else effective_search_sort(q, sort)
     select_cols = ["m.*"]
     where: list[str] = []
     params: list = []
@@ -4291,7 +4260,7 @@ def search_mcp(conn, q=None, health=None, x402_only=False, kind=None,
         mcp_default_order = (
             "(m.github_stars IS NOT NULL) DESC, m.github_stars DESC, "
             "(m.package_download_count IS NOT NULL) DESC, m.package_download_count DESC, "
-            "m.updated_at DESC")
+            "m.updated_at DESC, m.id ASC")
     else:
         mcp_default_order = None
     mcp_default_order = mcp_default_order or (
@@ -4397,16 +4366,11 @@ def mcp_stats(conn):
     code-only sub-directory (never part of total/healthy/... )."""
     cur = conn.cursor()
     _remote = mcp_scope_sql("remote")
-    total = cur.execute(f"SELECT COUNT(*) AS n FROM mcp_servers WHERE {_remote}").fetchone()["n"]
+    total, last_probe_at, healthy, mean_p95 = cur.execute(
+        "SELECT COUNT(*), MAX(health_checked), COUNT(CASE WHEN health='ok' THEN 1 END), "
+        f"AVG(latency_p95_ms) FROM mcp_servers WHERE {_remote}").fetchone()
     code_only = cur.execute(
         f"SELECT COUNT(*) AS n FROM mcp_servers WHERE {mcp_scope_sql('code')}").fetchone()["n"]
-    healthy = cur.execute(
-        "SELECT COUNT(*) AS n FROM mcp_servers WHERE health='ok'"
-    ).fetchone()["n"]
-    remote = cur.execute(
-        "SELECT COUNT(*) AS n FROM mcp_servers "
-        "WHERE endpoint_url IS NOT NULL AND endpoint_url != ''"
-    ).fetchone()["n"]
     x402 = cur.execute(
         f"SELECT COUNT(*) AS n FROM mcp_servers WHERE x402_supported=1 AND {_remote}"
     ).fetchone()["n"]
@@ -4442,15 +4406,10 @@ def mcp_stats(conn):
         if r["x402_supported"] == 1:
             dom_x402.add(host)
 
-    _p = cur.execute(
-        "SELECT AVG(latency_p95_ms) AS a FROM mcp_servers "
-        "WHERE latency_p95_ms IS NOT NULL"
-    ).fetchone()
-    avg_p95 = int(_p["a"]) if _p and _p["a"] is not None else None
     _acc = {r["t"]: r["n"] for r in cur.execute(
         "SELECT " + _access_case("mcp_servers", "mcp") + " AS t, COUNT(*) AS n "
         f"FROM mcp_servers WHERE {_remote} GROUP BY t").fetchall()}
-    return {"total": total, "healthy": healthy, "remote_callable": remote,
+    return {"total": total, "healthy": healthy, "remote_callable": total, "last_probe_at": last_probe_at,
             "code_only": code_only,
             "conformant": conformant, "x402_capable": x402, "new_7d": new_7d,
             "access_open": _acc.get("open", 0), "access_key": _acc.get("key", 0),
@@ -4459,7 +4418,7 @@ def mcp_stats(conn):
             "healthy_domains": len(dom_healthy),
             "conformant_domains": len(dom_conf),
             "x402_domains": len(dom_x402),
-            "avg_p95_ms": avg_p95}
+            "avg_p95_ms": int(mean_p95) if mean_p95 is not None else None}
 
 
 def mcp_p95_latency(conn, server_id: int, days: int = 14):

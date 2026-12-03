@@ -1,0 +1,12 @@
+{
+  "name": "agent-tools-directory-ui",
+  "private": true,
+  "scripts": {
+    "build:ui": "tailwindcss -c deploy/tailwind.config.cjs -i deploy/site.css -o directory/static/site-v1.css --minify && node -e \"const fs=require('node:fs');fs.copyFileSync(require.resolve('htmx.org/dist/htmx.min.js'),'directory/static/htmx-2.0.3.min.js');for(const dep of ['htmx.org','tailwindcss']) fs.copyFileSync(require.resolve(dep+'/LICENSE'),'directory/static/'+dep+'-LICENSE')\"",
+    "test:ui": "node --test tests/ui-feedback.test.cjs"
+  },
+  "devDependencies": {
+    "htmx.org": "2.0.3",
+    "tailwindcss": "3.4.17"
+  }
+}

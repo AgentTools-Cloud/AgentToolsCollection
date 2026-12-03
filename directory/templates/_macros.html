@@ -1,3 +1,7 @@
+{% macro price_text(value) -%}
+  {{- '<0.000001' if 0 < value < 0.000001 else ('%.6f'|format(value)).rstrip('0').rstrip('.') -}}
+{%- endmacro %}
+
 {#- Unified access-model badge. Mirrors db._access_case():
      x402 = agent self-pays per call · key = a human must provision a
      credential first · open = no credentials. `auth` is the raw

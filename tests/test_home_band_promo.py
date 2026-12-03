@@ -21,6 +21,33 @@ SNAP = {
 
 
 class HomeBandTests(unittest.TestCase):
+    def test_home_without_blog_filter_and_empty_snapshot(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from fastapi.templating import Jinja2Templates
+        from directory import db, routes
+        from test_ingestion_pipeline import TemporaryDatabaseTestCase
+
+        fixture = TemporaryDatabaseTestCase()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        environment = routes.TEMPLATES.env.overlay()
+        environment.filters = {key: value for key, value in environment.filters.items() if key != 'article_date'}
+        self.enterContext(patch.object(routes, 'TEMPLATES', Jinja2Templates(env=environment)))
+        self.enterContext(patch.object(routes, '_stats_cache', {'snap': None, 'history': [], 'at': 0}))
+        self.enterContext(patch.object(routes, '_home_cache', {'payload': None, 'at': 0}))
+        self.enterContext(patch.dict(os.environ, {'AGENT_TOOLS_SEARCH_TERMS_DB': fixture.path + '.terms'}))
+        app = FastAPI()
+        app.include_router(routes.router)
+        with TestClient(app) as client:
+            self.assertEqual(client.get('/').status_code, 200)
+            with db.writer() as connection:
+                db.save_stats_snapshot(connection, stats.compute(connection))
+            response = client.get('/')
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('No hosted listings in this snapshot.', response.text)
+            self.assertIn('width:0%;', response.text)
+
     def test_band_numbers(self):
         hist = [("2026-10-30", {"x402": {"reachable": 1}, "backfill": True}),
                 ("2026-11-11", {"all": {"indexed": 990, "ready": 420}}),

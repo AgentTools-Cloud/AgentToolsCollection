@@ -255,6 +255,19 @@ class PaidVerifyTests(TemporaryDatabaseTestCase):
         self.assertEqual(caught.exception.code, "not_prepared")
         self.assertEqual(sum("PAYMENT-SIGNATURE" in h for _, h in ep.calls), 1)
 
+    def test_equivalent_decimal_amounts_dispatch_once_without_changing_authorization(self):
+        for prepared, fresh in (("000049", "49"), ("49", "000049")):
+            with self.subTest(prepared=prepared, fresh=fresh):
+                endpoint = FakeEndpoint([challenge(req={"amount": prepared}), challenge(req={"amount": fresh})])
+                quote, result = self.run_flow(endpoint)
+                self.assertEqual(result["status"], "succeeded")
+                dispatched = [headers["PAYMENT-SIGNATURE"] for _, headers in endpoint.calls if "PAYMENT-SIGNATURE" in headers]
+                self.assertEqual(len(dispatched), 1)
+                payload = json.loads(base64.b64decode(dispatched[0]))
+                self.assertEqual(payload["accepted"]["amount"], fresh)
+                self.assertEqual(quote["typed_data"]["message"]["value"], prepared)
+                self.assertEqual(payload["payload"]["authorization"], quote["typed_data"]["message"])
+
     def test_changed_quote_aborts_without_paying(self):
         for over in ({"req": {"amount": "20000"}}, {"req": {"payTo": "0x" + "44" * 20}}):
             with self.subTest(over=over):

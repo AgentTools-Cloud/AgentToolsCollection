@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% from "_macros.html" import leaderboard %}
+{% set names = {'x402':'x402 API Directory', 'mcp':'MCP Servers', 'code':'Code-only MCP servers', 'a2a':'A2A Agents'} %}
+{% set intros = {'x402':'Compare paid HTTP APIs by network, access and the latest payment checks.', 'mcp':'Find hosted MCP servers by access requirements and their latest protocol checks.', 'code':'Find repositories and packages you can install yourself. Without a hosted endpoint, these servers are not probed or graded.', 'a2a':'Find agents by their public Agent Cards, access requirements and latest checks.'} %}
+{% block title %}{{ names[directory] }} — agent-tools.cloud{% endblock %}
+{% block desc %}{{ intros[directory] }}{% endblock %}
+{% block og_title %}{{ names[directory] }} — Agent Tools{% endblock %}
+{% block twitter_title %}{{ names[directory] }} — Agent Tools{% endblock %}
+{% block content %}
+<header class="mb-5">
+  <div class="flex flex-wrap items-center justify-between gap-3"><h1 class="text-3xl font-bold">{{ names[directory] }}</h1>
+    {% if directory != 'code' %}<a class="btn-primary" href="/submit?type={{ directory }}">{{ {'mcp':'Add your server','a2a':'Add your agent','x402':'Add your API'}[directory] }}</a>{% endif %}
+  </div>
+  <p class="mt-2 text-slate-600">{{ intros[directory] }}</p>
+</header>
+{% if directory in ('mcp','code') %}{% include '_mcp_tabs.html' %}{% endif %}
+{% set placeholders = {'x402':'Weather, payments, data…','mcp':'GitHub, browser, Postgres…','code':'Postgres, browser, filesystem…','a2a':'Research, coding, travel…'} %}
+<form id="directory-filters" action="{{ path }}" method="get" role="search" aria-label="Search {{ names[directory] }}" class="space-y-3 mb-4" hx-history="false"
+      hx-get="{{ partial_path }}" hx-trigger="submit, change from:select, change from:input[type=radio], input changed delay:350ms from:input[name=q]" hx-target="#results" hx-sync="this:replace">
+  <div class="search-shell"><input type="search" name="q" value="{{ q }}" aria-label="Search {{ names[directory] }}" placeholder="{{ placeholders[directory] }}" class="flex-1 min-w-0 bg-transparent">
+    <button type="submit" class="btn-primary">Search</button></div>
+  <div class="directory-controls flex flex-wrap items-end gap-3 text-sm">
+    <label>Sort<select name="sort" aria-label="Sort results" class="pill block">
+      {% set sorts = [('default','Default'),('relevance','Relevance'),('stars','Most starred') if directory=='code' else ('quality','Quality'),('newest','Newest'),('name','Name')] %}
+      {% for value, label in sorts %}
+      <option value="{{ value }}"{% if filters.sort == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select></label>
+    {% if directory != 'code' %}
+    <label>Health<select name="health" class="pill block">{% for value,label in [('','All health'),('ok','Healthy'),('degraded','Degraded'),('down','Down'),('unknown','Unknown')] %}<option value="{{ value }}"{% if filters.health == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    {% if directory == 'x402' %}
+    <label>Category<select name="category" class="pill block">
+      <option value=""{% if not filters.category %} selected{% endif %}>All categories</option>
+      {% for cat in categories %}<option value="{{ cat.category }}"{% if filters.category == cat.category %} selected{% endif %}>{{ cat.category }} · {{ cat.count }}</option>{% endfor %}
+      {% if filters.category and filters.category not in categories|map(attribute='category') %}<option value="{{ filters.category }}" selected>{{ filters.category }} · 0</option>{% endif %}
+    </select></label>
+    <label>Network<select name="chain" class="pill block"><option value="">All networks</option>{% for chain in ['base','solana','arbitrum','polygon','ethereum'] %}<option value="{{ chain }}"{% if filters.chain == chain %} selected{% endif %}>{{ chain }}</option>{% endfor %}{% if filters.chain and filters.chain not in ['base','solana','arbitrum','polygon','ethereum'] %}<option selected>{{ filters.chain }}</option>{% endif %}</select></label>
+    {% else %}
+    <label>Access<select name="access" class="pill block">{% for value,label in [('','All access'),('open','Open'),('key','Human key'),('x402','Agent pays (x402)')] %}<option value="{{ value }}"{% if (filters.access or '') == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    {% endif %}
+    <fieldset><legend>View</legend><div class="directory-switch"><label><input type="radio" name="view" value="cards"{% if view != 'table' %} checked{% endif %}><span>Cards</span></label><label><input type="radio" name="view" value="table"{% if view == 'table' %} checked{% endif %}><span>Table</span></label></div></fieldset>
+    {% endif %}
+    {% if filters.region %}<input type="hidden" name="region" value="{{ filters.region }}">{% endif %}
+    <a class="text-blue-700 underline" href="{{ path }}">Clear filters</a>
+  </div>
+</form>
+<section id="results" aria-label="Search results">{% include '_directory_results.html' %}</section>
+<details class="mt-8 border-t border-slate-200 pt-4"><summary class="cursor-pointer font-semibold">Directory statistics and sources</summary>
+  <p class="my-3 text-sm text-slate-600">{% if directory == 'code' %}{{ stats.code_only }} code-only MCP servers. Sources include GitHub, package registries and MCP directories.{% else %}{{ stats.total }} indexed · {{ stats.healthy }} healthy at last check. <a class="text-blue-700 underline" href="/stats/{{ directory }}">Daily statistics and measurement times</a>.{% endif %} <a class="text-blue-700 underline" href="/about#sources">Sources</a></p>
+  {% if directory != 'code' and last_probe_utc %}<p class="mb-3 text-sm text-slate-600">Most recent probe in this directory: {{ last_probe_utc }}. Each listing shows its own status.</p>{% endif %}
+  {% if directory in ('mcp','a2a') %}
+  <dl class="directory-metrics">
+    {% for label, value in [('Domains',stats.domains),('Healthy domains',stats.healthy_domains),('Conformant',stats.conformant),('Conformant domains',stats.conformant_domains),('x402-capable',stats.x402_capable),('x402 domains',stats.x402_domains),('New this week',stats.new_7d)] %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}
+  </dl>
+  <p class="my-3 text-sm text-slate-600">Open: no credentials ({{ stats.access_open }}). Human key: provision a key or OAuth first ({{ stats.access_key }}). Agent pays: x402 per call ({{ stats.access_x402 }}).{% if stats.avg_p95_ms %} Mean per-server p95: {{ stats.avg_p95_ms }} ms.{% endif %}</p>
+  {% elif directory == 'x402' %}<p class="my-3 text-sm text-slate-600">{{ categories|length }} categories · {{ stats.by_chain|length }} networks.</p>{% endif %}
+  {% if directory != 'code' %}<a class="text-sm text-blue-700 underline" href="{{ {'x402':'/api/v1/stats','mcp':'/api/v1/mcp/stats','a2a':'/api/v1/a2a/stats'}[directory] }}">Directory statistics JSON</a>{% endif %}
+  {% if leaders %}{{ leaderboard(leaders, directory) }}{% endif %}
+</details>
+{% endblock %}

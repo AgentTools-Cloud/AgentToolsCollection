@@ -557,13 +557,13 @@ def execute(vid: str, user_id: int, signature: str) -> dict:
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         _finish(vid, status="failed_before_dispatch", failure_code="invalid_challenge")
         raise VerifyError("invalid_challenge", "The live payment challenge is invalid", 409) from exc
-    if (live["amount"] != req["amount"] or _addr(live["payTo"]) != _addr(req["payTo"])):
+    if int(live["amount"]) != int(req["amount"]) or _addr(live["payTo"]) != _addr(req["payTo"]):
         _finish(vid, status="failed_before_dispatch", failure_code="quote_changed")
         raise VerifyError("quote_changed", "The endpoint changed its price or recipient; nothing was paid", 409)
 
     payload = {
         "x402Version": 2,
-        "accepted": req,
+        "accepted": {**req, "amount": live["amount"]},
         "resource": {"url": row["endpoint_url"]},
         "payload": {"signature": signature, "authorization": {
             "from": row["payer"], "to": req["payTo"], "value": req["amount"],

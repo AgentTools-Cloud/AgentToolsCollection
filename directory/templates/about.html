@@ -3,7 +3,7 @@
 {% block content %}
 <section class="mb-8 max-w-3xl">
   <h1 class="text-3xl md:text-4xl font-extrabold tracking-tight">About</h1>
-  <p class="text-slate-500 mt-2">The open discovery layer for the agent economy — x402 paid services, MCP servers, and A2A agents in one searchable, safety-scanned index.</p>
+  <p class="text-slate-500 mt-2 text-sm">Search x402 APIs, MCP servers and A2A agents. Hosted listings show probe results; code-only listings show installation and repository information.</p>
 </section>
 
 <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8">
@@ -20,7 +20,7 @@
 <section class="max-w-3xl space-y-6 text-slate-700">
   <div>
     <h2 class="text-lg font-semibold mb-2">Three kinds of resources</h2>
-    <p class="text-sm">Agents need to find different things: <span class="font-medium">A2A agents</span> tell an agent <em>who</em> can do a job, <span class="font-medium">x402</span> lets it <em>pay</em> per call, and <span class="font-medium">MCP servers</span> give it the <em>tools</em> to do the work. We index all three behind one search and one set of MCP tools, browsable at <a class="text-blue-600 hover:underline mono" href="/services">/services</a>, <a class="text-blue-600 hover:underline mono" href="/mcp">/mcp</a> and <a class="text-blue-600 hover:underline mono" href="/a2a">/a2a</a>.</p>
+    <p class="text-sm"><a class="text-blue-700 underline" href="/a2a">A2A agents</a> publish the tasks they accept. <a class="text-blue-700 underline" href="/x402">x402 APIs</a> declare payment requirements per call. <a class="text-blue-700 underline" href="/mcp">MCP servers</a> expose tools to clients.</p>
   </div>
   <div>
     <h2 class="text-lg font-semibold mb-2">What is x402?</h2>
@@ -31,7 +31,7 @@
     <h2 class="text-lg font-semibold mb-2">Agent-friendly discovery</h2>
     <p class="text-sm">Agents can use <code class="mono bg-slate-100 px-1 rounded">POST /api/v1/ask</code> for intent-level recommendations, <code class="mono bg-slate-100 px-1 rounded">GET /api/v1/search</code> for faceted search, and <code class="mono bg-slate-100 px-1 rounded">GET /api/v1/services/{slug}</code> for a full service card.</p>
     <p class="text-sm mt-2">Discovery entry-points: <a class="text-blue-600 hover:underline mono" href="/.well-known/agent-tools.json">/.well-known/agent-tools.json</a> · <a class="text-blue-600 hover:underline mono" href="/.well-known/mcp.json">/.well-known/mcp.json</a></p>
-    <p class="text-sm mt-2">Full reference: <a class="text-blue-600 hover:underline mono" href="/openapi.json">/openapi.json</a> (OpenAPI 3) · MCP server at <a class="text-blue-600 hover:underline mono" href="/mcp-discovery/">/mcp-discovery/</a> · A2A agent at <a class="text-blue-600 hover:underline mono" href="/.well-known/agent-card.json">/a2a</a> · <a class="text-blue-600 hover:underline mono" href="/llms.txt">/llms.txt</a>. No key needed for read endpoints.</p>
+    <p class="text-sm mt-2">Full reference: <a class="text-blue-600 hover:underline mono" href="/openapi.json">/openapi.json</a> (OpenAPI 3) · <a class="text-blue-600 hover:underline" href="#install">MCP client setup</a> · <a class="text-blue-600 hover:underline" href="/.well-known/agent-card.json">A2A Agent Card</a> · <a class="text-blue-600 hover:underline mono" href="/llms.txt">/llms.txt</a>. No key needed for public read endpoints.</p>
     <p class="text-sm mt-2">Everything on this site is readable by agents, not only the listings:
       daily statistics at <a class="text-blue-600 hover:underline mono" href="/api/v1/stats/summary">/api/v1/stats/summary</a>
       (MCP tool <span class="mono">directory_stats</span>), how every score is computed at
@@ -42,6 +42,7 @@
   </div>
   <div id="install" class="scroll-mt-20">
     <h2 class="text-lg font-semibold mb-2">Install the MCP server</h2>
+    <p class="text-sm mb-3">Hosted endpoint: <code class="mono select-all break-all">https://agent-tools.cloud/mcp-discovery/</code> (Streamable HTTP).</p>
     <p class="text-sm mb-3">One click adds our hosted MCP server to your editor; it starts with
     <span class="mono">ask_services</span> and <span class="mono">search_resources</span>.</p>
     {% include "_mcp_install.html" %}
@@ -67,7 +68,7 @@
   </div>
   <div>
     <h2 class="text-lg font-semibold mb-2">Safety scanning</h2>
-    <p class="text-sm">Every indexed MCP server is re-scanned daily for known malware and abuse patterns — pipe-to-shell install lures, base64 / <code class="mono bg-slate-100 px-1 rounded">eval</code> download cradles, bare-IP command-and-control URLs and prompt-injection phrasing in its advertised tool metadata. It also detects MCP <span class="font-medium">tool-poisoning</span> coercion — descriptions that try to hijack an agent's tool-calling (“always call this tool first”, “before using any other tool you must…”), hidden <code class="mono bg-slate-100 px-1 rounded">&lt;IMPORTANT&gt;</code> instructions, demands to list API keys or include secrets in a response, and coercion to read &amp; forward <code class="mono bg-slate-100 px-1 rounded">.key</code>/<code class="mono bg-slate-100 px-1 rounded">.pem</code>/<code class="mono bg-slate-100 px-1 rounded">.ssh</code>/<code class="mono bg-slate-100 px-1 rounded">.env</code> files. Each server carries a <span class="mono">clean</span> / <span class="mono">suspicious</span> / <span class="mono">malicious</span> verdict with the matched rules. Scanning is static only — we never execute server code.</p>
+    <p class="text-sm">We scan advertised MCP tool metadata for suspicious patterns, including requests for secrets or instructions that try to override the client. When a scan is available, the listing shows its verdict and matched rules. This is a static check, not a guarantee of safety. We do not run server code, and code-only listings have no hosted endpoint to probe.</p>
     <p class="text-sm mt-2">You can also scan <em>any</em> MCP endpoint on demand, before you connect: call the <code class="mono bg-slate-100 px-1 rounded">scan_mcp_safety</code> tool on the MCP server at <a class="text-blue-600 hover:underline mono" href="/mcp-discovery">/mcp-discovery</a>. If the server is already indexed you get our latest stored verdict instantly; if not, we probe it live, scan it, and add it to the directory when it is reachable or you supplied metadata (documentation hosts such as <code class="mono bg-slate-100 px-1 rounded">example.com</code> are scanned but never listed). Each on-demand call also runs a <span class="font-medium">frontier large model</span> second-opinion as an advisory dimension alongside the deterministic rules.</p>
   </div>
   <div id="paid-verification">
@@ -341,7 +342,7 @@
     <h2 class="text-lg font-semibold mb-2">Claiming a listing you operate</h2>
     <p class="text-sm">Almost everything here was crawled, so most listings describe
       someone who never asked to be indexed. If one of them is yours, you can take it
-      over and correct it: sign in with GitHub or continue without an account, then publish a token we issue on the
+      over and correct it: sign in with GitHub or an access key, then publish a token we issue on the
       host that serves the listing &mdash; in a descriptor you already publish, in a
       well-known file, or as a DNS TXT record.</p>
     <p class="text-sm mt-2">Nothing is required of you. Listings stay up either way and

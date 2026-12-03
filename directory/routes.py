@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPBearer
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, HttpUrl, SecretStr
@@ -52,9 +52,23 @@ TEMPLATES.env.globals["may_edit_listing"] = _may_edit_listing
 TEMPLATES.env.globals["url_host"] = lambda u: db._host_and_path(u or "")[0]
 TEMPLATES.env.filters["ymd"] = lambda ts: (
     time.strftime("%Y-%m-%d", time.gmtime(int(ts))) if ts else "")
+TEMPLATES.env.filters["utc_minute"] = lambda ts: time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))
 TEMPLATES.env.globals["now_ts"] = time.time
 
 router = APIRouter()
+
+
+@router.get("/assets/site-v1.css", include_in_schema=False)
+def directory_stylesheet():
+    return FileResponse(BASE_DIR / "static" / "site-v1.css", media_type="text/css",
+                        headers={"Cache-Control": "public, max-age=3600"})
+
+
+@router.get("/assets/htmx-2.0.3.min.js", include_in_schema=False)
+def directory_htmx():
+    return FileResponse(BASE_DIR / "static" / "htmx-2.0.3.min.js", media_type="application/javascript",
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
 
 LEGACY_MCP_SLUG_REDIRECTS = {
     "lordevo-agent-shop": "lordevo-shop-x402-website-checks-shop-lordevo-com",
@@ -100,6 +114,14 @@ SUBMIT_RATE_LIMIT_PER_DAY = limits.env_int("AGENT_TOOLS_SUBMIT_RATE_LIMIT_PER_DA
 # Ranked search cannot satisfy its ORDER BY from an index, so a deep offset
 # forces a proportionally larger sort. Cap it; bulk readers use /api/v1/export.
 MAX_SEARCH_OFFSET = limits.env_int("AGENT_TOOLS_MAX_SEARCH_OFFSET", 1000)
+DIRECTORY_PAGE_SIZE = 60
+DIRECTORY_MAX_PAGE = MAX_SEARCH_OFFSET // DIRECTORY_PAGE_SIZE + 1
+DIRECTORY_VIEWS = {
+    "x402": ("/x402", "/_partials/services", "_service_grid.html", "services"),
+    "mcp": ("/mcp", "/_partials/mcp", "_mcp_grid.html", "servers"),
+    "code": ("/mcp/code", "/_partials/mcp-code", "_mcp_code_grid.html", "servers"),
+    "a2a": ("/a2a", "/_partials/a2a", "_a2a_grid.html", "agents"),
+}
 
 
 def _enforce_ask_limit(request: Request, use_llm: bool) -> None:
@@ -211,6 +233,75 @@ def home(request: Request):
                                **_home_payload()})
 
 
+def _directory_page(request, kind, page, **filters):
+    path, partial_path, grid, items_key = DIRECTORY_VIEWS[kind]
+    fragment = request.url.path == partial_path
+    legacy_paid = filters.pop("x402", None)
+    if legacy_paid and legacy_paid.strip().lower() in {"1", "true", "on", "yes"} and "access" not in request.query_params:
+        filters["access"] = "x402"
+    legacy_code_quality = kind == "code" and filters.get("sort") == "quality"
+    if legacy_code_quality:
+        filters["sort"] = "default"
+    query = {name: value for name, value in filters.items() if value and
+             not (name == "sort" and value == "default") and not (name == "view" and value == "cards")}
+    if request.query_params.get("ref"):
+        query["ref"] = request.query_params["ref"]
+
+    def page_url(number):
+        params = {**query, **({"page": number} if number > 1 else {})}
+        return path + ("?" + urlencode(params) if params else "")
+
+    headers = {"Vary": "HX-Request", "Cache-Control": "no-store"}
+    if ((fragment and request.headers.get("HX-Request") != "true") or
+            (not fragment and (legacy_paid is not None or legacy_code_quality))):
+        return RedirectResponse(page_url(page), status_code=302, headers=headers)
+    offset = (page - 1) * DIRECTORY_PAGE_SIZE
+    options = {name: value for name, value in filters.items() if name != "view"}
+    options.update(limit=DIRECTORY_PAGE_SIZE + 1, offset=offset)
+    context = {}
+    with closing(_conn()) as conn:
+        if kind == "x402":
+            rows = db.search(conn, **options)
+            if not fragment:
+                context.update(categories=db.list_categories(conn), stats=db.stats(conn))
+        elif kind == "code":
+            rows = db.search_mcp(conn, scope="code", **options)
+            if not fragment:
+                context["stats"] = _list_mcp_stats(conn)
+        else:
+            search = db.search_mcp if kind == "mcp" else db.search_a2a
+            rows = search(conn, **options)
+            if not fragment:
+                context["stats"] = _list_mcp_stats(conn) if kind == "mcp" else db.a2a_stats(conn)
+        more = len(rows) > DIRECTORY_PAGE_SIZE
+        visible = rows[:DIRECTORY_PAGE_SIZE]
+        if kind == "code":
+            visible = [_code_view(row) for row in visible]
+        else:
+            visible = db.attach_ratings(kind, visible)
+            context["exact_name_groups"] = directory_resources.exact_name_groups(
+                conn, filters.get("q"), (item.get("name") for item in visible))
+            if not fragment:
+                context["leaders"] = db.top_rated(conn, kind, 20)
+    if not fragment and page == 1 and not query.get("ref"):
+        search_terms.record("mcp" if kind == "code" else kind, filters.get("q"), len(visible), "web",
+                            search_terms.request_client(request))
+    context.update(directory=kind, path=path, partial_path=partial_path, grid=grid, filters=filters,
+                   active="code" if kind == "code" else "remote", q=filters.get("q") or "", view=filters.get("view"),
+                   page=page, first=offset + 1 if visible else 0, last=offset + len(visible),
+                   previous_url=page_url(page - 1) if page > 1 else None,
+                   next_url=page_url(page + 1) if more and page < DIRECTORY_MAX_PAGE else None,
+                   refine=more and page == DIRECTORY_MAX_PAGE)
+    context[items_key] = visible
+    last_probe = context.get("stats", {}).get("last_probe_at")
+    context["last_probe_utc"] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(last_probe)) if last_probe else None
+    if fragment:
+        headers["HX-Push-Url"] = page_url(page)
+    return TEMPLATES.TemplateResponse(request, "_directory_results.html" if fragment else "directory_list.html",
+                                      context, headers=headers if fragment else None)
+
+
+@router.get("/_partials/services", response_class=HTMLResponse, include_in_schema=False)
 @router.get("/x402", response_class=HTMLResponse, include_in_schema=False)
 def x402_page(
     request: Request,
@@ -221,27 +312,10 @@ def x402_page(
     health: str | None = Query(default=None),
     sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
     view: str | None = Query(default=None),
+    page: int = Query(1, ge=1, le=DIRECTORY_MAX_PAGE),
 ):
-    with _conn() as c:
-        services = db.attach_ratings("x402", db.search(
-            c, q=q, category=category, chain=chain,
-            region=region, health=health, sort=sort, limit=60))
-        exact_name_groups = directory_resources.exact_name_groups(
-            c, q, (item.get("name") for item in services))
-        cats = db.list_categories(c)
-        s = db.stats(c)
-        leaders = db.top_rated(c, "x402", 20)
-    if not request.query_params.get("ref"):  # our own links (topic pages) are not demand
-        search_terms.record("x402", q, len(services), "web", search_terms.request_client(request))
-    return TEMPLATES.TemplateResponse(request, "index.html", {
-            "request": request, "services": services, "categories": cats,
-            "stats": s, "q": q or "", "active_category": category,
-            "active_chain": chain, "active_region": region, "active_health": health,
-            "active_sort": sort,
-            "leaders": leaders, "view": view,
-            "exact_name_groups": exact_name_groups,
-        },
-    )
+    return _directory_page(request, "x402", page, q=q, category=category, chain=chain, region=region,
+                           health=health, sort=sort, view=view)
 
 
 def _retired_response(request: Request, kind: str, slug: str):
@@ -801,6 +875,7 @@ def privacy_page(request: Request):
     return TEMPLATES.TemplateResponse(request, "privacy.html", {"request": request})
 
 
+@router.get("/_partials/mcp", response_class=HTMLResponse, include_in_schema=False)
 @router.get("/mcp", response_class=HTMLResponse, include_in_schema=False)
 def mcp_page(
     request: Request,
@@ -810,25 +885,9 @@ def mcp_page(
     access: str | None = Query(default=None),
     sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
     view: str | None = Query(default=None),
+    page: int = Query(1, ge=1, le=DIRECTORY_MAX_PAGE),
 ):
-    with _conn() as c:
-        servers = db.attach_ratings("mcp", db.search_mcp(
-            c, q=q, health=health, x402_only=bool(x402),
-            access=access, sort=sort, limit=60))
-        exact_name_groups = directory_resources.exact_name_groups(
-            c, q, (item.get("name") for item in servers))
-        s = _list_mcp_stats(c)
-        leaders = db.top_rated(c, "mcp", 20)
-    if not request.query_params.get("ref"):  # our own links (topic pages) are not demand
-        search_terms.record("mcp", q, len(servers), "web", search_terms.request_client(request))
-    return TEMPLATES.TemplateResponse(request, "mcp.html", {
-            "request": request, "servers": servers, "stats": s, "q": q or "",
-            "active_health": health, "active_x402": bool(x402),
-            "active_access": access, "active_sort": sort,
-            "leaders": leaders, "view": view,
-            "exact_name_groups": exact_name_groups, "active": "remote",
-        },
-    )
+    return _directory_page(request, "mcp", page, q=q, health=health, x402=x402, access=access, sort=sort, view=view)
 
 
 @router.get("/mcp/servers/{slug}", response_class=HTMLResponse, include_in_schema=False)
@@ -901,36 +960,15 @@ def _code_indexable(m: dict) -> bool:
     return bool(m.get("description")) and (m.get("github_stars") or 0) >= CODE_INDEX_MIN_STARS
 
 
-def _code_search(q, sort, limit=60):
-    with _conn() as c:
-        rows = db.search_mcp(c, q=q, sort=sort, limit=limit, scope="code")
-        s = _list_mcp_stats(c)
-    return [_code_view(r) for r in rows], s
-
-
+@router.get("/_partials/mcp-code", response_class=HTMLResponse, include_in_schema=False)
 @router.get("/mcp/code", response_class=HTMLResponse, include_in_schema=False)
 def mcp_code_page(
     request: Request,
     q: str | None = Query(default=None),
-    sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
+    sort: str = Query(default="default", pattern="^(default|relevance|quality|newest|name|stars)$"),
+    page: int = Query(1, ge=1, le=DIRECTORY_MAX_PAGE),
 ):
-    servers, s = _code_search(q, sort)
-    if not request.query_params.get("ref"):
-        search_terms.record("mcp", q, len(servers), "web", search_terms.request_client(request))
-    return TEMPLATES.TemplateResponse(request, "mcp_code.html", {
-        "request": request, "servers": servers, "stats": s, "q": q or "",
-        "active_sort": sort, "active": "code"})
-
-
-@router.get("/_partials/mcp-code", response_class=HTMLResponse, include_in_schema=False)
-def mcp_code_partial(
-    request: Request,
-    q: str | None = Query(default=None),
-    sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
-):
-    servers, _s = _code_search(q, sort)
-    return TEMPLATES.TemplateResponse(request, "_mcp_code_grid.html", {
-        "request": request, "servers": servers})
+    return _directory_page(request, "code", page, q=q, sort=sort)
 
 
 @router.get("/mcp/code/{slug}", response_class=HTMLResponse, include_in_schema=False)
@@ -950,27 +988,7 @@ def mcp_code_detail(request: Request, slug: str):
         headers=_owned_detail_headers(m))
 
 
-@router.get("/_partials/mcp", response_class=HTMLResponse, include_in_schema=False)
-def mcp_partial(
-    request: Request,
-    q: str | None = Query(default=None),
-    health: str | None = Query(default=None),
-    x402: str | None = Query(default=None),
-    access: str | None = Query(default=None),
-    sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
-    view: str | None = Query(default=None),
-):
-    with _conn() as c:
-        servers = db.attach_ratings("mcp", db.search_mcp(
-            c, q=q, health=health, x402_only=bool(x402), access=access, sort=sort, limit=60))
-        exact_name_groups = directory_resources.exact_name_groups(
-            c, q, (item.get("name") for item in servers))
-    return TEMPLATES.TemplateResponse(request, "_mcp_grid.html", {
-        "request": request, "servers": servers, "view": view,
-        "exact_name_groups": exact_name_groups,
-    })
-
-
+@router.get("/_partials/a2a", response_class=HTMLResponse, include_in_schema=False)
 @router.get("/a2a", response_class=HTMLResponse, include_in_schema=False)
 def a2a_page(
     request: Request,
@@ -980,25 +998,9 @@ def a2a_page(
     access: str | None = Query(default=None),
     sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
     view: str | None = Query(default=None),
+    page: int = Query(1, ge=1, le=DIRECTORY_MAX_PAGE),
 ):
-    with _conn() as c:
-        agents = db.attach_ratings("a2a", db.search_a2a(
-            c, q=q, health=health, x402_only=bool(x402),
-            access=access, sort=sort, limit=60))
-        exact_name_groups = directory_resources.exact_name_groups(
-            c, q, (item.get("name") for item in agents))
-        s = db.a2a_stats(c)
-        leaders = db.top_rated(c, "a2a", 20)
-    if not request.query_params.get("ref"):  # our own links (topic pages) are not demand
-        search_terms.record("a2a", q, len(agents), "web", search_terms.request_client(request))
-    return TEMPLATES.TemplateResponse(request, "a2a.html", {
-            "request": request, "agents": agents, "stats": s, "q": q or "",
-            "active_health": health, "active_x402": bool(x402),
-            "active_access": access, "active_sort": sort,
-            "leaders": leaders, "view": view,
-            "exact_name_groups": exact_name_groups,
-        },
-    )
+    return _directory_page(request, "a2a", page, q=q, health=health, x402=x402, access=access, sort=sort, view=view)
 
 
 @router.get("/a2a/agents/{slug}", response_class=HTMLResponse, include_in_schema=False)
@@ -1018,50 +1020,6 @@ def a2a_detail(request: Request, slug: str):
         "changes": _listing_changes("a2a", a["id"]),
         "noindex": _detail_noindex("a2a", a["id"]), "meta_desc": directory_measured.meta_description("a2a", a)},
         headers=_owned_detail_headers(a))
-
-
-@router.get("/_partials/a2a", response_class=HTMLResponse, include_in_schema=False)
-def a2a_partial(
-    request: Request,
-    q: str | None = Query(default=None),
-    health: str | None = Query(default=None),
-    x402: str | None = Query(default=None),
-    access: str | None = Query(default=None),
-    sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
-    view: str | None = Query(default=None),
-):
-    with _conn() as c:
-        agents = db.attach_ratings("a2a", db.search_a2a(
-            c, q=q, health=health, x402_only=bool(x402), access=access, sort=sort, limit=60))
-        exact_name_groups = directory_resources.exact_name_groups(
-            c, q, (item.get("name") for item in agents))
-    return TEMPLATES.TemplateResponse(request, "_a2a_grid.html", {
-        "request": request, "agents": agents, "view": view,
-        "exact_name_groups": exact_name_groups,
-    })
-
-
-@router.get("/_partials/services", response_class=HTMLResponse, include_in_schema=False)
-def services_partial(
-    request: Request,
-    view: str | None = Query(default=None),
-    q: str | None = Query(default=None),
-    category: str | None = Query(default=None),
-    chain: str | None = Query(default=None),
-    region: str | None = Query(default=None),
-    health: str | None = Query(default=None),
-    sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN),
-):
-    with _conn() as c:
-        services = db.attach_ratings("x402", db.search(
-            c, q=q, category=category, chain=chain,
-            region=region, health=health, sort=sort, limit=60))
-        exact_name_groups = directory_resources.exact_name_groups(
-            c, q, (item.get("name") for item in services))
-    return TEMPLATES.TemplateResponse(request, "_service_grid.html", {
-        "request": request, "services": services, "view": view,
-        "exact_name_groups": exact_name_groups,
-    })
 
 
 @router.get("/api/v1/search", tags=["directory"])

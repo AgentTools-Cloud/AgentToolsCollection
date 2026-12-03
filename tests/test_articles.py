@@ -910,14 +910,6 @@ class ArticleRouteTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
 
-        def lookup(request):
-            session = auth.unsign(request.cookies.get(auth.SESSION_COOKIE))
-            user_id = session.get("uid") if session else None
-            return {"id": user_id, "status": "active"} if user_id in (7, 8) else None
-
-        self.lookup = patch.object(auth, "current_user", side_effect=lookup)
-        self.lookup.start()
-        self.addCleanup(self.lookup.stop)
         app = FastAPI()
         app.include_router(create_article_router(self.store))
         self.client = TestClient(app)
@@ -1609,7 +1601,8 @@ class ArticleRouteTests(unittest.TestCase):
 
     def test_only_signed_active_editors_can_write_and_preview(self):
         payload = {"slug": "connection-checklist", "snapshot": self.snapshot}
-        for headers, status in (({}, 401), (self.headers(8), 403), (self.headers(9), 401),
+        for headers, status in (({}, 401), (self.headers(8), 403), (self.headers(9), 403),
+                                (self.headers(10), 401),
                                 ({"cookie": "atc_session=forged"}, 401),
                                 (self.headers(origin="https://untrusted.test"), 403)):
             with self.subTest(status=status):
@@ -1687,10 +1680,18 @@ class ArticleRouteTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 404)
         self.assertEqual(self.store.list_for_edit()["total"], 0)
 
+    def test_signin_returns_to_requested_author_list_page(self):
+        self.enable_sponsored()
+        for path in ('/account/articles', '/account/article-orders'):
+            with self.subTest(path=path):
+                result = self.client.get(path + '?page=2&unused=discard', follow_redirects=False)
+                self.assertEqual(result.status_code, 302)
+                self.assertEqual(httpx.URL(result.headers['location']).params['next'], path + '?page=2')
+
     def test_logged_in_author_work_area_is_separate_from_review_management(self):
         anonymous = self.client.get("/account/articles/new", follow_redirects=False)
         self.assertEqual(anonymous.status_code, 302)
-        self.assertTrue(anonymous.headers["location"].startswith("/auth/github/login?next="))
+        self.assertEqual(anonymous.headers["location"], "/auth/signin?next=%2Faccount%2Farticles%2Fnew")
         response = self.client.get("/account/articles/new", headers=self.headers(8))
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn('data-author-mode="true"', response.text)

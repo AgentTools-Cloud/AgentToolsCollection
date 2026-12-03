@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+main, main .grid > *, main .svc-card, main .stat-card, main dd { min-width: 0; }
+main .search-shell input { min-width: 0; }
+main .text-slate-400, footer .text-slate-400 { color: #526174; }
+main .bg-slate-900 .text-slate-400 { color: #cbd5e1; }
+.directory-controls label, .directory-controls fieldset { min-width: 0; max-width: 100%; }
+.directory-controls select { display: block; max-width: 100%; min-height: 40px; margin-top: 2px; }
+.directory-switch { display: inline-flex; padding: 2px; border: 1px solid #cbd5e1; border-radius: 8px; }
+.directory-switch label { position: relative; cursor: pointer; }
+.directory-switch input { position: absolute; opacity: 0; }
+.directory-switch span { display: block; padding: 7px 12px; border-radius: 6px; }
+.directory-switch input:checked + span { color: white; background: #1e293b; }
+.directory-switch input:focus-visible + span { outline: 2px solid #2563eb; outline-offset: 2px; }
+.directory-metrics { display: flex; flex-wrap: wrap; gap: 12px 24px; font-size: 14px; }
+.directory-metrics dt { color: #475569; }
+.directory-metrics dd { font-variant-numeric: tabular-nums; font-weight: 600; }
+.article-page .article-table-scroll { position: relative; width: 100%; min-width: 0; contain: inline-size; }
+.article-page .article-status.awaiting_confirmation { color: #435363; }
+@media (max-width: 640px) {
+  main .st-toggle { flex-wrap: wrap; max-width: 100%; }
+  main .st-table, main .svc-card table:not(.st-table) { display: block; max-width: 100%; overflow-x: auto; }
+  main pre { min-width: 0; }
+  .submit-panel .flex { flex-wrap: wrap; }
+}

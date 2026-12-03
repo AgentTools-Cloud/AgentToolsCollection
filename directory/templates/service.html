@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text %}
 {% block title %}{{ svc.name_zh or svc.name }} — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (svc.description_zh or svc.description or svc.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}<script type="application/ld+json">{{ {
@@ -23,6 +23,7 @@
       <div class="text-slate-500 text-sm mt-1">{{ svc.name }}</div>
     {% endif %}
     <a href="{{ svc.url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all mt-2 inline-block">{{ svc.url }}</a>
+    {% if svc.health_checked %}<p class="mt-1 text-xs text-slate-600">Endpoint last checked {{ svc.health_checked|utc_minute }}.</p>{% endif %}
     <div class="mt-3 hidden" data-edit-host="{{ url_host(svc.url) }}" data-edit-kind="x402" data-edit-slug="{{ svc.slug }}">
       <a data-edit-link
          class="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-sm hover:border-slate-400">Edit this listing</a>
@@ -72,9 +73,9 @@
     <div class="font-semibold mono">
       {% if svc.price_min is not none %}
         {% if svc.price_max and svc.price_max != svc.price_min %}
-          ${{ "%.4f"|format(svc.price_min) }}–${{ "%.4f"|format(svc.price_max) }} {{ svc.currency or "USDC" }}
+          ${{ price_text(svc.price_min) }}–${{ price_text(svc.price_max) }} {{ svc.currency or "USDC" }}
         {% else %}
-          ${{ "%.4f"|format(svc.price_min) }} {{ svc.currency or "USDC" }} / call
+          ${{ price_text(svc.price_min) }} {{ svc.currency or "USDC" }} / call
         {% endif %}
       {% else %}—{% endif %}
     </div>
@@ -103,12 +104,19 @@
   </p>
   <button type="button" id="pv-start" data-slug="{{ svc.slug }}"
           class="rounded bg-slate-900 text-white px-3 py-1.5 text-sm">Verify with my wallet</button>
-  <div id="pv-status" class="text-sm text-slate-700 mt-3 whitespace-pre-line"></div>
+    <div id="pv-status" role="status" class="text-sm text-slate-700 mt-3 whitespace-pre-line"></div>
   <script>
   (function () {
     var btn = document.getElementById('pv-start');
     var out = document.getElementById('pv-status');
     function say(t) { out.textContent = t; }
+    function atomicDigits(value) {
+      if (typeof value !== 'string' && !Number.isSafeInteger(value)) return '';
+      var digits = String(value);
+      if (/[^0-9]/.test(digits)) return '';
+      digits = digits.replace(/^0+/, '');
+      return digits.length <= 7 && Number(digits) <= 1000000 ? digits : '';
+    }
     async function call(url, body) {
       var r = await fetch(url, {method: 'POST', credentials: 'same-origin',
         headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
@@ -125,7 +133,16 @@
         var payer = accounts[0];
         say('Fetching the live price…');
         var q = await call('/api/v1/services/' + encodeURIComponent(btn.dataset.slug) + '/paid-verifications', {payer: payer});
-        if (!confirm('Pay $' + q.amount_usd.toFixed(4) + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint?')) { say('Cancelled. Nothing was paid.'); return; }
+        var atomic = atomicDigits(q.amount_atomic);
+        var message = q.typed_data && q.typed_data.message;
+        if (!atomic || !message || atomicDigits(message.value) !== atomic ||
+          !message.to || !q.pay_to || String(message.to).toLowerCase() !== String(q.pay_to).toLowerCase()) {
+          throw new Error('The quote does not match the wallet authorization. Nothing was signed.');
+        }
+        var digits = atomic.padStart(7, '0');
+        var fraction = digits.slice(-6).replace(/0+$/, '');
+        var amount = digits.slice(0, -6) + (fraction ? '.' + fraction : '');
+        if (!confirm('Pay ' + amount + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint?')) { say('Cancelled. Nothing was paid.'); return; }
         say('Waiting for your wallet signature…');
         var sig = await window.ethereum.request({method: 'eth_signTypedData_v4', params: [payer, JSON.stringify(q.typed_data)]});
         say('Calling the endpoint once with your payment…');
@@ -209,7 +226,7 @@
         <code class="text-sm mono break-all text-slate-800">{{ r.url }}</code>
         {% if r.price_usd is defined and r.price_usd is not none %}
         <span class="ml-auto shrink-0 mono text-xs text-slate-700 bg-slate-50 ring-1 ring-slate-200 rounded-md px-2 py-0.5">
-          {% if r.price_max_usd is defined and r.price_max_usd %}${{ "%.4f"|format(r.price_usd) }}–${{ "%.4f"|format(r.price_max_usd) }}{% else %}${{ "%.4f"|format(r.price_usd) }}{% endif %} / call
+          {% if r.price_max_usd is defined and r.price_max_usd %}${{ price_text(r.price_usd) }}–${{ price_text(r.price_max_usd) }}{% else %}${{ price_text(r.price_usd) }}{% endif %} / call
         </span>
         {% endif %}
       </div>

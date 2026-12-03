@@ -223,7 +223,7 @@ class WebSigninTests(TemporaryDatabaseTestCase):
             "Svc", "the MCP Registry", SITE + "/mcp/servers/svc",
             SITE + "/email/claim-invitations/unsubscribe#t")
         for body in (text, markup):
-            self.assertIn("Sign in with GitHub or continue without an account", body)
+            self.assertIn("Sign in with GitHub or an access key", body)
         subject, text, markup = mailer.email_confirmation_message(
             SITE + "/account/email/confirm#tok", "agent-<b>")
         self.assertEqual(subject, "Confirm your email for Agent Tools")

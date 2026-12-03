@@ -34,16 +34,14 @@
   <div>
     <div class="hm-kicker flex items-center gap-2">
       <span class="inline-block w-2 h-2 rounded-full bg-emerald-500" aria-hidden="true"></span>
-      Open index · probed daily
+      Open directory
     </div>
     <h1 class="text-4xl md:text-[52px] font-extrabold tracking-tight leading-[1.05] mt-4 text-slate-900">
-      The discovery layer for the agent economy
+      Find MCP servers, x402 APIs, and A2A agents
     </h1>
     <p class="text-slate-600 mt-5 text-lg leading-relaxed max-w-xl">
-      One open, agent-readable directory of <span class="font-semibold text-slate-900">x402 paid APIs</span>,
-      <span class="font-semibold text-slate-900">MCP servers</span> and
-      <span class="font-semibold text-slate-900">A2A agents</span> — each one probed, graded and safety-scanned
-      before an agent calls it.
+      Compare the latest checks for hosted endpoints, or browse
+      <a href="/mcp/code" class="text-blue-700 underline">MCP servers you can install yourself</a>.
     </p>
 
     <form id="hm-search" action="/mcp" method="get" class="mt-8 max-w-2xl" role="search">
@@ -88,27 +86,29 @@
     </div>
     {% if k %}
     {% set rows = [
-        ('Indexed', k.all.indexed, 'every listing any source shows us'),
+      ('Indexed', k.all.indexed, 'hosted listings in the directory'),
         ('Reachable', k.all.reachable, 'answered the last probe'),
         ('Protocol verified', k.all.verified, '402 challenge · MCP handshake · A2A JSON-RPC'),
         ('Ready to call', k.all.ready, 'readiness grade A or B')] %}
     <ol class="mt-5 space-y-4">
       {% for label, n, hint in rows %}
+      {% set share = (100 * n / k.all.indexed)|round(1) if k.all.indexed else none %}
       <li>
         <div class="flex items-baseline justify-between gap-3">
           <span class="text-sm text-slate-700">{{ label }}</span>
           <span class="text-xl font-bold text-slate-900 tnum">{{ n|num }}</span>
         </div>
-        <div class="hm-track mt-1.5"><div class="hm-bar" style="width:{{ [100 * n / k.all.indexed, 1]|max|round(1) }}%;{% if loop.first %}background:#94a3b8{% endif %}"></div></div>
-        <div class="text-[11px] text-slate-400 mt-1">{% if not loop.first %}{{ (100 * n / k.all.indexed)|round(1) }}% · {% endif %}{{ hint }}</div>
+        <div class="hm-track mt-1.5"><div class="hm-bar" style="width:{{ share or 0 }}%;{% if loop.first %}background:#94a3b8{% endif %}"></div></div>
+        <div class="text-[11px] text-slate-400 mt-1">{% if not loop.first and share is not none %}{{ share }}% · {% endif %}{{ hint }}</div>
       </li>
       {% endfor %}
     </ol>
+    {% if not k.all.indexed %}<p class="mt-3 text-sm text-slate-600">No hosted listings in this snapshot.</p>{% endif %}
     {% if k.mcp.code_only %}
-    <p class="text-[11px] text-slate-500 mt-5">Plus <a href="/mcp/code" class="text-blue-600 hover:underline">{{ k.mcp.code_only|num }} code-only MCP servers</a> you install and run yourself (not probed, not counted above).</p>
+    <p class="text-[11px] text-slate-500 mt-5">Plus <a href="/mcp/code" class="text-blue-700 underline">{{ k.mcp.code_only|num }} code-only MCP servers</a> you install and run yourself (not probed, not counted above).</p>
     {% endif %}
     {% if sources %}
-    <p class="text-[11px] text-slate-500 mt-3">Merged from {{ sources.count }} public directories and registries plus our own crawling, de-duplicated; no single source covers more than {{ sources.max_share }}% of its category. Every listing is probed daily.</p>
+    <p class="text-[11px] text-slate-500 mt-3">Merged from {{ sources.count }} public directories and registries plus our own crawling, de-duplicated; no single source covers more than {{ sources.max_share }}% of its category. The daily probe covers hosted endpoints.</p>
     <ul class="flex flex-wrap gap-1.5 mt-2" aria-label="Largest sources">
       {% for t in sources.top %}
       <li><a href="{{ t.url }}" rel="noopener nofollow" class="inline-flex items-baseline gap-1 rounded-full border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:border-slate-400 hover:text-slate-900">{{ t.name }} <span class="text-slate-500 tnum">{{ t.short }}<span class="sr-only"> listings</span></span></a></li>
@@ -249,7 +249,7 @@
   <div class="grid grid-cols-1 md:grid-cols-3 gap-5 mt-6">
     {% for article in latest_articles %}
     <article class="svc-card p-6 flex flex-col">
-      <div class="text-xs text-slate-500">{{ article.author }} · {{ article.published_at | article_date }}</div>
+      <div class="text-xs text-slate-500">{{ article.author }} · {{ article.published_at|ymd }}</div>
       <h3 class="text-base font-semibold mt-2 leading-snug"><a href="/articles/{{ article.slug }}" class="hover:text-blue-600 break-words">{{ article.title }}</a></h3>
       <p class="text-sm text-slate-600 mt-2 leading-relaxed break-words line-clamp-3">{{ article.summary }}</p>
     </article>
@@ -262,7 +262,7 @@
 <section class="mt-16 rounded-2xl bg-slate-900 text-slate-200 p-6 md:p-10 grid lg:grid-cols-2 gap-8 items-center" aria-labelledby="hm-agents">
   <div>
     <div class="hm-kicker !text-slate-400">For agents</div>
-    <h2 id="hm-agents" class="text-2xl font-bold tracking-tight mt-2 text-white">Every page has a machine-readable twin</h2>
+    <h2 id="hm-agents" class="text-2xl font-bold tracking-tight mt-2 text-white">Read directory data with an API or MCP client</h2>
     <p class="text-sm text-slate-300 mt-3 leading-relaxed max-w-lg">
       Search by intent, ask for ranked recommendations, or pull a single card as JSON — no scraping, no key.
       Connect our MCP server or A2A agent directly, and run <span class="mono text-slate-100">scan_mcp_safety</span>
@@ -270,19 +270,19 @@
     </p>
     <div class="flex flex-wrap gap-3 mt-5 text-sm">
       <a href="/openapi.json" class="inline-flex items-center rounded-lg bg-white text-slate-900 font-semibold px-4 py-2 hover:bg-slate-100">OpenAPI spec</a>
-      <a href="/mcp-discovery/" class="inline-flex items-center rounded-lg border border-slate-600 px-4 py-2 hover:border-slate-400">MCP endpoint</a>
+      <a href="/about#install" class="inline-flex items-center rounded-lg border border-slate-600 px-4 py-2 hover:border-slate-400">Connect an MCP client</a>
     </div>
     <div class="mt-5">
       {% with dark=true %}{% include "_mcp_install.html" %}{% endwith %}
     </div>
   </div>
-  <pre class="mono text-[12.5px] leading-6 bg-slate-950/60 border border-slate-800 rounded-xl p-5 overflow-x-auto"><span class="text-slate-500"># search MCP servers by intent</span>
+  <pre tabindex="0" role="region" aria-label="Directory API examples" class="mono text-[12.5px] leading-6 bg-slate-950/60 border border-slate-800 rounded-xl p-5 overflow-x-auto"><span class="text-slate-300"># search MCP servers by intent</span>
 <span class="text-emerald-400">GET</span>  /api/v1/mcp/search?q=postgres
-<span class="text-slate-500"># paid weather APIs that settle on Base</span>
+<span class="text-slate-300"># paid weather APIs that settle on Base</span>
 <span class="text-emerald-400">GET</span>  /api/v1/search?q=weather&amp;chain=base
-<span class="text-slate-500"># ranked recommendation for a task</span>
+<span class="text-slate-300"># ranked recommendation for a task</span>
 <span class="text-sky-400">POST</span> /api/v1/ask
-<span class="text-slate-500"># discovery for crawlers and agents</span>
+<span class="text-slate-300"># discovery for crawlers and agents</span>
 <span class="text-emerald-400">GET</span>  /.well-known/agent-tools.json
 <span class="text-emerald-400">GET</span>  /stats.json</pre>
 </section>
@@ -292,9 +292,9 @@
   <span class="font-semibold text-slate-700">Where the listings come from.</span>
   The official MCP Registry, Smithery, x402scan, Coinbase CDP Bazaar, awesome-x402, awesome-a2a, Agenstry,
   our own crawling of <span class="mono">/.well-known</span> files, and provider submissions; code-only MCP servers also
-  from GitHub and package registries. Listings are de-duplicated
-  across sources, probed every day and statically scanned for malware and prompt-injection patterns.
-  <a href="/about" class="text-blue-600 hover:underline">How it works</a>
+  from GitHub and package registries. We de-duplicate listings across sources and probe hosted endpoints daily.
+  Static scans look for malware and prompt-injection patterns in public listing data.
+  <a href="/about" class="text-blue-700 underline">How it works</a>
 </section>
 
 <script>
