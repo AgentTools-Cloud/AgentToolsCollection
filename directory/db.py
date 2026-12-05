@@ -6,6 +6,7 @@ WAL mode for concurrent reads.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import fcntl
@@ -991,6 +992,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         _migrate_mcp_fts_tools(c)
         _migrate_services_fts_resources(c)
         _migrate_fts_update_triggers(c)
+        _ensure_lookup_indexes(c)
         _migrate_fold_sources(c)
         ensure_change_history(c)
         _migrate_retirement_reason_codes(c)
@@ -1248,6 +1250,28 @@ def _migrate_fts_update_triggers(c: sqlite3.Connection) -> None:
             continue
         c.execute(f"DROP TRIGGER IF EXISTS {name}")
         c.execute(_fts_update_trigger_sql(name))
+    c.commit()
+
+
+# Ingestion looks listings up by (source, source_id) and, when an address is not
+# stored in canonical form, by host prefix. Single-column source indexes made
+# the first walk every row of a source; the LIKE ... COLLATE NOCASE prefix scan
+# read the whole table on every miss (2026-12-06 profile: 89% of ingest time).
+_LOOKUP_INDEXES = (
+    ("idx_mcp_source_identity", "mcp_servers", "source, source_id"),
+    ("idx_services_source_identity", "services", "source, source_id"),
+    ("idx_a2a_source_identity", "a2a_agents", "source, source_id"),
+    ("idx_mcp_endpoint_lower", "mcp_servers", "lower(endpoint_url)"),
+    ("idx_services_url_lower", "services", "lower(url)"),
+    ("idx_services_mcp_url_lower", "services", "lower(mcp_url)"),
+    ("idx_a2a_endpoint_lower", "a2a_agents", "lower(endpoint_url)"),
+    ("idx_a2a_card_lower", "a2a_agents", "lower(card_url)"),
+)
+
+
+def _ensure_lookup_indexes(c: sqlite3.Connection) -> None:
+    for name, table, columns in _LOOKUP_INDEXES:
+        c.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({columns})")
     c.commit()
 
 
@@ -1618,9 +1642,27 @@ def _plain_row_text(row: dict) -> None:
             row[field] = plain_text(row[field])
 
 
+@functools.lru_cache(maxsize=262144)
 def _exact_endpoint(url: str) -> str:
-    """HTTP endpoint key preserving path case and query semantics."""
+    """HTTP endpoint key preserving path case and query semantics.
+
+    Pure function of the string; cached because compatibility lookups re-check
+    the same stored addresses (idna encoding) for every miss on a shared host.
+    """
     return exact_endpoint(url)
+
+
+def _authority_prefix(column: str, key: str) -> tuple[str, list]:
+    """Indexed stand-in for `column LIKE '<authority>%' COLLATE NOCASE`.
+
+    Uses the lower(column) expression indexes (ASCII case folding, like NOCASE)
+    with a half-open range, so a miss no longer scans the whole table.
+    """
+    low = _endpoint_authority(key).lower()
+    if not low:
+        return "0", []
+    high = low[:-1] + chr(ord(low[-1]) + 1)
+    return "(lower(%s) >= ? AND lower(%s) < ?)" % (column, column), [low, high]
 
 
 def _slash_variants(key: str) -> list:
@@ -1727,9 +1769,12 @@ def _find_exact_endpoint_row(conn, table: str, columns: tuple[str, ...],
             return exact
     keys = set(variants)
     # Compatibility for rows stored before write-time canonicalization.
-    prefix = _endpoint_authority(key) + "%"
-    clauses = ["%s LIKE ? COLLATE NOCASE" % column for column in columns]
-    params: list[Any] = [prefix] * len(columns)
+    clauses = []
+    params: list[Any] = []
+    for column in columns:
+        clause, clause_params = _authority_prefix(column, key)
+        clauses.append(clause)
+        params.extend(clause_params)
     if exclude_id is not None:
         clauses = ["(%s)" % " OR ".join(clauses), "id<>?"]
         params.append(int(exclude_id))
@@ -2895,7 +2940,7 @@ def _canonical_endpoint(url: str) -> str | None:
     The dedup key is the endpoint, not the origin: one provider commonly sells
     several paid endpoints under the same domain, and each is its own service.
     """
-    return exact_endpoint(url) or None
+    return _exact_endpoint(url or "") or None
 
 
 class RetiredListingError(ValueError):
@@ -3062,9 +3107,13 @@ def _url_in_live_use(conn, kind: str, url: str) -> bool:
                         (url,)).fetchone():
             return True
     # Rows stored before write-time canonicalization.
-    where = " OR ".join("%s LIKE ? COLLATE NOCASE" % column for column in columns)
-    rows = conn.execute("SELECT %s FROM %s WHERE %s" % (", ".join(columns), table, where),
-                        [_endpoint_authority(url) + "%"] * len(columns))
+    clauses, params = [], []
+    for column in columns:
+        clause, clause_params = _authority_prefix(column, url)
+        clauses.append(clause)
+        params.extend(clause_params)
+    rows = conn.execute("SELECT %s FROM %s WHERE %s" % (", ".join(columns), table,
+                                                       " OR ".join(clauses)), params)
     return any(_canonical_endpoint(value or "") == url for row in rows for value in row)
 
 
@@ -3385,13 +3434,14 @@ def find_owner_locked_listing(conn, kind: str, url: str | None = None,
         return a2a_row_to_dict(row)
 
     # Compatibility for owner rows stored before write-time canonicalization.
-    prefixes = {_endpoint_authority(key) + "%" for key in keys}
+    authorities = {_endpoint_authority(key): key for key in keys}
     url_clauses = []
     url_params = []
     for column in columns:
-        for prefix in prefixes:
-            url_clauses.append("%s LIKE ? COLLATE NOCASE" % column)
-            url_params.append(prefix)
+        for key in authorities.values():
+            clause, clause_params = _authority_prefix(column, key)
+            url_clauses.append(clause)
+            url_params.extend(clause_params)
     where = " OR ".join(url_clauses)
     params = url_params
     row = next((candidate for candidate in conn.execute(
