@@ -237,7 +237,10 @@ CREATE TRIGGER IF NOT EXISTS services_ad AFTER DELETE ON services BEGIN
   INSERT INTO services_fts(services_fts, rowid, name, name_zh, description, description_zh, tags, category, resources_text)
     VALUES('delete', old.id, old.name, old.name_zh, old.description, old.description_zh, old.tags, old.category, old.resources_text);
 END;
-CREATE TRIGGER IF NOT EXISTS services_au AFTER UPDATE ON services BEGIN
+CREATE TRIGGER IF NOT EXISTS services_au AFTER UPDATE OF name, name_zh, description, description_zh, tags, category, resources_text ON services
+WHEN old.name IS NOT new.name OR old.name_zh IS NOT new.name_zh OR old.description IS NOT new.description
+  OR old.description_zh IS NOT new.description_zh OR old.tags IS NOT new.tags OR old.category IS NOT new.category
+  OR old.resources_text IS NOT new.resources_text BEGIN
   INSERT INTO services_fts(services_fts, rowid, name, name_zh, description, description_zh, tags, category, resources_text)
     VALUES('delete', old.id, old.name, old.name_zh, old.description, old.description_zh, old.tags, old.category, old.resources_text);
   INSERT INTO services_fts(rowid, name, name_zh, description, description_zh, tags, category, resources_text)
@@ -399,7 +402,9 @@ CREATE TRIGGER IF NOT EXISTS a2a_ad AFTER DELETE ON a2a_agents BEGIN
   INSERT INTO a2a_fts(a2a_fts, rowid, name, description, skill_names, provider_name)
     VALUES('delete', old.id, old.name, old.description, old.skill_names, old.provider_name);
 END;
-CREATE TRIGGER IF NOT EXISTS a2a_au AFTER UPDATE ON a2a_agents BEGIN
+CREATE TRIGGER IF NOT EXISTS a2a_au AFTER UPDATE OF name, description, skill_names, provider_name ON a2a_agents
+WHEN old.name IS NOT new.name OR old.description IS NOT new.description
+  OR old.skill_names IS NOT new.skill_names OR old.provider_name IS NOT new.provider_name BEGIN
   INSERT INTO a2a_fts(a2a_fts, rowid, name, description, skill_names, provider_name)
     VALUES('delete', old.id, old.name, old.description, old.skill_names, old.provider_name);
   INSERT INTO a2a_fts(rowid, name, description, skill_names, provider_name)
@@ -456,7 +461,9 @@ CREATE TRIGGER IF NOT EXISTS mcp_ad AFTER DELETE ON mcp_servers BEGIN
   INSERT INTO mcp_fts(mcp_fts, rowid, name, description, tags, tools_text)
     VALUES('delete', old.id, old.name, old.description, old.tags, old.tools_text);
 END;
-CREATE TRIGGER IF NOT EXISTS mcp_au AFTER UPDATE ON mcp_servers BEGIN
+CREATE TRIGGER IF NOT EXISTS mcp_au AFTER UPDATE OF name, description, tags, tools_text ON mcp_servers
+WHEN old.name IS NOT new.name OR old.description IS NOT new.description
+  OR old.tags IS NOT new.tags OR old.tools_text IS NOT new.tools_text BEGIN
   INSERT INTO mcp_fts(mcp_fts, rowid, name, description, tags, tools_text)
     VALUES('delete', old.id, old.name, old.description, old.tags, old.tools_text);
   INSERT INTO mcp_fts(rowid, name, description, tags, tools_text)
@@ -983,6 +990,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         backfill_key_user_logins(c)
         _migrate_mcp_fts_tools(c)
         _migrate_services_fts_resources(c)
+        _migrate_fts_update_triggers(c)
         _migrate_fold_sources(c)
         ensure_change_history(c)
         _migrate_retirement_reason_codes(c)
@@ -1202,6 +1210,45 @@ END;
         INSERT INTO services_fts(services_fts) VALUES('rebuild');
         """
     )
+
+
+# Full-text index refresh on UPDATE: only when an indexed column actually
+# changes. Crawls re-see every listing daily and probes rewrite health columns;
+# an unconditional trigger deleted and re-inserted the same text each time, so
+# the index grew with tombstones and every write got slower.
+_FTS_UPDATE_TRIGGERS = {
+    "mcp_au": ("mcp_servers", "mcp_fts", ("name", "description", "tags", "tools_text")),
+    "services_au": ("services", "services_fts", ("name", "name_zh", "description",
+                    "description_zh", "tags", "category", "resources_text")),
+    "a2a_au": ("a2a_agents", "a2a_fts", ("name", "description", "skill_names", "provider_name")),
+}
+
+
+def _fts_update_trigger_sql(name: str) -> str:
+    table, fts, cols = _FTS_UPDATE_TRIGGERS[name]
+    col_list = ", ".join(cols)
+    when = " OR ".join(f"old.{col} IS NOT new.{col}" for col in cols)
+    return (f"CREATE TRIGGER {name} AFTER UPDATE OF {col_list} ON {table} WHEN {when} BEGIN "
+            f"INSERT INTO {fts}({fts}, rowid, {col_list}) VALUES('delete', old.id, "
+            + ", ".join(f"old.{col}" for col in cols) + "); "
+            f"INSERT INTO {fts}(rowid, {col_list}) VALUES (new.id, "
+            + ", ".join(f"new.{col}" for col in cols) + "); END")
+
+
+def _migrate_fts_update_triggers(c: sqlite3.Connection) -> None:
+    """Replace unconditional FTS update triggers with change-only ones (idempotent)."""
+    for name, (table, fts, _cols) in _FTS_UPDATE_TRIGGERS.items():
+        names = {r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE name IN (?, ?)", (table, fts))}
+        if names != {table, fts}:
+            continue
+        row = c.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                        (name,)).fetchone()
+        if row and " WHEN " in " ".join((row[0] or "").split()).upper():
+            continue
+        c.execute(f"DROP TRIGGER IF EXISTS {name}")
+        c.execute(_fts_update_trigger_sql(name))
+    c.commit()
 
 
 def _migrate_fold_sources(c: sqlite3.Connection) -> None:

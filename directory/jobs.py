@@ -224,6 +224,8 @@ def _ingest_rows(kind, source, items, upsert, batch_size=100):
             break
         for key in ('added', 'updated', 'rejected'):
             total[key] += result[key]
+        if result.get('changed'):
+            total['changed'] = total.get('changed', 0) + result['changed']
         for key in ('stale', 'warnings', 'held'):
             if key in result:
                 total[key] = total.get(key, 0) + result[key]
@@ -231,8 +233,10 @@ def _ingest_rows(kind, source, items, upsert, batch_size=100):
             log.warning('source endpoint mismatch: kind=%s source=%s new_pairs=%d; current primary retained',
                         kind, source, result['warnings'])
         total['errors'].extend(result['errors'])
-    log.info('ingestion %s: added=%d updated=%d rejected=%d errors=%d', source,
-             total['added'], total['updated'], total['rejected'], len(total['errors']))
+    # updated = re-seen existing listings; changed = those whose public fields moved.
+    log.info('ingestion %s: added=%d updated=%d changed=%d rejected=%d errors=%d', source,
+             total['added'], total['updated'], total.get('changed', 0), total['rejected'],
+             len(total['errors']))
     return total
 
 
@@ -345,7 +349,7 @@ def _upsert_wellknown_a2a_rows(rows: list[dict]) -> tuple[int, int, list[str]]:
 def cmd_crawl_mcp(only=None, *, probe_new=True) -> int:
     """Import MCP servers from the standalone MCP directory sources."""
     names = [only] if only else list(crawlers.MCP_CRAWLERS)
-    total_added = total_updated = 0
+    total_added = total_updated = total_changed = 0
     for name in names:
         fn = crawlers.MCP_CRAWLERS.get(name)
         if fn is None:
@@ -404,10 +408,12 @@ def cmd_crawl_mcp(only=None, *, probe_new=True) -> int:
         if name == "mcp-registry" and max_updated and not truncated and not errors:
             with db.writer() as c:
                 db.set_meta(c, "mcp_registry:updated_since", max_updated)
-        log.info("mcp crawl %s: added=%d updated=%d deleted=%d errors=%d",
-                 name, added, updated, deleted, len(errors))
-        total_added += added; total_updated += updated
-    log.info("mcp crawl done. added=%d updated=%d", total_added, total_updated)
+        changed = result.get('changed', 0)
+        log.info("mcp crawl %s: added=%d updated=%d changed=%d deleted=%d errors=%d",
+                 name, added, updated, changed, deleted, len(errors))
+        total_added += added; total_updated += updated; total_changed += changed
+    log.info("mcp crawl done. added=%d updated=%d changed=%d",
+             total_added, total_updated, total_changed)
     if total_added and probe_new:
         cmd_health_mcp(only_unknown=True)
     return 0

@@ -110,6 +110,14 @@ def _capture_claim_invite(conn, kind, source, listing_id, original):
         conn.execute('RELEASE claim_invite_capture')
 
 
+def _change_mark(conn):
+    """Newest listing_changes id; a re-seen row that changed nothing leaves it as is."""
+    try:
+        return conn.execute('SELECT MAX(id) FROM listing_changes').fetchone()[0] or 0
+    except sqlite3.OperationalError:
+        return None  # schema without change history (tests, copies)
+
+
 def ingest_batch(conn, kind, source, rows, upsert):
     from .wellknown_binding import SourceBindingConflict, StaleSourceBinding
     result = dict(added=0, updated=0, rejected=0, errors=[])
@@ -118,6 +126,7 @@ def ingest_batch(conn, kind, source, rows, upsert):
     for original in rows:
         row = deepcopy(original)  # upsert mutates; retries must start from pristine input
         conn.execute('SAVEPOINT ingest_row')
+        before = _change_mark(conn)
         try:
             try:
                 db.assert_listing_not_retired(conn, kind, row)
@@ -137,6 +146,8 @@ def ingest_batch(conn, kind, source, rows, upsert):
             if created:
                 _capture_claim_invite(conn, kind, source, listing_id, original)
             result['added' if created else 'updated'] += 1
+            if not created and before is not None and _change_mark(conn) != before:
+                result['changed'] = result.get('changed', 0) + 1
             if row.get('_stale_warning_count'):
                 result['warnings'] = result.get('warnings', 0) + row['_stale_warning_count']
         except db.IntakeHeld:

@@ -284,6 +284,9 @@ class TemporaryDatabaseTestCase(OfflineTestCase):
         return result
 
     def assert_result(self, result, added=0, updated=0, rejected=0, errors=()):
+        result = dict(result)
+        changed = result.pop("changed", 0)
+        self.assertLessEqual(changed, result["updated"])  # changed is a subset of re-seen rows
         self.assertEqual(result, dict(added=added, updated=updated, rejected=rejected,
                                       errors=list(errors)))
 
