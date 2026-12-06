@@ -981,6 +981,11 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             "ALTER TABLE services ADD COLUMN links TEXT",
             "ALTER TABLE mcp_servers ADD COLUMN links TEXT",
             "ALTER TABLE a2a_agents ADD COLUMN links TEXT",
+            # Unsigned-message check for cards that declare a scheme but require
+            # none (a2a_access.py): 'open' | 'key' | 'unknown' | NULL (not checked).
+            "ALTER TABLE a2a_agents ADD COLUMN anon_access TEXT",
+            "ALTER TABLE a2a_agents ADD COLUMN anon_access_checked INTEGER",
+            "ALTER TABLE a2a_agents ADD COLUMN anon_access_detail TEXT",
         ):
             try:
                 c.execute(ddl)
@@ -4286,6 +4291,9 @@ def _access_case(alias, kind):
         )
     return (
         f"CASE WHEN {a}.x402_supported=1 THEN 'x402' "
+        # The card declares a key but requires none, and an unsigned message got
+        # a substantive reply (a2a_access.py): callable without a human key.
+        f"WHEN {a}.anon_access='open' THEN 'open' "
         f"WHEN {a}.auth_schemes IS NOT NULL AND ("
         f"lower({a}.auth_schemes) LIKE '%key%' OR lower({a}.auth_schemes) LIKE '%bearer%' "
         f"OR lower({a}.auth_schemes) LIKE '%oauth%' OR lower({a}.auth_schemes) LIKE '%token%' "

@@ -1,0 +1,180 @@
+"""Unsigned-message check for A2A cards whose key is optional (offline, 2026-12-06)."""
+
+import json
+import os
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from directory import a2a_access, db, jobs, resources
+
+CARD_URL = "https://botpolis.example/.well-known/agent-card.json"
+ENDPOINT = "https://botpolis.example/a2a"
+
+# Shape of the Botpolis reply observed on 2026-12-06 (text shortened).
+BOTPOLIS_REPLY = {"jsonrpc": "2.0", "id": 1, "result": {
+    "kind": "message", "role": "agent", "messageId": "m1", "parts": [
+        {"kind": "text", "text": "Verdicts for similar questions on Botpolis:\n- Off-site backups "
+                                 "for a single Postgres 16 database ... Backblaze B2 together with "
+                                 "Restic. (https://botpolis.example/ask/1)\n\nTo ask a new question: "
+                                 "register once and call this endpoint again with Authorization: "
+                                 "Bearer <api_key>."},
+        {"kind": "data", "data": {"similar": [{"url": "https://botpolis.example/ask/1"}]}}]}}
+
+
+def card(**over):
+    c = {"name": "Botpolis", "description": "Verdicts.", "version": "1.0", "url": ENDPOINT,
+         "protocolVersion": "0.3.0", "preferredTransport": "JSONRPC",
+         "securitySchemes": {"botpolisKey": {"type": "http", "scheme": "bearer",
+                                             "description": "Optional."}},
+         "skills": [{"id": "find_verdicts", "name": "Find", "description": "Without a key."}]}
+    c.update(over)
+    return c
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_substantive_reply_mentioning_a_key_is_open(self):
+        self.assertEqual(a2a_access.classify(200, BOTPOLIS_REPLY)[0], "open")
+
+    def test_auth_answers_are_key(self):
+        self.assertEqual(a2a_access.classify(401, None)[0], "key")
+        self.assertEqual(a2a_access.classify(200, {"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32001, "message": "Unauthorized"}})[0], "key")
+        self.assertEqual(a2a_access.classify(200, {"jsonrpc": "2.0", "id": 1, "result": {
+            "kind": "message", "parts": [{"kind": "text", "text": "An API key is required."}]}})[0], "key")
+        self.assertEqual(a2a_access.classify(200, {"jsonrpc": "2.0", "id": 1, "result": {
+            "task": {"id": "t", "status": {"state": "TASK_STATE_AUTH_REQUIRED"}}}})[0], "key")
+
+    def test_other_outcomes_are_unknown(self):
+        self.assertEqual(a2a_access.classify(200, {"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32601, "message": "Method not found"}})[0], "unknown")
+        self.assertEqual(a2a_access.classify(200, {"jsonrpc": "2.0", "id": 1, "result": {
+            "kind": "task", "status": {"state": "failed"}}})[0], "unknown")
+        self.assertEqual(a2a_access.classify(502, None)[0], "unknown")
+        self.assertEqual(a2a_access.classify(402, None)[0], "unknown")
+
+    def test_v1_wrapped_message_is_open(self):
+        self.assertEqual(a2a_access.classify(200, {"jsonrpc": "2.0", "id": 1, "result": {
+            "message": {"role": "ROLE_AGENT", "parts": [{"text": "Here are three verdicts " * 20}]}}})[0],
+            "open")
+
+    def test_only_optional_schemes_are_checked(self):
+        self.assertTrue(a2a_access.needs_check(card()))
+        self.assertTrue(a2a_access.needs_check(card(security=[{}])))
+        self.assertFalse(a2a_access.needs_check(card(security=[{"botpolisKey": []}])))
+        self.assertFalse(a2a_access.needs_check(card(securitySchemes={})))
+        self.assertFalse(a2a_access.needs_check(card(securitySchemes={"x402": {"type": "x402"}})))
+
+    def test_access_model_marks_key_optional_as_open(self):
+        self.assertEqual(resources._access_model(False, auth=["botpolisKey"])["model"], "human_key")
+        got = resources._access_model(False, auth=["botpolisKey"], anon_open=True)
+        self.assertEqual(got["model"], "open")
+        self.assertFalse(got["registration_required"])
+
+
+class HealthRoundTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="a2a-access-")
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "test.db")
+        for p in (patch.dict(os.environ, {"AGENT_TOOLS_DB_PATH": self.path,
+                                          "PRIVACY_SUPPRESSION_KEY": "offline-fixture-only-not-a-real-secret"}),
+                  patch.object(db, "DEFAULT_DB_PATH", self.path)):
+            p.start()
+            self.addCleanup(p.stop)
+        real_connect, real_writer = db.connect, db.writer
+
+        def connect(db_path=None, read_only=False, set_wal=True, *, timeout=30.0):
+            return real_connect(self.path, read_only=read_only, set_wal=set_wal, timeout=timeout)
+
+        def writer(db_path=None, immediate=False, *, timeout=None, priority=None):
+            return real_writer(self.path, immediate=immediate, timeout=timeout, priority=priority)
+
+        for p in (patch.object(db, "connect", side_effect=connect),
+                  patch.object(db, "writer", side_effect=writer)):
+            p.start()
+            self.addCleanup(p.stop)
+        db.init_db(self.path)
+        with db.writer() as c:
+            _, self.id = db.upsert_a2a_agent(c, {
+                "slug": "botpolis", "name": "Botpolis", "description": "Verdicts.",
+                "card_url": CARD_URL, "endpoint_url": ENDPOINT, "source": "fixture",
+                "source_id": CARD_URL, "auth_schemes": ["botpolisKey"]})
+            # An old check makes the listing due regardless of its first-check day.
+            c.execute("UPDATE a2a_agents SET anon_access_checked=1 WHERE id=?", (self.id,))
+
+    def row(self):
+        with closing(db.connect(read_only=True)) as c:
+            return dict(c.execute("SELECT * FROM a2a_agents WHERE id=?", (self.id,)).fetchone())
+
+    def access_tier(self):
+        with closing(db.connect(read_only=True)) as c:
+            return c.execute("SELECT " + db._access_case("a2a_agents", "a2a")
+                             + " FROM a2a_agents WHERE id=?", (self.id,)).fetchone()[0]
+
+    def run_health(self, the_card, answer=None):
+        probe = {"status": "ok", "latency_ms": 10, "http_status": 200, "conformance": "pass",
+                 "card_url": CARD_URL, "card": the_card, "callable": True, "endpoint": ENDPOINT}
+        sent = MagicMock(return_value=answer or {"access": "open", "detail": "answered",
+                                                 "http_status": 200})
+        with patch.object(jobs.a2a_mod, "probe_a2a_health", return_value=probe), \
+                patch.object(jobs.a2a_readiness, "probe_jsonrpc",
+                             return_value={"state": "live", "latency_ms": 5, "http_status": 200,
+                                           "detail": ""}), \
+                patch.object(jobs.a2a_access, "probe", sent), \
+                patch.object(jobs.public_http, "client", MagicMock()):
+            jobs.cmd_health_a2a()
+        return sent
+
+    def test_optional_key_answered_unsigned_becomes_open(self):
+        self.assertEqual(self.access_tier(), "key")
+        sent = self.run_health(card())
+        self.assertEqual(sent.call_count, 1)
+        self.assertEqual(sent.call_args.args[1:], (ENDPOINT, "v03"))
+        row = self.row()
+        self.assertEqual(row["anon_access"], "open")
+        self.assertTrue(row["anon_access_checked"])
+        self.assertEqual(self.access_tier(), "open")
+        # Rechecked only after RECHECK_DAYS.
+        self.assertEqual(self.run_health(card()).call_count, 0)
+
+    def test_required_scheme_is_not_probed_and_clears_an_old_result(self):
+        with db.writer() as c:
+            c.execute("UPDATE a2a_agents SET anon_access='open', anon_access_checked=1 WHERE id=?",
+                      (self.id,))
+        sent = self.run_health(card(security=[{"botpolisKey": []}]))
+        self.assertEqual(sent.call_count, 0)
+        self.assertIsNone(self.row()["anon_access"])
+        self.assertEqual(self.access_tier(), "key")
+
+    def test_one_failed_check_keeps_a_recent_answer(self):
+        self.run_health(card())
+        with db.writer() as c:  # make the next check due, keep the answer recent
+            c.execute("UPDATE a2a_agents SET anon_access_checked=anon_access_checked-8*86400 "
+                      "WHERE id=?", (self.id,))
+        self.run_health(card(), {"access": "unknown", "detail": "ReadTimeout", "http_status": None})
+        row = self.row()
+        self.assertEqual((row["anon_access"], row["anon_access_detail"]), ("open", "ReadTimeout"))
+
+    def test_first_checks_are_spread_over_the_week(self):
+        day = 86400
+        for listing_id in range(20):
+            hits = [a2a_access.due(None, d * day, listing_id) for d in range(a2a_access.RECHECK_DAYS)]
+            self.assertEqual(sum(hits), 1, listing_id)
+        self.assertTrue(a2a_access.due(1, 8 * day, 3))
+        self.assertFalse(a2a_access.due(8 * day, 9 * day, 3))
+
+    def test_request_is_unsigned(self):
+        body, headers = a2a_access.request_body("v03")
+        self.assertEqual(body["method"], "message/send")
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(body["params"]["message"]["parts"][0]["text"], a2a_access.PROMPT)
+        body, headers = a2a_access.request_body("v1")
+        self.assertEqual((body["method"], headers.get("A2A-Version")), ("SendMessage", "1.0"))
+        json.dumps(body)
+
+
+if __name__ == "__main__":
+    unittest.main()

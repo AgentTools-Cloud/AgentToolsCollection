@@ -42,7 +42,8 @@ _FREE_COST = {"free", "free_tier", "free_trial"}
 _PAID_COST = {"paid", "pay-per-event", "pay_per_event", "subscription", "per-event"}
 
 
-def _access_model(x402, auth=None, cost_hint=None, price_hint: dict | None = None) -> dict:
+def _access_model(x402, auth=None, cost_hint=None, price_hint: dict | None = None,
+                  anon_open: bool = False) -> dict:
     """Who provisions access + whether/how it costs — the discovery facts an
     agent needs before calling. Mirrors db._access_case() for the tier.
 
@@ -55,11 +56,15 @@ def _access_model(x402, auth=None, cost_hint=None, price_hint: dict | None = Non
     """
     _a = str(auth).lower() if auth else ""
     has_x402 = bool(x402) or ("x402" in _a)
-    key_gated = bool(auth) and _a.strip() not in _OPEN_AUTH
+    key_optional = bool(auth) and _a.strip() not in _OPEN_AUTH and bool(anon_open)
+    key_gated = bool(auth) and _a.strip() not in _OPEN_AUTH and not key_optional
     cost = str(cost_hint).strip().lower() if cost_hint else ""
 
     if has_x402:
         model, label = "agent_pays", "Agent-pays — settles each call on-chain (x402); no human account needed"
+    elif key_optional:
+        model, label = "open", ("Open, key optional — an unsigned message got a real reply; "
+                                "a declared key may unlock more")
     elif key_gated:
         model, label = "human_key", "Human key — a person must provision an API key / OAuth first"
     else:
@@ -300,7 +305,8 @@ def normalize_a2a(row: dict, include_sort_meta: bool = False) -> dict:
         "access": _access_model(
             row.get("x402_supported"), auth=row.get("auth_schemes"),
             cost_hint=None,
-            price_hint=({"usd": price, "currency": "USDC"} if price is not None else None)),
+            price_hint=({"usd": price, "currency": "USDC"} if price is not None else None),
+            anon_open=row.get("anon_access") == "open"),
         "health_status": row.get("health") or "unknown",
         "confidence": row.get("confidence"),
         "call_hint": {

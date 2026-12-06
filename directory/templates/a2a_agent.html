@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, access_badge %}
 {% block title %}{{ a.name }} — A2A agent — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (a.description or a.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}<script type="application/ld+json">{{ {
@@ -46,8 +46,10 @@
     {% endif %}
     {% if a.health_checked %}<p class="mt-1 text-xs text-slate-600">Last checked {{ a.health_checked|utc_minute }}.</p>{% endif %}
     {% if a.endpoint_url %}<p class="mt-1 text-sm">Endpoint: <code class="break-all">{{ a.endpoint_url }}</code></p>{% endif %}
+    {% if a.anon_access == 'open' and a.anon_access_checked %}<p class="mt-1 text-xs text-slate-600">Key optional: an unsigned message got a real reply on {{ a.anon_access_checked|utc_minute }}; the declared key may unlock more.</p>{% endif %}
   </div>
   <div class="flex items-center gap-2">
+    {{ access_badge(a.x402_supported, a.auth_schemes, a.anon_access == 'open') }}
     {% if a.health == 'ok' %}
       <span class="badge bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100">● healthy</span>
     {% elif a.health == 'degraded' %}

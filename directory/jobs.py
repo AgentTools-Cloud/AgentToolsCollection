@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import a2a as a2a_mod
-from . import a2a_readiness, listing_readiness
+from . import a2a_access, a2a_readiness, listing_readiness
 from . import crawlers, db, mailer, public_http
 from . import ownership as ownership_mod
 from . import agenstry as agenstry_mod
@@ -1104,7 +1104,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
     """Liveness-probe indexed A2A agents (card / endpoint reachability)."""
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     cols = ("SELECT id, card_url, endpoint_url, owner_verified, last_seen, "
-            "x402_supported FROM a2a_agents ")
+            "x402_supported, anon_access, anon_access_checked FROM a2a_agents ")
     owned_cols = ("id", "endpoint_url", "owner_edited") + db.OWNED_CARD_FIELDS
     if quarantined_only:
         sql = cols + f"WHERE down_since IS NOT NULL AND down_since <= {_qc}"
@@ -1136,6 +1136,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
     updates = []
     readiness_rows = []
     history_rows = []
+    access_rows = []
 
     n_conf = 0
     jwks_cache: dict = {}
@@ -1187,6 +1188,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
             except Exception as exc:  # unsafe/invalid URL counts as unreachable
                 rpc = {"state": "unreachable", "latency_ms": None,
                        "http_status": None, "detail": type(exc).__name__}
+        access = _access_check(r, parsed, rpc, res.get("card_url"))
         ok_prev, n_prev = history.get(r["id"], (0, 0))
         counted = not listing_readiness.is_refused(h, res.get("http_status"))
         report = a2a_readiness.assess(
@@ -1203,7 +1205,30 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
                 res.get("http_status"))
         return h, res.get("conformance"), (h, now, res["latency_ms"],
                                            res.get("conformance"), last_ok,
-                                           card, res.get("endpoint"), r["id"]), readiness, hist
+                                           card, res.get("endpoint"), r["id"]), readiness, hist, access
+
+    def _access_check(r, parsed, rpc, card_url):
+        """Unsigned-message check (a2a_access.py) -> row update tuple or None."""
+        if not isinstance(parsed, dict):
+            return None
+        if not a2a_access.needs_check(parsed):
+            # The card now requires a scheme or declares none: drop an old result.
+            return (None, now, None, r["id"]) if r["anon_access"] is not None else None
+        if (rpc or {}).get("state") != "live" or not a2a_access.due(r["anon_access_checked"], now, r["id"]):
+            return None
+        endpoint, flavour = a2a_readiness.preferred_rpc(parsed, card_url)
+        try:
+            with public_http.client(timeout=httpx.Timeout(a2a_access.TIMEOUT),
+                                    follow_redirects=False,
+                                    headers={"User-Agent": a2a_mod.UA}) as hc:
+                got = a2a_access.probe(hc, endpoint, flavour)
+        except Exception as exc:  # noqa: BLE001 -- unsafe/invalid URL
+            got = {"access": "unknown", "detail": type(exc).__name__}
+        value = got["access"]
+        if (value == "unknown" and r["anon_access"] in ("open", "key")
+                and now - int(r["anon_access_checked"] or 0) < 30 * 86400):
+            value = r["anon_access"]  # one failed check does not undo a recent answer
+        return (value, now, str(got.get("detail") or "")[:200], r["id"])
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
     workers = min(32, max(4, len(rows)))
@@ -1211,10 +1236,12 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
         futs = [ex.submit(_probe, r) for r in rows]
         for fut in as_completed(futs):
             try:
-                h, conf, upd, readiness, hist = fut.result()
+                h, conf, upd, readiness, hist, access = fut.result()
             except Exception:
                 log.exception("a2a health probe failed")
                 continue
+            if access is not None:
+                access_rows.append(access)
             updates.append(upd)
             readiness_rows.append(readiness)
             history_rows.append(hist)
@@ -1270,6 +1297,17 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
     if card_refresh:
         log.info("a2a health: refreshed %d listing(s) from their own cards",
                  len(card_refresh))
+    for idx in db.write_batches(range(len(access_rows)), 500):
+        def op(idx=idx):
+            with db.writer() as c:
+                c.executemany("UPDATE a2a_agents SET anon_access=?, anon_access_checked=?, "
+                              "anon_access_detail=? WHERE id=?", [access_rows[i] for i in idx])
+        db.with_retry(op)
+    if access_rows:
+        counts = {k: sum(1 for row in access_rows if row[0] == k)
+                  for k in ("open", "key", "unknown", None)}
+        log.info("a2a unsigned-message check: open=%d key=%d unknown=%d cleared=%d",
+                 counts["open"], counts["key"], counts["unknown"], counts[None])
     db.delete_older("a2a_health_history", "checked_at", now - 120 * 86400)
     log.info("a2a readiness: scored=%d", len(readiness_rows))
     _maintain_down_since("a2a_agents")
