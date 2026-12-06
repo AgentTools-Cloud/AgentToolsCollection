@@ -23,7 +23,8 @@ from directory import auth, db
 from directory.article_routes import create_article_router
 from directory.articles import ArticleError, ArticleStore, MAX_MARKDOWN_BYTES
 from directory.article_render import outbound_link_count, private_html, render_markdown
-from directory.article_payments import NowPaymentsClient, NowPaymentsConfig, payment_fingerprint, strict_payment_json
+from directory.article_payments import (NowPaymentsClient, NowPaymentsConfig, javascript_number, payment_fingerprint,
+                                        strict_payment_json)
 from PIL import Image
 
 
@@ -68,6 +69,23 @@ class NowPaymentsTests(unittest.IsolatedAsyncioTestCase):
         signature = hmac.new(self.config.ipn_secret.encode(), other, hashlib.sha512).hexdigest()
         with self.assertRaisesRegex(ArticleError, "invalid_payment_signature"):
             self.config.verify_ipn(json.dumps(body).encode(), signature)
+
+    def test_js_signature_format_verifies_small_amounts_as_nowpayments_signs_them(self):
+        js = replace(self.config, signature_format="nowpayments-js-v1")
+        self.assertTrue(js.ready)
+        self.assertFalse(replace(self.config, signature_format="unknown-v1").ready)
+        raw = ('{"payment_id":4726918222,"pay_amount":0.0000194,"price_amount":99,'
+               '"order_description":"离线签名测试","fee":{"depositFee":0.0000012,"currency":"btc"}}').encode()
+        signed = ('{"fee":{"currency":"btc","depositFee":0.0000012},"order_description":"离线签名测试",'
+                  '"pay_amount":0.0000194,"payment_id":4726918222,"price_amount":99}').encode()
+        signature = hmac.new(js.ipn_secret.encode(), signed, hashlib.sha512).hexdigest()
+        self.assertEqual(js.verify_ipn(raw, signature)["pay_amount"], 0.0000194)
+        for config, wrong in ((self.config, signature), (js, self.sign(json.loads(raw)))):
+            with self.subTest(format=config.signature_format), \
+                    self.assertRaisesRegex(ArticleError, "invalid_payment_signature"):
+                config.verify_ipn(raw, wrong)
+        self.assertEqual([javascript_number(x) for x in (1e-7, 1.5e-7, -2.5e-5, 100.0, -0.0, 1e21)],
+                         ["1e-7", "1.5e-7", "-0.000025", "100", "0", "1e+21"])
 
     def test_rest_amounts_keep_decimal_precision_and_duplicate_keys_fail(self):
         self.assertEqual(str(strict_payment_json(b'{"actually_paid":0.10000000000000001}')["actually_paid"]),

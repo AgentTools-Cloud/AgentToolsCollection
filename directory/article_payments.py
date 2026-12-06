@@ -21,6 +21,10 @@ API_BASE = "https://api.nowpayments.io/v1"
 CONFIG_PATH = Path("/etc/agent-tools/nowpayments-articles.json")
 MAX_PAYMENT_BYTES = 64 * 1024
 MAX_CURRENCY_METADATA_BYTES = 1024 * 1024
+# One serialization rule per configured format. NOWPayments signs with
+# JSON.stringify, so small amounts (a $1 BTC pay_amount is 0.0000194) only
+# verify with nowpayments-js-v1; python-sorted-v1 writes them as 1.94e-05.
+SIGNATURE_FORMATS = ("python-sorted-v1", "nowpayments-js-v1")
 
 
 def valid_ipn_secret(secret: object) -> bool:
@@ -88,7 +92,7 @@ class NowPaymentsConfig:
                                 and not self.outcome_currency and not self.outcome_network
                                 and valid_stablecoin_networks(self.settlement_currencies)))
         return bool(self.enabled and self.approved and self.signature_verified
-                    and self.signature_format == "python-sorted-v1" and self.api_key and valid_ipn_secret(self.ipn_secret)
+                    and self.signature_format in SIGNATURE_FORMATS and self.api_key and valid_ipn_secret(self.ipn_secret)
                     and self.api_key != self.ipn_secret
                     and set(self.prices) == {"standard", "premium"} and currencies_ready
                     and settlement_ready and self.terms_version and self.terms_text
@@ -182,19 +186,63 @@ class NowPaymentsConfig:
     def verify_ipn(self, raw: bytes, signature: str | None) -> dict[str, Any]:
         if not self.ready:
             raise ArticleError("sponsored_payments_unavailable")
-        return verify_payment_signature(raw, signature, self.ipn_secret)
+        return verify_payment_signature(raw, signature, self.ipn_secret, self.signature_format)
 
 
-def verify_payment_signature(raw: bytes, signature: str | None, secret: str) -> dict[str, Any]:
-    if not valid_ipn_secret(secret):
+def javascript_number(value: int | float) -> str:
+    """A JSON number written the way JavaScript's JSON.stringify writes it."""
+    if isinstance(value, int) and abs(value) < 2 ** 53:
+        return str(value)
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("invalid_number")
+    if number == 0:
+        return "0"
+    mantissa, _, exponent = repr(abs(number)).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = (whole + fraction).lstrip("0")
+    # abs(number) == 0.<digits> * 10 ** point
+    point = len(whole) + int(exponent or 0) - (len(whole) + len(fraction) - len(digits))
+    digits = digits.rstrip("0")
+    count = len(digits)
+    if count <= point <= 21:
+        text = digits + "0" * (point - count)
+    elif 0 < point <= 21:
+        text = digits[:point] + "." + digits[point:]
+    elif -6 < point <= 0:
+        text = "0." + "0" * -point + digits
+    else:
+        text = (digits[0] + ("." + digits[1:] if count > 1 else "")
+                + ("e+" if point > 0 else "e-") + str(abs(point - 1)))
+    return ("-" if number < 0 else "") + text
+
+
+def javascript_sorted_json(value: Any) -> str:
+    """Sorted keys, compact, JavaScript number notation and non-ASCII text as-is (NOWPayments' Node example)."""
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(key, ensure_ascii=False) + ":" + javascript_sorted_json(value[key])
+                              for key in sorted(value)) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(javascript_sorted_json(item) for item in value) + "]"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return javascript_number(value)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def verify_payment_signature(raw: bytes, signature: str | None, secret: str,
+                             signature_format: str = "python-sorted-v1") -> dict[str, Any]:
+    if not valid_ipn_secret(secret) or signature_format not in SIGNATURE_FORMATS:
         raise ArticleError("invalid_payment_configuration")
     if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-fA-F]{128}", signature):
         raise ArticleError("invalid_payment_signature")
     notification = strict_payment_json(raw, decimal=False)
     try:
-        canonical = json.dumps(notification, sort_keys=True, ensure_ascii=True,
-                               separators=(",", ":"), allow_nan=False).encode("utf-8")
-    except (ValueError, UnicodeError, RecursionError):
+        if signature_format == "nowpayments-js-v1":
+            canonical = javascript_sorted_json(notification).encode("utf-8")
+        else:
+            canonical = json.dumps(notification, sort_keys=True, ensure_ascii=True,
+                                   separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeError, RecursionError, OverflowError):
         raise ArticleError("invalid_payment_json") from None
     expected = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha512).hexdigest()
     if not hmac.compare_digest(expected, signature.lower()):
