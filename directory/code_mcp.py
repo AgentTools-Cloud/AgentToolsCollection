@@ -326,6 +326,14 @@ def npm_row(obj: dict) -> dict:
     }
 
 
+def _pagination_capped(error: urllib.error.HTTPError) -> bool:
+    try:
+        body = error.read().decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 -- an unreadable body is not the cap answer
+        return False
+    return "pagination is capped" in body.lower()
+
+
 def fetch_ecosystems(keyword: str = NPM_KEYWORD, *, max_pages: int = 2000) -> list[dict]:
     """Every npm / PyPI package with the keyword, from ecosyste.ms (no
     deep-paging cap; carries first-release dates). Anonymous limit 5,000
@@ -334,6 +342,7 @@ def fetch_ecosystems(keyword: str = NPM_KEYWORD, *, max_pages: int = 2000) -> li
     for page in range(1, max_pages + 1):
         url = ECOSYSTEMS_URL.format(kw=urllib.parse.quote(keyword)) + "?" + urllib.parse.urlencode(
             {"per_page": 100, "page": page})
+        data = None
         for attempt in range(4):
             try:
                 data, _ = _get(url, timeout=60)
@@ -342,7 +351,15 @@ def fetch_ecosystems(keyword: str = NPM_KEYWORD, *, max_pages: int = 2000) -> li
                 if e.code == 429 and attempt < 3:
                     time.sleep(60)
                     continue
+                if e.code == 400 and page > 1 and _pagination_capped(e):
+                    # ecosyste.ms stops at page 100 (2026-12): keep what was
+                    # read instead of losing this and every later keyword.
+                    log.warning("code mcp: ecosyste.ms keyword:%s capped at page %d; "
+                                "keeping %d packages", keyword, page - 1, len(out))
+                    break
                 raise
+        if data is None:
+            break
         pkgs = data.get("packages") or []
         if not pkgs:
             break

@@ -832,14 +832,14 @@ def agentalog_fetch_leads(pause: float = 1.5) -> list[dict]:
     return leads
 
 
-# agentalog is paused (2026-11-28): its A2A catalog API now answers 402
-# free_allowance_exceeded for anonymous reads (paid package only). The 121
-# agents it led us to stay listed and are health-checked directly;
-# agentalog_fetch_leads stays ready if a free or licensed read returns.
+# agentalog was paused 2026-11-28 (its A2A catalog API answered 402
+# free_allowance_exceeded to anonymous reads) and is back 2026-12-06: a full
+# anonymous pass at the crawler's pace read 147 pages / 7,306 agents with no 402.
 A2A_LEAD_SOURCES: dict[str, Callable[[], list[dict]]] = {
     "assay": lambda: assay_split(_assay_board())[1],
     "agentindex": agentindex_fetch_leads,
     "brick-blue": brickblue_fetch_leads,
+    "agentalog": agentalog_fetch_leads,
 }
 
 # MCPCensus is paused (2026-11-15): its last downloadable release is 2026-09-13
