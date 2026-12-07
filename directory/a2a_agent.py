@@ -51,9 +51,10 @@ TOOL_RESULT_CHARS = 4800          # ~1.2k tokens per tool result
 CTX_TTL = 1800                    # conversation memory, seconds
 CACHE_TTL = 6 * 3600
 MAX_OUTPUT_TOKENS = 10000
-ANSWER_TIME_S = 55.0              # wall-clock budget per request
+ANSWER_TIME_S = 85.0              # wall-clock budget per request (55 s left ~1 in 10 slow model runs unanswered)
 REPORT_TIME_S = 90.0              # research_report / market_scan; Cloudflare cuts requests at 100 s
 FINAL_RESERVE_S = 25.0            # time kept for the final (answer-writing) call
+ANSWER_NOW = "Answer now from the tool results you have; no more tools."
 MAX_TOOL_CALLS_PER_TURN = 6
 MAX_CONCURRENT = int(os.getenv("AGENT_TOOLS_A2A_CONCURRENCY", "6") or 6)  # per process
 CALLS_RETENTION_S = 35 * 86400    # request records (ip, skill, outcome); the dashboard shows 30 days
@@ -782,10 +783,20 @@ def _analyse(question, skill, memory, as_of, detail, budget_s, started=None):
         for turn in range(MAX_TURNS + 1):
             last = turn == MAX_TURNS or tin > in_cap or time.time() > deadline - FINAL_RESERVE_S
             if last and not final:
-                messages.append({"role": "user", "content": "Answer now from the tool results you have; no more tools."})
+                messages.append({"role": "user", "content": ANSWER_NOW})
             # tool turns may not eat the time kept for the final answer
-            resp = _chat(messages, max_out, tools=not last,
-                         deadline=deadline if last else deadline - FINAL_RESERVE_S)
+            try:
+                resp = _chat(messages, max_out, tools=not last,
+                             deadline=deadline if last else deadline - FINAL_RESERVE_S)
+            except httpx.TimeoutException:
+                if last:
+                    raise
+                # a slow tool turn: answer from the results so far in the time kept for the answer
+                log.warning("a2a tool turn %d timed out (%s); answering from %d tool results",
+                            turn, skill, len(results))
+                last = True
+                messages.append({"role": "user", "content": ANSWER_NOW})
+                resp = _chat(messages, max_out, tools=False, deadline=deadline)
             u = resp.get("usage") or {}
             tin += int(u.get("prompt_tokens") or 0)
             msg = resp["choices"][0]["message"]

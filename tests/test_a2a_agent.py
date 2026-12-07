@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import httpx
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from directory import a2a, a2a_agent as ag  # noqa: E402
 
@@ -121,10 +123,38 @@ class LoopTests(Base):
             t0 = _t.time(); ag.run("q1", skill="research_report", ip="7.7.7.1")
             t1 = _t.time(); ag.run("q2", skill="ask_analyst", ip="7.7.7.2")
         # tool turns end FINAL_RESERVE_S before the deadline; the whole run gets ~90 s
-        # (under Cloudflare's 100 s cut-off) for reports and ~55 s otherwise
+        # (under Cloudflare's 100 s cut-off) for reports and ~85 s otherwise
         self.assertGreater(seen[0] + ag.FINAL_RESERVE_S - t0, 80)
         self.assertLess(seen[0] + ag.FINAL_RESERVE_S - t0, 90)
-        self.assertLess(seen[1] + ag.FINAL_RESERVE_S - t1, 60)
+        self.assertGreater(seen[1] + ag.FINAL_RESERVE_S - t1, 75)
+        self.assertLess(seen[1] + ag.FINAL_RESERVE_S - t1, seen[0] + ag.FINAL_RESERVE_S - t0)
+
+    def test_slow_tool_turn_answers_from_results_so_far(self):
+        calls = []
+        def fake_chat(messages, max_tokens, tools=True, deadline=None):
+            calls.append((tools, deadline, messages[-1]))
+            if len(calls) == 1:
+                return _resp(calls=[("kpis", {"view": "mcp"})])
+            if len(calls) == 2:
+                raise httpx.ReadTimeout("slow")
+            return _final("53,642 MCP servers are reachable [1].")
+        with mock.patch.object(ag, "_chat", side_effect=fake_chat):
+            out = ag.run("how many MCP servers work (slow)?", ip="7.7.7.3")
+        self.assertNotIn("error", out)
+        self.assertIn("53,642", out["text"])
+        self.assertEqual(out["data"]["sources"][0]["tool"], "kpis")
+        self.assertEqual(len(calls), 3)
+        tools, deadline, last_msg = calls[2]
+        self.assertFalse(tools)
+        self.assertEqual(last_msg["content"], ag.ANSWER_NOW)
+        # the answer call gets the time kept for it, not the tool turns' earlier cut-off
+        self.assertAlmostEqual(deadline - calls[1][1], ag.FINAL_RESERVE_S, delta=1)
+
+    def test_timeout_on_the_answer_call_is_still_an_error(self):
+        with mock.patch.object(ag, "_chat", side_effect=[httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow")]) as chat:
+            out = ag.run("anything slow", ip="7.7.7.4")
+        self.assertEqual(out["error"][2], "ANALYST_UNAVAILABLE")
+        self.assertEqual(chat.call_count, 2)
 
     def test_more_than_six_tool_calls_are_trimmed_consistently(self):
         many = [("kpis", {"view": "all"})] * 8
