@@ -560,6 +560,31 @@ class CrawlerFailureTests(unittest.TestCase):
         self.assertTrue(result["x402"])
         self.assertEqual(client.posted, [(endpoint, {})])
 
+    def test_probe_health_asks_again_by_get_when_head_is_called_a_bad_request(self):
+        endpoint = "https://api.example.test/v1/convert"
+        challenge = {"x402Version": 2, "resource": {"url": endpoint}, "accepts": [{
+            "scheme": "exact", "network": "eip155:8453", "amount": "10000",
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "payTo": "0x95de884E9eb3F90E496200693d94a636942a130D"}]}
+        for get_status, expected in ((402, ("ok", 402, True)), (400, ("degraded", 400, False)),
+                                     (200, ("degraded", 400, False)), (500, ("degraded", 400, False))):
+            class Client:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def head(self, _url):
+                    return _Response(400)
+
+                def get(self, _url, status=get_status):
+                    return _Response(status, challenge if status == 402 else None)
+
+            with self.subTest(get_status=get_status), patch.object(crawlers.httpx, "Client", return_value=Client()):
+                result = crawlers.probe_health(endpoint, inspect_payment=False)
+                self.assertEqual((result["status"], result["http_status"], result["x402"]), expected)
+
     def test_probe_health_empty_post_input_error_is_degraded(self):
         endpoint = "https://api.example.test/v1/scan"
 

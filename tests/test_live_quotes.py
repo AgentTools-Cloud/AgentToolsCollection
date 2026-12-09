@@ -106,6 +106,21 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         rel = {"resource": {"url": "/task?task=x"}}
         self.assertTrue(crawlers._challenge_matches_url(rel, ORIGIN + "/sentiment", True))
 
+    def test_the_same_resource_written_over_plain_http_or_relatively_matches(self):
+        url = ORIGIN + "/sentiment"
+        plain = "http://seller.example/sentiment"
+        for resource in (plain, "/sentiment", "sentiment"):
+            for obj in ({"resource": {"url": resource}}, {"accepts": [{"resource": resource}]}):
+                with self.subTest(resource=resource, obj=obj):
+                    self.assertTrue(crawlers._challenge_matches_url(obj, url))
+                    self.assertTrue(crawlers._challenge_matches_url(obj, url, True))
+        for resource in ("http://relay.example/sentiment", "http://seller.example:8080/sentiment",
+                         "http://seller.example/other", "/other", "http://[bad/sentiment"):
+            with self.subTest(resource=resource):
+                self.assertFalse(crawlers._challenge_matches_url({"resource": {"url": resource}}, url))
+        # Asked over plain HTTP, a challenge naming https is another address.
+        self.assertFalse(crawlers._challenge_matches_url({"resource": {"url": url}}, plain))
+
     def test_quotes_are_memoised_only_within_a_pass(self):
         seen = []
         with crawlers.memoised_quotes():

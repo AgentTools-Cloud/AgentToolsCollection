@@ -1006,6 +1006,13 @@ def probe_health(url, well_known=None, inspect_payment=True,
                     if r.status_code in (404, 405, 501):
                         method = "GET"
                         r = c.get(t)
+                    elif r.status_code == 400:
+                        # Some paid resources call HEAD itself a bad request
+                        # and quote on GET. Any other GET answer leaves the
+                        # 400 standing: it says no more than the 400 did.
+                        again = c.get(t)
+                        if again.status_code == 402:
+                            method, r = "GET", again
                     dt = int((time.monotonic() - t0) * 1000)
                     sc = r.status_code
                     if t == url and sc in (404, 405, 501):
@@ -2511,13 +2518,25 @@ def _challenge_matches_url(obj: Any, url: str, same_origin: bool = False) -> boo
             for item in value:
                 collect(item, depth + 1)
 
+    def named(resource):
+        # The resource as the URL that was asked writes it: resolved when
+        # relative, and https when the seller, behind a proxy that ends TLS,
+        # built it from the plain-HTTP request it saw.
+        try:
+            resource = urljoin(url, resource)
+        except ValueError:
+            return resource
+        if url[:8].lower() == "https://" and resource[:7].lower() == "http://":
+            resource = "https://" + resource[7:]
+        return resource
+
     collect(obj)
     if same_origin:
         return not resources or all(
-            _same_origin(urljoin(url, resource), url) for resource in resources
+            _same_origin(named(resource), url) for resource in resources
         )
     return not resources or all(
-        _endpoint_url_key(resource) == _endpoint_url_key(url)
+        _endpoint_url_key(named(resource)) == _endpoint_url_key(url)
         for resource in resources
     )
 
