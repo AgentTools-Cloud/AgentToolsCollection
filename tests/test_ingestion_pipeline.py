@@ -112,9 +112,23 @@ class EndpointValidationTests(OfflineTestCase):
             "https://api.example/{tenant}/mcp",
             "https://${HOST}.example/mcp",
             "https://api.example/mcp?key={API_KEY}",
+            "https://api.example/mcp/%7Bserver_id%7D",
+            "https://api.example/w/%7bworkspace%7d/mcp",
+            "https://api.example/mcp/<your_unique_id>",
+            "https://api.example/mcp/%3Cid%3E",
+            "https://api.example/v1/listings/:id/readme",
+            "https://api.example/v1/score/:address",
         ):
             with self.subTest(endpoint=endpoint):
                 self.assert_rejected(endpoint, "needs_configuration:url_template")
+        for endpoint in (
+            "https://api.example:8443/v1/models/text:predict",
+            "https://api.example/v1/items/:42",
+            "https://api.example/mcp?key=%3CYOUR_API_KEY%3E",  # dropped with its query when written
+            "https://api.example/mcp?callback=https://b.example/:id",
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertIsNone(ingestion.validate_endpoint(endpoint))
 
     def test_rejects_underscore_authorities(self):
         for host in ("bad_host.example", "api.bad_domain.example"):

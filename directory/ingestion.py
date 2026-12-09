@@ -4,9 +4,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import idna
 
@@ -61,10 +62,24 @@ def resolve_issue(conn, kind, source, row):
                  (int(time.time()), kind, source, identity(row)))
 
 
+# A placeholder nobody filled in. In the host or path: {tenant} or <id>, also
+# percent-encoded (%7Bid%7D is what a URL library makes of {id}), and a segment
+# like /:id. In the query only a written-out brace counts, as before: a key
+# parameter holding <YOUR_KEY> is dropped when the listing is written.
+_TEMPLATE_RE = re.compile(r'[{}]|<[^<>]*>')
+_TEMPLATE_SEGMENT_RE = re.compile(r'/:[A-Za-z_]\w*(?=/|$)')
+
+
+def _is_url_template(value):
+    head = value.split('?', 1)[0].split('#', 1)[0]
+    return bool('{' in value or '}' in value
+                or _TEMPLATE_RE.search(unquote(head)) or _TEMPLATE_SEGMENT_RE.search(head))
+
+
 def validate_endpoint(value):
     if not isinstance(value, str) or not value.strip():
         raise db.MetadataValidationError('missing_endpoint')
-    if any(ch in value for ch in '{}'):
+    if _is_url_template(value):
         raise db.MetadataValidationError('needs_configuration:url_template')
     if any(ch.isspace() for ch in value):
         raise db.MetadataValidationError('endpoint_contains_whitespace')
