@@ -17,6 +17,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -194,11 +195,29 @@ class EndpointValidationTests(OfflineTestCase):
         self.assertEqual(len({db._exact_endpoint(target) for target in targets}), len(targets))
 
 
+def _settle_search_term_flushes():
+    """Let a background flush of search terms finish, and drop what is still pending.
+
+    A search made during a test can start that flush (directory.search_terms); it
+    writes search-terms.db next to the test's database. Removing the temporary
+    directory while it writes fails with "Directory not empty", and terms left
+    pending would be flushed into a later test's directory.
+    """
+    from directory import search_terms
+    for thread in threading.enumerate():
+        if thread.name == "search-terms-flush" and thread is not threading.current_thread():
+            thread.join(10)
+    with search_terms._lock:
+        search_terms._pending.clear()
+        search_terms._pending_tags.clear()
+
+
 class TemporaryDatabaseTestCase(OfflineTestCase):
     def setUp(self):
         super().setUp()
         temporary = tempfile.TemporaryDirectory(prefix="ingestion-pipeline-")
         self.addCleanup(temporary.cleanup)
+        self.addCleanup(_settle_search_term_flushes)  # runs before the directory is removed
         self.path = str(Path(temporary.name) / "test.db")
         self.enterContext(patch.dict(os.environ, {
             "AGENT_TOOLS_DB_PATH": self.path,
@@ -331,6 +350,30 @@ class TemporaryDatabaseTestCase(OfflineTestCase):
             f"SELECT rowid FROM {FTS[kind]} WHERE {FTS[kind]} MATCH ?",
             ('"' + row["name"] + '"',),
         ), [])
+
+
+class TemporaryDatabaseCleanupTests(TemporaryDatabaseTestCase):
+    def setUp(self):
+        self.late = {}
+        self.addCleanup(self.assert_flush_was_waited_for)  # registered first: runs once the directory is gone
+        super().setUp()
+
+    def assert_flush_was_waited_for(self):
+        self.late["thread"].join(5)
+        self.assertIsNone(self.late.get("error"), "the directory was removed under a running flush")
+
+    def test_a_search_term_flush_still_writing_is_waited_for(self):
+        directory = Path(self.path).parent
+
+        def late_flush():
+            threading.Event().wait(0.3)  # time.sleep is patched in these tests
+            try:
+                (directory / "search-terms.db").write_text("x")
+            except OSError as exc:
+                self.late["error"] = exc
+
+        self.late["thread"] = threading.Thread(target=late_flush, name="search-terms-flush", daemon=True)
+        self.late["thread"].start()
 
 
 class IngestionBatchTests(TemporaryDatabaseTestCase):
