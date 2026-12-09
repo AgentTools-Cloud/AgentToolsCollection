@@ -513,6 +513,10 @@ class SearchTermTests(unittest.TestCase):
         with search_terms._lock:  # searches made by other tests
             search_terms._pending.clear()
             search_terms._pending_tags.clear()
+            # Start the flush window now. After 30 s without a search (other tests), the first
+            # record() hands its row to a background flush that may still be writing when the
+            # test's own flush() returns empty-handed and the test reads the database.
+            search_terms._last_flush = time.monotonic()
         search_terms._salt_cache = search_terms._script_key_cache = None
         self.tmp = tempfile.TemporaryDirectory()
         self._old = os.environ.get("AGENT_TOOLS_SEARCH_TERMS_DB")
