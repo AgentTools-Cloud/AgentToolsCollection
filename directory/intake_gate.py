@@ -207,6 +207,32 @@ def decide(kind, first, second, problem):
     return "manual"
 
 
+# ---------------------------------------------------------------- Apify Actors
+
+APIFY_MCP = ("Apify Actor 的定义声明了 MCP 端点（latest build 的 webServerMcpPath=%s），standby 已启用、未弃用；"
+             "按 Apify 来源惯例收录 standby 根地址，调用需 Apify API Token")
+APIFY_NO_MCP = ("Apify Actor 的定义没有声明 MCP 端点（latest build 无 webServerMcpPath），standby 地址只是普通 HTTP 接口，"
+                "只回 Apify 通用的缺 Token 401；商店的 MCP 分类不等于 MCP 端点，按规则不收录")
+
+
+def apify_decision(cand):
+    """An Apify Store Actor the probe could not confirm is settled by its own build definition (2026-12-09).
+    Its standby address answers a missing token with Apify's generic 401 whether or not it serves MCP, and the
+    Store's MCP category is self-assigned, so the reviewers cannot tell and it ended up "manual" every day.
+    Returns (decision, verdict object, facts); None for any other candidate, and when the definition cannot be
+    read or does not belong to this address: those are reviewed as usual."""
+    if cand["kind"] != "mcp" or cand.get("source") != "apify":
+        return None
+    facts = crawlers.apify_mcp_declaration(cand.get("source_id"))
+    if facts is None or not db.same_listing_address(facts["standby_url"] or "", cand["address"]):
+        return None
+    if not facts["mcp_path"]:
+        return "refuse", {"verdict": "not_mcp", "reason": APIFY_NO_MCP}, facts
+    if facts["standby"] and facts["public"] and not facts["deprecated"]:
+        return "write", {"verdict": "mcp", "reason": APIFY_MCP % facts["mcp_path"]}, facts
+    return None
+
+
 # ---------------------------------------------------------------- outcomes
 
 def _submission_id(cand):
@@ -387,6 +413,12 @@ def run(limit=300, workers=4):
         if confirmed:
             count("confirmed")
             apply(cand, "write", {"verdict": cand["kind"], "reason": "目录自己的探测已确认"}, {"evidence": payload}, {})
+            return
+        settled = apify_decision(cand)
+        if settled:
+            decision, verdict_obj, facts = settled
+            count("apify")
+            apply(cand, decision, verdict_obj, {"evidence": dict(payload, APIFY=facts)}, {})
             return
         try:
             result = full_review(cand, row, rec, payload)

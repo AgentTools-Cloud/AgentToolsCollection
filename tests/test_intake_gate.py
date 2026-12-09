@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from directory import db, ingestion, intake_gate, jobs, notices, routes
 from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row, _upsert
 from test_submission_routes import _client, _noop_public_url, _route_database
@@ -281,6 +282,84 @@ class RunTests(GateTestCase):
             result = intake_gate.run(limit=10, workers=1)
         self.assertEqual((collect.call_count, result["errors"], result["selected"]), (1, 1, 1))
         self.assertEqual(self.candidates()[0]["state"], "pending")
+
+    def test_an_apify_actor_is_settled_by_its_own_definition_not_by_reviewers(self):
+        declared = {"mcp_path": "/mcp", "standby": True, "public": True, "deprecated": False, "build": "b1"}
+        actors = {"dev/serves-mcp": declared, "dev/plain-http": dict(declared, mcp_path=None),
+                  "dev/switched-off": dict(declared, standby=False), "dev/unreadable": None,
+                  "dev/moved": dict(declared, standby_url="https://dev--renamed.apify.actor")}
+        for source_id in actors:
+            label = source_id.split("/")[1]
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label, "https://dev--%s.apify.actor" % label,
+                                         source="apify", source_id=source_id))
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "elsewhere", source_id="dev/serves-mcp"))  # not Apify's proposal
+
+        def declaration(source_id):
+            facts = actors[source_id]
+            return facts and {"standby_url": "https://dev--%s.apify.actor" % source_id.split("/")[1], **facts}
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": {"http": 401}}, False
+
+        reviewed = []
+
+        def full_review(cand, row, rec, payload):
+            reviewed.append(row["name"])
+            return {"first": {"verdict": "undecidable"}, "second": {"verdict": "undecidable", "confidence": "low"},
+                    "trace": [], "turns": 1, "problem": None, "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate.crawlers, "apify_mcp_declaration", declaration),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=2)
+        self.assertEqual(sorted(reviewed), ["elsewhere", "moved", "switched-off", "unreadable"])
+        self.assertEqual((result["apify"], result["write"], result["refuse"], result["manual"]), (2, 1, 1, 4))
+        states = {c["address"].split("--")[-1].split(".")[0]: (c["state"], c["verdict"]) for c in self.candidates()}
+        self.assertEqual(states["serves-mcp"], ("approved", "mcp"))
+        self.assertEqual(states["plain-http"], ("rejected", "not_mcp"))
+        self.assertEqual([r["slug"] for r in self.listings("mcp")], ["serves-mcp"])
+        (review,) = self.query("SELECT model, verdict, evidence_json FROM agent_reviews")
+        self.assertEqual((review["model"], review["verdict"]), ("agent:intake", "mcp"))
+        self.assertEqual(json.loads(review["evidence_json"])["APIFY"]["mcp_path"], "/mcp")
+        # Refused like any other: the next crawl proposing the Actor is skipped.
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "plain-http", "https://dev--plain-http.apify.actor",
+                                     source="apify", source_id="dev/plain-http"))
+        self.assertEqual({c["state"] for c in self.candidates() if "plain-http" in c["address"]}, {"rejected"})
+
+    def test_the_apify_definition_is_read_from_the_latest_build(self):
+        builds = {"b1": {"actorDefinition": {"webServerMcpPath": " /mcp ", "usesStandbyMode": True}},
+                  "b2": {"actorDefinition": {"usesStandbyMode": True}}, "b3": {}}
+        actors = {"dev~mcp": "b1", "dev~http": "b2", "dev~old": "b3", "dev~untagged": None}
+        asked = []
+
+        def respond(request):
+            asked.append(request.url.path)
+            kind, _, key = request.url.path.removeprefix("/v2/").partition("/")
+            if kind == "acts" and key in actors:
+                tagged = {"latest": {"buildId": actors[key]}} if actors[key] else {"beta": {"buildId": "b1"}}
+                return httpx.Response(200, json={"data": {
+                    "taggedBuilds": tagged, "isPublic": True, "isDeprecated": False,
+                    "actorStandby": {"isEnabled": True},
+                    "standbyUrl": "https://%s.apify.actor" % key.replace("~", "--")}})
+            if kind == "actor-builds" and key in builds:
+                return httpx.Response(200, json={"data": builds[key]})
+            return httpx.Response(404, json={"error": {"type": "record-not-found"}})
+
+        real_client = httpx.Client
+        with patch.object(intake_gate.crawlers.httpx, "Client",
+                          side_effect=lambda **kw: real_client(transport=httpx.MockTransport(respond), **kw)):
+            read = intake_gate.crawlers.apify_mcp_declaration
+            self.assertEqual(read("dev/mcp"), {"mcp_path": "/mcp", "standby_url": "https://dev--mcp.apify.actor",
+                                               "standby": True, "public": True, "deprecated": False, "build": "b1"})
+            self.assertIsNone(read("dev/http")["mcp_path"])
+            for unreadable in ("dev/old", "dev/untagged", "dev/gone", "dev", "dev/../acts", None):
+                self.assertIsNone(read(unreadable), unreadable)
+        self.assertNotIn("/v2/acts/dev~..", " ".join(asked))
 
     def test_a_refusal_needs_both_reviewers(self):
         decide = intake_gate.decide

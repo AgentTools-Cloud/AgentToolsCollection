@@ -4313,6 +4313,47 @@ def fetch_apify_mcp(max_pages: int = 40, per_page: int = 100,
 
 MCP_CRAWLERS["apify"] = fetch_apify_mcp
 
+APIFY_BUILD_API = "https://api.apify.com/v2/actor-builds/{build}"
+_APIFY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def apify_mcp_declaration(source_id: Any) -> dict | None:
+    """What an Apify Actor's latest build declares about MCP (public API, no token).
+
+    The Store's MCP category is self-assigned and every standby address answers
+    a missing token with the same 401, so neither tells an MCP server from a
+    plain HTTP Actor. The build's own definition does: ``webServerMcpPath``.
+    Returns None when the Actor or its definition cannot be read.
+    """
+    user, _, name = str(source_id or "").partition("/")
+    if not (_APIFY_NAME_RE.match(user) and _APIFY_NAME_RE.match(name)):
+        return None
+    try:
+        with httpx.Client(timeout=TIMEOUT,
+                          headers={"User-Agent": UA, "Accept": "application/json"}) as c:
+            r = c.get(APIFY_ACT_API.format(user=user, name=name))
+            act = ((r.json() or {}).get("data") or {}) if r.status_code == 200 else {}
+            build = ((act.get("taggedBuilds") or {}).get("latest") or {}).get("buildId")
+            if not (isinstance(build, str) and build.isalnum()):
+                return None
+            r = c.get(APIFY_BUILD_API.format(build=build))
+            definition = (((r.json() or {}).get("data") or {}).get("actorDefinition")
+                          if r.status_code == 200 else None)
+            if not isinstance(definition, dict):
+                return None
+            path = definition.get("webServerMcpPath")
+            standby_url = act.get("standbyUrl")
+            return {
+                "mcp_path": path.strip() if isinstance(path, str) and path.strip() else None,
+                "standby_url": standby_url if isinstance(standby_url, str) else None,
+                "standby": bool((act.get("actorStandby") or {}).get("isEnabled")),
+                "public": act.get("isPublic") is True,
+                "deprecated": bool(act.get("isDeprecated")),
+                "build": build,
+            }
+    except Exception:  # noqa: BLE001 - unreadable: the caller reviews it the usual way
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Remote-endpoint helpers shared by directory crawlers whose listings carry a
