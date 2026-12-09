@@ -19,6 +19,11 @@ class StaleSourceBinding(RuntimeError):
     """Proven old discovery relationship; not a failed primary update."""
 
 
+# A source that names a listing's current endpoint has stopped naming an old one
+# once the old one went unreported this long (the source is read daily).
+SOURCE_CAUGHT_UP_AFTER = 2 * 86400
+
+
 def _reconcile_existing_target(conn, kind, endpoint, binding, target, owners):
     """Repair only an unambiguous pointer after an unowned registry refresh.
 
@@ -204,4 +209,12 @@ def upsert_listing(conn, kind, row):
     # names this entity. The supplemental binding represents all other aliases.
     conn.execute('UPDATE listing_sources SET last_seen=? WHERE kind=? AND listing_id=? '
                  'AND source="wellknown" AND source_id=?', (now, kind, target['id'], sid))
+    # The source caught up: it names the listing's current endpoint and no
+    # longer the old one, so the mismatch is over. Nothing else closes that
+    # warning; a later report of the old endpoint reopens it.
+    current = digest(db._exact_endpoint(target['endpoint_url'] or ''))
+    conn.execute('UPDATE source_endpoint_warnings SET resolved_at=? '
+                 'WHERE kind=? AND listing_id=? AND identity_hash=? AND current_endpoint_hash=? '
+                 'AND old_endpoint_hash NOT IN (?,?) AND last_seen<? AND resolved_at IS NULL',
+                 (now, kind, target['id'], ih, current, eh, current, now - SOURCE_CAUGHT_UP_AFTER))
     return created, int(target['id'])

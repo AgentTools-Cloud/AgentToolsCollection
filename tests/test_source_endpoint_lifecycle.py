@@ -5,7 +5,7 @@ import json
 from unittest.mock import patch
 
 import httpx
-from directory import a2a, db, ingestion, source_lifecycle as lifecycle
+from directory import a2a, db, ingestion, source_lifecycle as lifecycle, wellknown_binding
 from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row, _upsert
 
 
@@ -130,6 +130,24 @@ class SourceLifecycleTests(TemporaryDatabaseTestCase):
             conn.execute(review, (lid, updated['endpoint_url'], 'keep', 200))
             self.assertEqual(lifecycle.visible_warning_rows(conn)[0]['confirmed_at'], 200)
         self.assertEqual(self.ingest_wellknown('mcp', [alias])['stale'], 1)
+
+    def test_source_naming_the_current_address_settles_its_old_warning(self):
+        row, alias, lid, _ = self.fixture(label='caught-up')
+        updated, _ = self.refresh('mcp', row, 'https://caught-up-new.example/mcp')
+        current = dict(alias, endpoint_url=updated['endpoint_url'])
+        # The old address was named too recently: it may still be advertised next to the new one.
+        self.assert_result(self.ingest_wellknown('mcp', [current]), updated=1)
+        self.assertIsNone(self.warnings()[0]['resolved_at'])
+        with db.writer() as conn:
+            conn.execute('UPDATE source_endpoint_warnings SET last_seen=last_seen-?',
+                         (wellknown_binding.SOURCE_CAUGHT_UP_AFTER + 1,))
+        self.assert_result(self.ingest_wellknown('mcp', [current]), updated=1)
+        self.assertIsNotNone(self.warnings()[0]['resolved_at'])
+        self.assertEqual(sorted(binding['state'] for binding in self.bindings()), ['active', 'stale'])
+        self.assertEqual(self.listings('mcp')[0]['endpoint_url'], updated['endpoint_url'])
+        # Named again, the old address is a mismatch again.
+        self.assertEqual(self.ingest_wellknown('mcp', [alias])['stale'], 1)
+        self.assertIsNone(self.warnings()[0]['resolved_at'])
 
     def test_stale_replay_skips_without_updating_primary_or_claiming_success(self):
         row, alias, lid, _ = self.fixture()
