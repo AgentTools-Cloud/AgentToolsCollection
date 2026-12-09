@@ -70,7 +70,7 @@ _TEMPLATE_RE = re.compile(r'[{}]|<[^<>]*>')
 _TEMPLATE_SEGMENT_RE = re.compile(r'/:[A-Za-z_]\w*(?=/|$)')
 
 
-def _is_url_template(value):
+def is_url_template(value):
     head = value.split('?', 1)[0].split('#', 1)[0]
     return bool('{' in value or '}' in value
                 or _TEMPLATE_RE.search(unquote(head)) or _TEMPLATE_SEGMENT_RE.search(head))
@@ -79,7 +79,7 @@ def _is_url_template(value):
 def validate_endpoint(value):
     if not isinstance(value, str) or not value.strip():
         raise db.MetadataValidationError('missing_endpoint')
-    if _is_url_template(value):
+    if is_url_template(value):
         raise db.MetadataValidationError('needs_configuration:url_template')
     if any(ch.isspace() for ch in value):
         raise db.MetadataValidationError('endpoint_contains_whitespace')

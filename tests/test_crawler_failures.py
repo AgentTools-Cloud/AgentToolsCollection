@@ -260,6 +260,36 @@ class CrawlerFailureTests(unittest.TestCase):
         self.assertEqual(rows[0]["url"], paid_urls[0])
         self.assertNotEqual(rows[0]["url"], origin)
 
+    def test_x402scan_address_is_a_resource_that_can_be_called_as_written(self):
+        from directory import ingestion
+        origin = "https://agents.example.test"
+        accepts = [{"scheme": "exact", "network": "eip155:8453", "maxAmountRequired": "1000000",
+                    "asset": "0x" + "1" * 40, "payTo": "0x" + "2" * 40}]
+        cases = {
+            # Sorted first are two route templates; a plain resource follows.
+            "mixed": ([origin + "/api/score/%7Baddress%7D", origin + "/api/items/:id", origin + "/api/trending"],
+                      origin + "/api/trending"),
+            # Nothing but templates: the first one, which the address rule then refuses.
+            "templates": ([origin + "/api/score/{id}/detail", origin + "/api/score/%7Baddress%7D"],
+                          origin + "/api/score/%7Baddress%7D"),
+        }
+        for label, (urls, expected) in cases.items():
+            client = _Client([
+                _Response(200, {"result": {"data": {"json": [{"id": "origin-1"}]}}}),
+                _Response(200, {"result": {"data": {"json": [{
+                    "id": "origin-1", "origin": origin,
+                    "resources": [{"resource": url, "accepts": accepts} for url in urls]}]}}}),
+            ])
+            with self.subTest(label), patch.object(crawlers.httpx, "Client", return_value=client):
+                rows = crawlers.fetch_x402scan()
+                self.assertEqual(rows[0]["url"], expected)
+                self.assertEqual(rows[0]["resource_count"], len(urls))
+                if label == "templates":
+                    with self.assertRaises(db.MetadataValidationError):
+                        ingestion.validate_endpoint(rows[0]["url"])
+                else:
+                    ingestion.validate_endpoint(rows[0]["url"])
+
     @staticmethod
     def _x402scan_origin(i):
         url = f"https://o{i}.example.test"

@@ -94,6 +94,35 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         self.assertIn(("POST", "/no_body", b"{}"), posts)  # no probe_body: an empty one
         self.assertFalse(out["live_quotes_complete"])   # /no_body quoted nothing: the span only widens
 
+    def test_a_route_template_is_the_verified_address_only_when_nothing_else_quotes(self):
+        template, plain = "/score/{address}", "/trending"
+
+        def site(advertised, quoting):
+            descriptor = {"x402Version": 2,
+                          "endpoints": [{"path": path, "method": "GET"} for path in advertised]}
+
+            def handle(request):
+                path = request.url.path
+                if path in ("/.well-known/x402", "/.well-known/x402.json"):
+                    return httpx.Response(200, json=descriptor)
+                if request.method != "GET" or path not in quoting:
+                    return httpx.Response(404)
+                return httpx.Response(402, json={
+                    "x402Version": 2, "resource": {"url": ORIGIN + path},
+                    "accepts": [{"scheme": "exact", "network": "eip155:8453", "amount": "5000",
+                                 "asset": ASSET, "payTo": PAY_TO, "maxTimeoutSeconds": 60}]})
+            return handle
+
+        for advertised, quoting, expected in (
+                ((template, plain), (template, plain), plain),
+                ((plain, template), (template, plain), plain),
+                ((template, plain), (template,), template)):
+            with self.subTest(advertised=advertised, quoting=quoting):
+                out = _verify(site(advertised, quoting))
+                self.assertEqual(out["status"], "verified")
+                self.assertEqual(out["verified_url"], ORIGIN + expected)
+                self.assertEqual(len(out["live_quotes"]), len(quoting))
+
     def test_foreign_resource_in_challenge_is_refused(self):
         out = _verify(_handler(resource_host="https://relay.example"))
         self.assertNotEqual(out["status"], "verified")

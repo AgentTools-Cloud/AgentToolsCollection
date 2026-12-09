@@ -575,6 +575,25 @@ def _quality_summary(md: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _first_listable(urls: list) -> str:
+    """The first of `urls` the directory's address rule accepts; `urls[0]` when it accepts none.
+
+    Directories and seller descriptors also carry route templates
+    (/score/%7Baddress%7D, /patch/:id). A listing's address has to be callable
+    as written, so a template is used only when the site offers nothing else;
+    the address rule then refuses that row.
+    """
+    from .db import MetadataValidationError
+    from .ingestion import validate_endpoint
+    for url in urls:
+        try:
+            validate_endpoint(url)
+        except MetadataValidationError:
+            continue
+        return url
+    return urls[0]
+
+
 def fetch_x402scan() -> list:
     """Fetch the full x402scan origin list via its public tRPC endpoint.
 
@@ -757,7 +776,7 @@ def fetch_x402scan() -> list:
         elif re.search(r"(^|[./_-])mcp[./_-]|//mcp\.", origin_url.lower()):
             mcp_url = origin_url
 
-        primary_url = sorted(paid_resource_urls)[0]
+        primary_url = _first_listable(sorted(paid_resource_urls))
         rows.append({
             "slug": _host_slug(origin_url) + "-scan",
             "name": name, "url": primary_url,
@@ -2826,7 +2845,11 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
         # Descriptor URLs are untrusted metadata. A URL becomes verified only
         # after public_http reaches it and receives a parseable 402 challenge.
         if docs_seen:
+            from .ingestion import is_url_template
             probed_402 = False
+            # The first resource that quotes is the verified address, unless it
+            # is a route template (/score/{address}) and a later one is not.
+            template_pick = False
             for descriptor in docs_seen:
                 entries = _advertised_entries(descriptor)
                 if len(entries) > LIVE_QUOTE_MAX:
@@ -2893,7 +2916,8 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     "pay_to": challenge.get("pay_to"),
                     "network": challenge.get("network"),
                 })
-                if probed_402:
+                is_template = is_url_template(res_url)
+                if probed_402 and not (template_pick and not is_template):
                     continue
                 payment = challenge
                 note_declared(r, res_url)
@@ -2902,6 +2926,7 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     f"with payment requirements")
                 verified_url = res_url
                 probed_402 = True
+                template_pick = is_template
 
         # --- 2. endpoint 402 challenge ---
         # GET first. A paid resource that takes only POST answers GET with
