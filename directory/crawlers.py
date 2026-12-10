@@ -2767,11 +2767,16 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
     `verified_url` is the URL that actually returned a valid payment challenge.
     It can differ from `url` when an MCP/A2A endpoint shares an origin with a
     separate paid REST resource advertised by the descriptor.
+
+    `endpoint_http`, when `url` itself was asked: {"get": status} and, when
+    the unpaid empty POST was sent, {"post": status}. The evidence sentences
+    do not always carry the status ("no 402 challenge from endpoint").
     """
     evidence: list[str] = []
     payment: dict[str, Any] | None = None
     verified_url: str | None = None
     net_error = False
+    endpoint_http: dict[str, int] = {}
     docs_seen: list[Any] = []
     advertised_targets: list[tuple[str, str, dict | None]] = []
     declared: dict[str, dict] = {}
@@ -2942,6 +2947,8 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
             except Exception:
                 net_error = True
                 continue
+            if target == url:
+                endpoint_http["get"] = r.status_code
             if target == url and r.status_code in (404, 405, 501) and not any(
                     t[0] == url and t[1] == "POST" for t in advertised_targets[:LIVE_QUOTE_MAX]):
                 try:
@@ -2951,6 +2958,8 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 except Exception:
                     net_error = True
                     rp = None
+                if rp is not None:
+                    endpoint_http["post"] = rp.status_code
                 if rp is not None and _input_error(rp):
                     evidence.append(
                         f"endpoint {url} answers GET with {r.status_code} and an unpaid empty "
@@ -2988,19 +2997,22 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
         out = {"status": "verified" if conclusive else "uncertain",
                "evidence": evidence, "payment": payment,
                "verified_url": verified_url}
+        if endpoint_http:
+            out["endpoint_http"] = endpoint_http
         if declared:
             out["declared"] = declared
         if live_quotes:
             out["live_quotes"] = live_quotes
             out["live_quotes_complete"] = quotes_complete
         return out
+    seen = {"endpoint_http": endpoint_http} if endpoint_http else {}
     if net_error:
         return {"status": "uncertain",
                 "evidence": ["no x402 evidence; network errors during probe"],
-                "payment": None}
+                "payment": None, **seen}
     return {"status": "rejected",
             "evidence": ["no /.well-known/x402 and no 402 challenge from endpoint"],
-            "payment": None}
+            "payment": None, **seen}
 
 
 def fetch_awesome_x402() -> list:

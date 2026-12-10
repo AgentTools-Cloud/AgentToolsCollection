@@ -204,8 +204,8 @@ class RunTests(GateTestCase):
         def collect(cand):
             row = intake_gate._review_row(cand)
             name = row["name"]
-            return row, {"id": cand["id"], "endpoint_url": cand["address"],
-                         "init": {"mcp_server": "x"} if name == "ok" else {"err": "ConnectError"}}, name == "ok"
+            init = {"ok": {"mcp_server": "x"}, "late": {"http": 401}}.get(name, {"err": "ConnectError"})
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, name == "ok"
 
         verdicts = {"late": ({"verdict": "not_mcp"}, {"verdict": "mcp", "confidence": "high"}),
                     "dead": ({"verdict": "unreachable"}, {"verdict": "unreachable", "confidence": "high"}),
@@ -273,6 +273,114 @@ class RunTests(GateTestCase):
         self.assertEqual((seen[0], sorted(seen[1:3]), seen[3:]), ("sub", ["a", "b"], ["late"]))
         self.assertEqual((result["selected"], result["confirmed"], result["write"]), (4, 4, 4))
         self.assertEqual({c["state"] for c in self.candidates()}, {"approved"})
+
+    def _reopen(self, label, verdict="discontinued", days=8, kind="mcp"):
+        """A candidate judged not answering `days` ago that a source has proposed again (db.intake_hold)."""
+        with self.assertRaises(db.IntakeHeld):
+            self.propose(kind, _row(kind, label))
+        cand = [c for c in self.candidates() if "//%s." % label in c["address"]][0]
+        then = int(time.time()) - days * 86400
+        with db.writer() as conn:
+            conn.execute("UPDATE intake_candidates SET state='unreachable',verdict=?,reason='old',reviewed_at=?,"
+                         "first_seen=?,tokens_in=7 WHERE id=?", (verdict, then, then - 86400, cand["id"]))
+        with self.assertRaises(db.IntakeHeld):
+            self.propose(kind, _row(kind, label))
+        return cand["id"]
+
+    def test_new_proposals_are_reviewed_before_the_ones_looked_at_again(self):
+        older = self._reopen("older", days=9)
+        newer = self._reopen("newer", days=8)
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "fresh"))
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "sub", source="submission"))
+        ids = {c["address"].split("//")[1].split(".")[0]: c["id"] for c in self.candidates()}
+        self.assertEqual({c["state"] for c in self.candidates()}, {"pending"})
+        self.assertEqual([c["id"] for c in intake_gate._next_batch(set(), 10)], [ids["sub"]])
+        rest = [c["id"] for c in intake_gate._next_batch({ids["sub"]}, 10)]
+        self.assertEqual(rest, [ids["fresh"], older, newer])  # the reopened ones have the oldest first_seen
+
+    def test_an_unreachable_one_looked_at_again_stays_unreachable_without_the_model_while_nothing_answers(self):
+        probes = {  # label -> (init, sse)
+            "refused": ({"err": "ConnectError", "dead": True}, None),
+            "gone": ({"http": 404}, {"http": 404}),
+            "broken": ({"http": 503}, None),
+            "sseonly": ({"http": 404}, {"http": 200}),   # the GET answers: something is there
+            "gated": ({"http": 401}, None),
+            "website": ({"http": 200}, None),
+        }
+        ids = {label: self._reopen(label, verdict="unreachable" if label == "refused" else "discontinued")
+               for label in probes}
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "firsttime"))  # never reviewed: the reviewers see it even when silent
+        ids["firsttime"] = [c["id"] for c in self.candidates() if "//firsttime." in c["address"]][0]
+        probes["firsttime"] = ({"http": 404}, {"http": 404})
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            init, sse = probes[row["name"]]
+            rec = {"id": cand["id"], "endpoint_url": cand["address"], "init": init}
+            if sse is not None:
+                rec["sse"] = sse
+            return row, rec, False
+
+        reviewed = []
+
+        def full_review(cand, row, rec, payload):
+            reviewed.append(row["name"])
+            return {"first": {"verdict": "not_mcp"}, "second": {"verdict": "not_mcp", "confidence": "high"},
+                    "trace": [], "turns": 1, "problem": None, "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        before = int(time.time())
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=2)
+        self.assertEqual(sorted(reviewed), ["firsttime", "gated", "sseonly", "website"])
+        self.assertEqual((result["silent"], result["unreachable"], result["refuse"], result["tokens_in"]), (3, 3, 4, 200))
+        rows = {c["id"]: c for c in self.candidates()}
+        for label, verdict, seen in (("refused", "unreachable", "没有连上（ConnectError）"),
+                                     ("gone", "discontinued", "initialize 回 404，GET 回 404"),
+                                     ("broken", "discontinued", "initialize 回 503")):
+            cand = rows[ids[label]]
+            self.assertEqual((cand["state"], cand["verdict"], cand["tokens_in"]), ("unreachable", verdict, 7), label)
+            self.assertGreaterEqual(cand["reviewed_at"], before)  # another week before it is looked at again
+            self.assertIn(seen, cand["reason"])
+            self.assertEqual(list(json.loads(cand["review_json"])), ["evidence"])
+        self.assertEqual({rows[ids[k]]["state"] for k in ("sseonly", "gated", "website", "firsttime")}, {"rejected"})
+        self.assertEqual(self.listings("mcp"), [])
+
+    def test_what_the_probe_saw_decides_whether_nothing_answers(self):
+        silent = intake_gate.silent
+        self.assertEqual(silent("mcp", {"init": {"err": "ReadTimeout"}}), "initialize 没有连上（ReadTimeout）")
+        self.assertEqual(silent("mcp", {"init": {"http": 410}}), "initialize 回 410")
+        self.assertEqual(silent("mcp", {"init": {"http": 404}, "sse": {"err": "ConnectError", "dead": True}}),
+                         "initialize 回 404，GET 没有连上（ConnectError）")
+        for rec in ({"init": {"http": 405}, "sse": {"http": 404}}, {"init": {"http": 400}},
+                    {"init": {"http": 402}}, {"init": {"http": 200, "mcp_server": "x"}}):
+            self.assertIsNone(silent("mcp", rec), rec)
+        gone = "endpoint https://a.example/x answers GET with 404 and an unpaid empty POST with 404"
+
+        def x402(status, lines, **http):
+            return {"verify": dict({"status": status, "evidence": lines}, **({"endpoint_http": http} if http else {}))}
+
+        self.assertEqual(silent("x402", x402("uncertain", [gone], get=404, post=404)), "GET 回 404，空 POST 回 404")
+        self.assertEqual(silent("x402", x402("rejected", ["no /.well-known/x402 and no 402 challenge from endpoint"],
+                                             get=502)), "GET 回 502")
+        self.assertEqual(silent("x402", x402("uncertain", ["no x402 evidence; network errors during probe"])), "没有连上")
+        self.assertEqual(silent("x402", x402("uncertain", [
+            "host did not resolve (transient DNS or dead host): 'a.example'"])), "域名不解析")
+        for rec in (x402("rejected", ["no /.well-known/x402 and no 402 challenge from endpoint"], get=200),
+                    x402("uncertain", [gone.replace("POST with 404", "POST with 405")], get=404, post=405),
+                    x402("uncertain", [gone + ": it checks its input before asking for payment"], get=404, post=404),
+                    x402("uncertain", ["endpoint https://a.example/x returns HTTP 402 (no valid payment requirements)"],
+                         get=402),
+                    x402("verified", ["endpoint https://a.example/x returns HTTP 402 with payment requirements"]),
+                    x402("rejected", ["unsafe URL blocked: redirect target is not same-origin"]),
+                    x402("uncertain", ["well-known x402 descriptor at https://a.example/.well-known/x402 (200, x402 markers)",
+                                       gone], get=404, post=404)):
+            self.assertIsNone(silent("x402", rec), rec)
+        self.assertIsNone(silent("a2a", {"stored": {"probes": []}}))
 
     def test_what_stays_pending_is_tried_once_per_run(self):
         with self.assertRaises(db.IntakeHeld):
@@ -374,6 +482,16 @@ class RunTests(GateTestCase):
                          "manual")
         self.assertEqual(decide("a2a", {"verdict": "refused"}, {"verdict": "refused", "confidence": "high"}, None),
                          "manual")
+
+    def test_an_mcp_address_that_is_gone_is_not_written_on_the_model_s_word(self):
+        decide = intake_gate.decide
+        yes = {"verdict": "mcp", "confidence": "high"}
+        self.assertEqual(decide("mcp", {"verdict": "undecidable"}, yes, None, "initialize 回 404，GET 回 404"), "manual")
+        self.assertEqual(decide("mcp", {"verdict": "undecidable"}, yes, None, None), "write")
+        # x402: the prompt lets a documented endpoint be failing for now
+        self.assertEqual(decide("x402", None, {"verdict": "x402", "confidence": "medium"}, None, "没有连上"), "write")
+        self.assertEqual(decide("mcp", {"verdict": "not_mcp"}, {"verdict": "not_mcp", "confidence": "high"}, None,
+                                "initialize 回 404，GET 回 404"), "refuse")
 
 
 class PromptTests(TemporaryDatabaseTestCase):

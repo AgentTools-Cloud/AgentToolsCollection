@@ -123,6 +123,28 @@ class VerifyLiveQuotesTests(unittest.TestCase):
                 self.assertEqual(out["verified_url"], ORIGIN + expected)
                 self.assertEqual(len(out["live_quotes"]), len(quoting))
 
+    def test_the_result_says_what_the_address_itself_answered(self):
+        def site(get, post=None, down=False):
+            def handle(request):
+                if down:
+                    raise httpx.ConnectError("refused")
+                if request.url.path != "/task":
+                    return httpx.Response(404)
+                return httpx.Response(get if request.method == "GET" else post)
+            return handle
+
+        gone = _verify(site(404, 404))
+        self.assertEqual((gone["status"], gone["endpoint_http"]), ("uncertain", {"get": 404, "post": 404}))
+        self.assertEqual(gone["evidence"],
+                         [f"endpoint {ORIGIN}/task answers GET with 404 and an unpaid empty POST with 404"])
+        for get in (200, 502):  # the sentence is the same for a web page and for a broken server
+            out = _verify(site(get))
+            self.assertEqual((out["status"], out["endpoint_http"]), ("rejected", {"get": get}))
+            self.assertEqual(out["evidence"], ["no /.well-known/x402 and no 402 challenge from endpoint"])
+        down = _verify(site(0, down=True))
+        self.assertEqual(down["evidence"], ["no x402 evidence; network errors during probe"])
+        self.assertNotIn("endpoint_http", down)
+
     def test_foreign_resource_in_challenge_is_refused(self):
         out = _verify(_handler(resource_host="https://relay.example"))
         self.assertNotEqual(out["status"], "verified")

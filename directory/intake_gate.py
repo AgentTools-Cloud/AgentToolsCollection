@@ -12,6 +12,9 @@ where every proposed address keeps one row and its outcome. This job decides the
   yes -> written; both say no -> "rejected", not written; a crawl proposing the address again is skipped,
   a submission of it is reviewed again; nothing answered -> "unreachable", looked at again when proposed
   after a week; anything else -> "manual", counted in Notice and decided with `jobs intake-resolve`.
+- an "unreachable" one looked at again (2026-12-10): when the probe still gets no answer for a service
+  (no connection, the address gone, a server error) it stays "unreachable" without a model call; the
+  reviewers are asked only when something answers. New proposals are reviewed before these.
 
 It runs when a crawl job ends (crawl, crawl-code, m8ven-leads, reverify) and as soon as a submission is queued
 (db.request_intake_review, agent-tools-intake-review.path); 2026-12-02, in place of the hourly timer.
@@ -22,6 +25,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import threading
 import time
 from collections import Counter
@@ -194,17 +198,74 @@ def full_review(cand, row, rec, payload):
                       "completion_tokens": u1["completion_tokens"] + u2["completion_tokens"]}}
 
 
-def decide(kind, first, second, problem):
+def decide(kind, first, second, problem, quiet=None):
+    """`quiet`: what silent() saw at the address, None when something answered there."""
     v2, v1 = (second or {}).get("verdict"), (first or {}).get("verdict")
     if (second or {}).get("confidence") not in ("high", "medium") or problem:
         return "manual"
     if v2 == kind:
-        return "write"
+        # An MCP address is listed because it answers as one or is gated; one that is gone or does not connect
+        # does neither, whatever another path on its host does (12-10: a root address answering 404 was written
+        # because /mcp beside it worked). x402 differs: VERDICTS lets a documented endpoint be failing for now.
+        return "manual" if quiet and kind == "mcp" else "write"
     if v2 == "unreachable":
         return "unreachable"
     if v2 == v1 == "not_" + kind:
         return "refuse"
     return "manual"
+
+
+# ---------------------------------------------------------------- nothing answers
+
+PARKED = ("unreachable", "discontinued")  # the verdict a candidate keeps while it waits in state "unreachable"
+GONE = (404, 410)
+STILL_SILENT = "一周后重查，地址上仍然没有服务应答（%s）；不交模型审，继续按连不上保留"
+_X402_NOTHING = re.compile(r"host did not resolve|no x402 evidence; network errors during probe$|"
+                           r"no /\.well-known/x402 and no 402 challenge from endpoint$|"
+                           r"endpoint \S+ answers GET with \d+ and an unpaid empty POST with \d+$")
+
+
+def _parked(cand):
+    """Reviewed before and left as not answering; db.intake_hold made it pending again when a source proposed
+    the address a week or more later."""
+    return bool(cand.get("reviewed_at")) and cand.get("verdict") in PARKED
+
+
+def _reply(http, err=None):
+    return "回 %s" % http if http is not None else "没有连上（%s）" % (err or "无应答")
+
+
+def _no_service(http):
+    return http is None or http in GONE or http >= 500
+
+
+def silent(kind, rec):
+    """What the directory's own probe saw when nothing at the address answers for a service: no connection,
+    the address gone (404, 410) or a server error. None when something answered, and for A2A, whose probes
+    are not summarised here. Any other reply (200, 400, 401, 402, 403, 405 ...) is for the reviewers."""
+    if kind == "mcp":
+        init, sse = rec.get("init") or {}, rec.get("sse")
+        if not _no_service(init.get("http")):
+            return None
+        seen = "initialize " + _reply(init.get("http"), init.get("err"))
+        if sse is not None:  # asked when initialize got 404: an SSE-only server answers the GET
+            if not _no_service(sse.get("http")):
+                return None
+            seen += "，GET " + _reply(sse.get("http"), sse.get("err"))
+        return seen
+    if kind == "x402":
+        verify = rec.get("verify") or {}
+        lines = [str(e) for e in verify.get("evidence") or []]
+        if verify.get("status") == "verified" or not lines or not all(_X402_NOTHING.match(e) for e in lines):
+            return None  # a descriptor, a 402 of any kind, an input check, a redirect: something is there
+        asked = verify.get("endpoint_http") or {}
+        codes = [asked[k] for k in ("get", "post") if asked.get(k) is not None]
+        if not all(_no_service(code) for code in codes):
+            return None
+        if not codes:
+            return "域名不解析" if lines[0].startswith("host did not resolve") else "没有连上"
+        return "GET " + _reply(asked.get("get")) + ("，空 POST " + _reply(asked["post"]) if "post" in asked else "")
+    return None
 
 
 # ---------------------------------------------------------------- Apify Actors
@@ -358,10 +419,14 @@ def _submitted(cand):
 
 
 def _next_batch(taken, limit):
-    """Pending candidates this run has not taken yet, oldest first; submissions go first, in a batch of their own."""
+    """Pending candidates this run has not taken yet. Submissions go first, in a batch of their own; then
+    proposals never reviewed, oldest first; then the ones reviewed before and reopened, longest-waiting first
+    (12-10: about 5,400 "unreachable" ones came due on one night and, being the oldest rows, held that day's
+    new proposals back until the evening)."""
     with closing(db.connect(read_only=True)) as conn:
         rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM intake_candidates WHERE state='pending' ORDER BY first_seen, id")]
+            "SELECT * FROM intake_candidates WHERE state='pending' "
+            "ORDER BY reviewed_at IS NOT NULL, COALESCE(reviewed_at, first_seen), first_seen, id")]
     rows = [r for r in rows if r["id"] not in taken]
     return ([r for r in rows if _submitted(r)] or rows)[:limit]
 
@@ -420,6 +485,12 @@ def run(limit=300, workers=4):
             count("apify")
             apply(cand, decision, verdict_obj, {"evidence": dict(payload, APIFY=facts)}, {})
             return
+        quiet = silent(cand["kind"], rec)
+        if quiet and _parked(cand):
+            count("silent")
+            apply(cand, "unreachable", {"verdict": cand["verdict"], "reason": STILL_SILENT % quiet},
+                  {"evidence": payload}, {})
+            return
         try:
             result = full_review(cand, row, rec, payload)
         except Exception as exc:  # noqa: BLE001 - retried next run
@@ -427,7 +498,7 @@ def run(limit=300, workers=4):
             count("errors")
             return
         tokens(result["usage"])
-        decision = decide(cand["kind"], result["first"], result["second"], result["problem"])
+        decision = decide(cand["kind"], result["first"], result["second"], result["problem"], quiet)
         apply(cand, decision, result["second"], {"evidence": payload, "first": result["first"],
                                                  "second": result["second"], "trace": result["trace"],
                                                  "problem": result["problem"]}, result["usage"])
