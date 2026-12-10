@@ -233,6 +233,21 @@ class UpsertKeepsLiveQuoteTests(TemporaryDatabaseTestCase):
             return dict(c.execute("SELECT * FROM services WHERE slug='seller-scan'"
                                   ).fetchone())
 
+    def test_a_route_template_is_not_kept_as_the_second_address(self):
+        def write(mcp_url):
+            with db.writer() as c:
+                db.upsert_service(c, {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/task",
+                                      "source": "x402scan", "source_id": "o1", "mcp_url": mcp_url})
+            with closing(db.connect()) as c:
+                return c.execute("SELECT mcp_url FROM services WHERE slug='seller-scan'").fetchone()[0]
+
+        self.assertEqual(write(ORIGIN + "/mcp"), ORIGIN + "/mcp")
+        for template in (ORIGIN + "/x402/screen/:address", ORIGIN + "/api/mcp/{tenant_slug}",
+                         ORIGIN + "/mcp/%7Bserver_id%7D"):
+            with self.subTest(template=template):
+                self.assertIsNone(write(template))  # the listing stays, the field goes
+                self.assertEqual(write(ORIGIN + "/mcp"), ORIGIN + "/mcp")
+
     def test_older_copy_keeps_live_quote(self):
         self._seed()
         row = self._crawl(self.LIVE_AT - 86400 * 20)

@@ -1954,6 +1954,13 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
             raise MetadataValidationError("invalid service endpoint")
         row["url"] = canonical_url
     if row.get("mcp_url"):
+        from .ingestion import is_url_template
+        if is_url_template(row["mcp_url"]):
+            # The second address is optional and a route template is not an address (/score/:address,
+            # /mcp/{tenant}): the listing is kept without it. Health checks a listing at its mcp_url, so six
+            # listings showed degraded whatever their paid resource did (12-09), and a source wrote one back.
+            row["mcp_url"] = None
+    if row.get("mcp_url"):
         canonical_mcp_url = _exact_endpoint(row["mcp_url"])
         if not canonical_mcp_url:
             raise MetadataValidationError("invalid MCP endpoint")

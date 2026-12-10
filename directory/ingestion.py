@@ -80,6 +80,11 @@ def validate_endpoint(value):
     if not isinstance(value, str) or not value.strip():
         raise db.MetadataValidationError('missing_endpoint')
     if is_url_template(value):
+        # A free tunnel is refused as one whatever its path looks like (12-10: 2,234 x402scan tunnel rows
+        # whose first route is a template moved to the template group when that check learnt %7B..%7D).
+        from .crawlers import is_rejected_tunnel_host
+        if is_rejected_tunnel_host(value):
+            raise db.MetadataValidationError('temporary_tunnel')
         raise db.MetadataValidationError('needs_configuration:url_template')
     if any(ch.isspace() for ch in value):
         raise db.MetadataValidationError('endpoint_contains_whitespace')

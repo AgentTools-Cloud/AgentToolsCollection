@@ -131,6 +131,14 @@ class EndpointValidationTests(OfflineTestCase):
             with self.subTest(endpoint=endpoint):
                 self.assertIsNone(ingestion.validate_endpoint(endpoint))
 
+    def test_a_refused_tunnel_is_named_as_one_even_when_its_path_is_a_template(self):
+        for endpoint in ("https://abc.lhr.life/api/%7Bid%7D", "https://abc.loca.lt/score/:address",
+                         "https://abc.free.pinggy.link/mcp/{tenant}"):
+            with self.subTest(endpoint=endpoint):
+                self.assert_rejected(endpoint, "temporary_tunnel")
+        # a tunnel the directory accepts keeps the template reason
+        self.assert_rejected("https://abc.ngrok-free.dev/api/%7Bid%7D", "needs_configuration:url_template")
+
     def test_rejects_underscore_authorities(self):
         for host in ("bad_host.example", "api.bad_domain.example"):
             with self.subTest(host=host):
