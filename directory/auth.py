@@ -775,6 +775,7 @@ _FIELD_LABELS = {
     "resources": "Resources (JSON array)",
     "well_known_url": "x402 descriptor URL",
     "openapi_url": "OpenAPI URL",
+    "call_example": "Paid call example (JSON) — only when the paid call is another address than this listing's",
 }
 
 
@@ -909,7 +910,7 @@ def _edit_context(request, kind, slug, user, row, host, saved=None, error=None):
             if name not in values:
                 continue
             value = values[name]
-            if name == "resources":
+            if name in ("resources", "call_example"):
                 value = json.dumps(value, ensure_ascii=False, indent=2) if value is not None else ""
             interface_fields.append({"name": name, "label": _FIELD_LABELS[name], "value": value})
     with db.connect(read_only=True) as conn:

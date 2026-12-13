@@ -226,7 +226,25 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
         checked = last_check_at_address(row)
         quoted = row.get('live_quote_at')
         from . import owner_declarations
-        if checked == 402:
+        owner_example = owner_declarations.verified_call_example(row)
+        if owner_example:
+            # The owner named the paid call and it answered 402 when we tried it: that outranks
+            # everything read from the outside.
+            owner_body = None
+            if owner_example['method'] == 'POST':
+                owner_body = ('{}' if owner_example['body'] is None else
+                              json.dumps(owner_example['body'], ensure_ascii=False, separators=(',', ':')))
+            example = {'url': owner_example['url'], 'method': owner_example['method'], 'basis': 'owner_declaration'}
+            command = (owner_example['url'], owner_example['method'], owner_body)
+            shown_declaration = None
+            comment = "# expect HTTP 402 Payment Required " + (
+                price_hint if price_min is not None and price_min == row.get("price_max")
+                else "(price advertised in the 402 response)")
+            verified_on = owner_example.get('checked_at')
+            note = ("The owner of this listing declared this call; we sent it once without payment and got a valid 402"
+                    + (time.strftime(" on %Y-%m-%d", time.gmtime(verified_on))
+                       if isinstance(verified_on, int) and not isinstance(verified_on, bool) else "") + ".")
+        elif checked == 402:
             example['basis'] = 'availability_check'
         elif declared:
             example['basis'] = 'seller_declaration'

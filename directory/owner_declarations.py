@@ -14,10 +14,17 @@ import httpx
 from . import public_http
 from .url_identity import exact_endpoint
 
-FIELDS = ('method', 'price_usdc', 'resources', 'well_known_url', 'openapi_url')
+FIELDS = ('method', 'price_usdc', 'resources', 'well_known_url', 'openapi_url', 'call_example')
 METHODS = ('GET', 'POST')
 MAX_RESOURCES = 50
 MAX_BYTES = 65536
+MAX_EXAMPLE_BODY = 4096
+# Two kinds of declaration. The first five fields describe the listing address as the paid resource.
+# call_example is for a listing whose address is not paid itself (an A2A or MCP endpoint, a discovery
+# document): the owner names the paid call on the same origin and that call is what gets verified.
+EXAMPLE_SCOPE = ('Paid call example verified: one unpaid request to that exact address returned a valid 402. '
+                 'The listing address itself was not tested as a paid resource.')
+_CREDENTIAL = re.compile(r'\b(?:sk-|rcsk_|atc_live_|wk_live_|gh[pousr]_)[A-Za-z0-9_-]{12,}')
 DOMAIN_AUTHORITY_ERROR = 'Interface declarations require verified whole-host control'
 BLOCKERS = {
     'document_unavailable': 'A selected description document did not return JSON directly from its declared URL.',
@@ -30,6 +37,7 @@ BLOCKERS = {
     'network_unavailable': 'Verification could not complete within the bounded public HTTP budget.',
     'unsafe_target': 'A resource or document failed the same-origin/public-address safety checks.',
     'declaration_invalid': 'The saved declaration is invalid for the current primary endpoint.',
+    'call_example_unverified': 'The declared call example did not return a valid HTTP 402 challenge for that exact address.',
 }
 
 
@@ -121,7 +129,7 @@ def resources(value, primary_url):
             text = entry['description']
             if not isinstance(text, str) or len(text) > 600 or any(ord(char) < 32 for char in text):
                 raise DeclarationError('resource description must be at most 600 printable characters')
-            if re.search(r'\b(?:sk-|rcsk_|atc_live_|wk_live_|gh[pousr]_)[A-Za-z0-9_-]{12,}', text):
+            if _CREDENTIAL.search(text):
                 raise DeclarationError('resource description cannot contain credentials')
             resource['description'] = text
         if 'price_usdc' in entry:
@@ -130,6 +138,37 @@ def resources(value, primary_url):
     if len(json.dumps(out).encode()) > MAX_BYTES:
         raise DeclarationError('resources exceeds the declaration size limit')
     return out
+
+
+def call_example(value, primary_url):
+    """The paid call an owner names when the listing address is not itself the paid resource."""
+    if isinstance(value, str):
+        if len(value.encode()) > MAX_BYTES:
+            raise DeclarationError('call_example exceeds the declaration size limit')
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            raise DeclarationError('call_example must be a JSON object') from None
+    if not isinstance(value, dict) or set(value) - {'url', 'method', 'body'}:
+        raise DeclarationError('call_example must be an object with url, method and, for POST, an optional body')
+    example = {'url': url(value.get('url'), primary_url), 'method': method(value.get('method'))}
+    if exact_endpoint(example['url']).rstrip('/') == exact_endpoint(primary_url).rstrip('/'):
+        raise DeclarationError('call_example must be another address than the listing address; '
+                               'declare the method of the listing address instead')
+    body = value.get('body')
+    if body is not None:
+        if example['method'] != 'POST' or not isinstance(body, (dict, list)):
+            raise DeclarationError('call_example body must be a JSON object or array, for POST only')
+        try:
+            encoded = json.dumps(body, ensure_ascii=True, allow_nan=False, separators=(',', ':'))
+        except (TypeError, ValueError, RecursionError):
+            raise DeclarationError('call_example body must be plain JSON') from None
+        if len(encoded) > MAX_EXAMPLE_BODY:
+            raise DeclarationError('call_example body must be at most %d bytes' % MAX_EXAMPLE_BODY)
+        if _CREDENTIAL.search(encoded):
+            raise DeclarationError('call_example body cannot contain credentials')
+        example['body'] = body
+    return example
 
 
 def stored(row):
@@ -169,8 +208,17 @@ def prepare(row, changes):
             fields[key] = price(value)
         elif key == 'resources':
             fields[key] = resources(value, primary_url)
+        elif key == 'call_example':
+            if value is None or value == '' or value == {}:
+                fields.pop(key, None)
+            else:
+                fields[key] = call_example(value, primary_url)
         else:
             fields[key] = None if value is None or value == '' else url(value, primary_url)
+    if fields.get('call_example') and (fields.get('method') or fields.get('price_usdc') is not None
+                                       or fields.get('resources')):
+        raise DeclarationError('call_example names another address as the paid call: leave method, price_usdc '
+                               'and resources empty, they describe the listing address')
     primary_method = fields.get('method')
     primary_resources = [item for item in fields.get('resources') or []
                          if exact_endpoint(item['url']) == exact_endpoint(primary_url)]
@@ -200,6 +248,21 @@ def public_state(row):
             if key in declaration}
 
 
+def verified_call_example(row):
+    """The paid call example of a declaration that passed verification for the current listing address."""
+    row = dict(row)
+    declaration = stored(row)
+    if not (row.get('owner_verified') and declaration and declaration.get('status') == 'verified'
+            and exact_endpoint(str(declaration.get('primary_url') or '')) == exact_endpoint(str(row.get('url') or ''))):
+        return None
+    example = declaration['fields'].get('call_example')
+    if (not isinstance(example, dict) or example.get('method') not in METHODS
+            or not isinstance(example.get('url'), str) or not example['url']):
+        return None
+    return {'url': example['url'], 'method': example['method'], 'body': example.get('body'),
+            'checked_at': declaration.get('checked_at')}
+
+
 def has_verified_interface(row):
     row = dict(row)
     declaration = stored(row)
@@ -215,11 +278,11 @@ def has_verified_interface(row):
                 and exact_endpoint(str(declaration.get('primary_url') or '')) == exact_endpoint(str(row.get('url') or '')))
 
 
-def _response(client, target, primary_url, deadline, request_method='GET', limit=512 * 1024):
+def _response(client, target, primary_url, deadline, request_method='GET', limit=512 * 1024, body=None):
     url(target, primary_url)
     if time.monotonic() >= deadline:
         raise VerificationBlocked('network_unavailable')
-    options = {'json': {}} if request_method == 'POST' else {}
+    options = {'json': {} if body is None else body} if request_method == 'POST' else {}
     with client.stream(request_method, target, **options) as response:
         raw = bytearray()
         for chunk in response.iter_bytes():
@@ -337,6 +400,22 @@ def _advertised(descriptor, openapi, primary_url):
     return resources_by_key, operations
 
 
+def _observe_call_example(primary_url, example):
+    """One unpaid request to the declared paid call; it must answer with a valid 402 for that address."""
+    from . import crawlers
+    deadline = time.monotonic() + 30
+    with public_http.client(timeout=httpx.Timeout(connect=3, read=8, write=5, pool=3),
+                            follow_redirects=False, headers={'Accept': 'application/json', 'User-Agent': crawlers.UA}) as client:
+        started = time.monotonic()
+        response = _response(client, example['url'], primary_url, deadline, example['method'],
+                             body=example.get('body'))
+        latency = int((time.monotonic() - started) * 1000)
+    payment = crawlers._challenge_payment(response, example['url']) if response.status_code == 402 else None
+    if not crawlers._valid_payment(payment):
+        raise VerificationBlocked('call_example_unverified')
+    return {'status': 'verified', 'mode': 'call_example', 'checked_at': int(time.time()), 'latency_ms': latency}
+
+
 def observe(row):
     from . import cards, crawlers
     declaration = stored(row)
@@ -346,6 +425,8 @@ def observe(row):
         validated, _ = prepare(row, declaration['fields'])
         fields = validated['fields']
         primary_url = row['url']
+        if fields.get('call_example'):
+            return _observe_call_example(primary_url, fields['call_example'])
         origin = primary_url.split('/', 3)[:3]
         origin = '/'.join(origin)
         descriptor_url = fields.get('well_known_url') or row.get('well_known_url') or origin + '/.well-known/x402'
@@ -439,6 +520,16 @@ def apply_validation(conn, listing_id, user_id, ownership_id, expected_declarati
     updated.update(status=result['status'], checked_at=result['checked_at'])
     if result['status'] == 'blocked':
         updated['blocker'] = result['blocker']
+    elif result.get('mode') == 'call_example':
+        # Only the declaration changes: nothing was learned about the listing address, so its measured
+        # columns stay. An interface this owner had verified for the address before no longer stands.
+        updated.pop('blocker', None)
+        updated['verification_scope'] = EXAMPLE_SCOPE
+        info = db.row_to_dict(current).get('call_info')
+        if isinstance(info, dict) and 'owner_declaration_revision' in info:
+            info = {key: value for key, value in info.items()
+                    if key not in ('owner_declaration_revision', 'verification_scope')}
+            conn.execute('UPDATE services SET call_info=? WHERE id=?', (db._to_json(info), listing_id))
     else:
         updated.pop('blocker', None)
         updated['verification_scope'] = 'Primary payment challenge verified; sibling resources are first-party metadata, not paid business tests.'

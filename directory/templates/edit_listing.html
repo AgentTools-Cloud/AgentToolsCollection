@@ -48,6 +48,11 @@
         {% elif f.name == 'resources' %}
           <textarea name="resources" rows="8" maxlength="65536" spellcheck="false"
                     class="mono w-full rounded border border-slate-300 px-3 py-2 text-sm">{{ f.value or '' }}</textarea>
+        {% elif f.name == 'call_example' %}
+          <textarea name="call_example" rows="5" maxlength="8192" spellcheck="false"
+                    placeholder='{"url": "https://{{ host }}/api/paid-route", "method": "POST", "body": {"key": "example input"}}'
+                    class="mono w-full rounded border border-slate-300 px-3 py-2 text-sm">{{ f.value or '' }}</textarea>
+          <span class="block text-xs text-slate-500 mt-1">For a listing whose address is free (an A2A or MCP endpoint, a discovery document). Name the paid call on the same origin: we send it once without payment and show it as the call example only if it answers with a valid 402. Leave method, price and resources empty when you use this.</span>
         {% else %}
           <input type="{{ 'number' if f.name == 'price_usdc' else 'url' }}" name="{{ f.name }}"
                  value="{{ f.value if f.value is not none else '' }}"

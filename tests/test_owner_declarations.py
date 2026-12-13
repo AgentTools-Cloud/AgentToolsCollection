@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 import os
+import shlex
 from unittest.mock import patch
 
 import httpx
@@ -735,3 +736,185 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
                 self.assertNotIn('owner_declaration', item)
                 self.assertNotIn(active['call_info']['owner_declaration_revision'], json.dumps(item))
                 self.assertEqual(item['price_min'], 0.002)
+
+    # ---- paid call example: a listing whose address is not itself the paid resource
+
+    EXAMPLE = {'url': 'https://owned.example/api/resolve/', 'method': 'POST', 'body': {'need': 'verify this call'}}
+
+    def observe_example(self, response=None):
+        seen = []
+
+        def provider(request):
+            seen.append((request.method, str(request.url), json.loads(request.content) if request.content else None))
+            if response is not None:
+                return response
+            return httpx.Response(402, json={'x402Version': 2, 'resource': {'url': self.EXAMPLE['url']},
+                'accepts': [{'scheme': 'exact', 'network': 'eip155:8453', 'amount': '1000',
+                             'asset': '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+                             'payTo': '0x1111111111111111111111111111111111111111'}]})
+        with patch.object(declarations.public_http, 'client', side_effect=lambda **kwargs:
+                httpx.Client(transport=httpx.MockTransport(provider), follow_redirects=False)):
+            return declarations.observe(self.row()), seen
+
+    def verify_example(self):
+        before = self.row()['owner_declaration']
+        result, seen = self.observe_example()
+        with db.writer(immediate=True) as conn:
+            updated = declarations.apply_validation(conn, self.lid, self.uid, self.claim, before, result)
+        return updated, result, seen
+
+    def test_call_example_is_saved_pending_and_changes_nothing_measured(self):
+        applied, rejected = self.edit({'call_example': self.EXAMPLE})
+        self.assertEqual((applied, rejected), (['call_example'], []))
+        row = self.row()
+        self.assertEqual(row['owner_declaration']['status'], 'pending')
+        self.assertEqual(row['owner_declaration']['fields']['call_example'], self.EXAMPLE)
+        self.assertIsNone(declarations.verified_call_example(row))
+        self.assertEqual((row['health'], row['http_status'], row['price_min']), ('ok', 402, 0.001))
+        # the web form sends it as text; a GET example has no body
+        applied, rejected = self.edit({'call_example': json.dumps({'url': 'https://owned.example/api/quote?pair=btc', 'method': 'get'})})
+        self.assertEqual((applied, rejected), (['call_example'], []))
+        self.assertEqual(self.row()['owner_declaration']['fields']['call_example'],
+                         {'url': 'https://owned.example/api/quote?pair=btc', 'method': 'GET'})
+        # emptied again
+        applied, rejected = self.edit({'call_example': ''})
+        self.assertEqual((applied, rejected), (['call_example'], []))
+        self.assertNotIn('call_example', self.row()['owner_declaration']['fields'])
+
+    def test_call_example_is_validated(self):
+        route = 'https://owned.example/api/resolve/'
+        for value in (
+                {'url': 'https://owned.example/v1/ping', 'method': 'POST'},        # the listing address itself
+                {'url': 'https://owned.example/v1/ping/', 'method': 'POST'},       # the same with a trailing slash
+                {'url': 'https://other.example/api/resolve/', 'method': 'POST'},   # another origin
+                {'url': 'http://owned.example/api/resolve/', 'method': 'POST'},    # another scheme
+                {'url': route, 'method': 'DELETE'},
+                {'url': route},
+                {'url': route, 'method': 'GET', 'body': {'a': 1}},
+                {'url': route, 'method': 'POST', 'body': 'text'},
+                {'url': route, 'method': 'POST', 'body': {'k': 'x' * 5000}},
+                {'url': route, 'method': 'POST', 'body': {'key': 'sk-' + 'a' * 20}},
+                {'url': route, 'method': 'POST', 'body': {'n': float('nan')}},
+                {'url': route + '?api_key=1', 'method': 'GET'},
+                {'url': route, 'method': 'POST', 'headers': {'X-Test': '1'}},
+                'not json', '[1]', 7):
+            with self.subTest(value=value):
+                applied, rejected = self.edit({'call_example': value, 'description': 'must not partially apply'})
+                self.assertEqual(applied, [])
+                self.assertTrue(rejected)
+        row = self.row()
+        self.assertIsNone(row['owner_declaration'])
+        self.assertNotEqual(row['description'], 'must not partially apply')
+
+    def test_call_example_excludes_the_fields_about_the_listing_address(self):
+        for extra in ({'method': 'POST'}, {'price_usdc': 0.002},
+                      {'resources': [{'url': 'https://owned.example/v1/ping', 'method': 'POST'}]}):
+            with self.subTest(extra=extra):
+                applied, rejected = self.edit({'call_example': self.EXAMPLE, **extra})
+                self.assertEqual(applied, [])
+                self.assertIn('leave method, price_usdc and resources empty', rejected[0])
+        # the other way round: an example cannot be added to a declaration about the listing address
+        self.edit({'method': 'POST'})
+        applied, rejected = self.edit({'call_example': self.EXAMPLE})
+        self.assertEqual(applied, [])
+        self.assertTrue(rejected)
+        # the web form sends every interface field, the unused ones blank
+        applied, rejected = self.edit({'method': '', 'price_usdc': '', 'resources': '', 'well_known_url': '',
+                                       'openapi_url': '', 'call_example': json.dumps(self.EXAMPLE)})
+        self.assertFalse(rejected)
+        self.assertIn('call_example', applied)
+        self.assertEqual(self.row()['owner_declaration']['fields']['call_example'], self.EXAMPLE)
+
+    def test_call_example_verification_sends_the_declared_call_once_and_leaves_the_listing_row(self):
+        self.edit({'call_example': self.EXAMPLE})
+        before = self.row()
+        updated, result, seen = self.verify_example()
+        self.assertEqual(seen, [('POST', self.EXAMPLE['url'], self.EXAMPLE['body'])])
+        self.assertEqual((result['status'], result['mode'], updated['status']), ('verified', 'call_example', 'verified'))
+        row = self.row()
+        self.assertIn('Paid call example verified', row['owner_declaration']['verification_scope'])
+        for name in ('health', 'health_checked', 'http_status', 'x402_ok', 'price_min', 'price_max', 'quality_score',
+                     'tx_30d', 'payment', 'call_info', 'resource_samples', 'resource_count'):
+            self.assertEqual(row[name], before[name], name)
+        self.assertFalse(declarations.has_verified_interface(row))
+        example = declarations.verified_call_example(row)
+        self.assertEqual((example['url'], example['method'], example['body'], example['checked_at']),
+                         (self.EXAMPLE['url'], 'POST', self.EXAMPLE['body'], result['checked_at']))
+
+    def test_call_example_post_without_a_body_is_tried_with_an_empty_object(self):
+        self.edit({'call_example': {'url': self.EXAMPLE['url'], 'method': 'POST'}})
+        updated, _result, seen = self.verify_example()
+        self.assertEqual(seen, [('POST', self.EXAMPLE['url'], {})])
+        self.assertEqual(updated['status'], 'verified')
+        with self.http_client() as client:
+            probe = client.get('/api/v1/services/owned-fixture').json()['call']['template']['http_x402']['curl_probe']
+        self.assertIn("--data '{}'", probe)
+
+    def test_call_example_without_a_valid_402_stays_blocked(self):
+        self.edit({'call_example': self.EXAMPLE})
+        before = self.row()['owner_declaration']
+        for response in (httpx.Response(200, json={'ok': True}),
+                         httpx.Response(308, headers={'Location': 'https://owned.example/api/resolve'}),
+                         httpx.Response(402, json={'x402Version': 2, 'accepts': []})):
+            with self.subTest(status=response.status_code):
+                result, _seen = self.observe_example(response)
+                self.assertEqual((result['status'], result['blocker']), ('blocked', 'call_example_unverified'))
+        with db.writer(immediate=True) as conn:
+            updated = declarations.apply_validation(conn, self.lid, self.uid, self.claim, before, result)
+        self.assertEqual(updated['status'], 'blocked')
+        self.assertIn('did not return a valid HTTP 402', updated['blocker'])
+        self.assertIsNone(declarations.verified_call_example(self.row()))
+
+    def test_verified_call_example_is_the_public_call_example_until_it_is_edited(self):
+        self.edit({'call_example': self.EXAMPLE})
+        self.verify_example()
+        with self.http_client() as client:
+            public = client.get('/api/v1/services/owned-fixture').json()
+            template = public['call']['template']['http_x402']
+            self.assertEqual(template['example'], {'url': self.EXAMPLE['url'], 'method': 'POST', 'basis': 'owner_declaration'})
+            tokens = shlex.split(template['curl_probe'], comments=True)
+            self.assertEqual(tokens[tokens.index('-X') + 1:tokens.index('-X') + 3], ['POST', self.EXAMPLE['url']])
+            self.assertEqual(json.loads(tokens[tokens.index('--data') + 1]), self.EXAMPLE['body'])
+            self.assertIn('expect HTTP 402 Payment Required', template['curl_probe'])
+            self.assertIn('owner of this listing declared this call', template['note'])
+            # the listing address is still reported as what it is
+            self.assertEqual((template['url'], template['method']), ('https://owned.example/v1/ping', 'GET'))
+            self.assertNotIn('owner_declaration', public)
+            self.assertEqual(public['interface_declaration']['status'], 'verified')
+            page = client.get('/services/owned-fixture')
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('owner of this listing declared this call', page.text)
+            self.assertIn('/api/resolve/', page.text)
+        self.edit({'call_example': dict(self.EXAMPLE, body={'need': 'another input'})})
+        row = self.row()
+        self.assertEqual(row['owner_declaration']['status'], 'pending')
+        self.assertIsNone(declarations.verified_call_example(row))
+        with self.http_client() as client:
+            template = client.get('/api/v1/services/owned-fixture').json()['call']['template']['http_x402']
+        self.assertNotEqual(template['example'].get('basis'), 'owner_declaration')
+        self.assertNotIn(self.EXAMPLE['url'], template['curl_probe'])
+
+    def test_call_example_takes_the_place_of_an_interface_verified_before(self):
+        self.assertTrue(declarations.has_verified_interface(self.verified_row()))
+        applied, rejected = self.edit({'method': '', 'price_usdc': '', 'call_example': self.EXAMPLE})
+        self.assertFalse(rejected)
+        self.assertIn('call_example', applied)
+        updated, _result, _seen = self.verify_example()
+        self.assertEqual(updated['status'], 'verified')
+        row = self.row()
+        self.assertFalse(declarations.has_verified_interface(row))
+        self.assertNotIn('owner_declaration_revision', row['call_info'] or {})
+        self.assertEqual(declarations.verified_call_example(row)['url'], self.EXAMPLE['url'])
+
+    def test_web_form_offers_and_saves_the_call_example(self):
+        with patch.object(auth, 'current_user', return_value={'id': self.uid, 'login': 'owner-fixture'}), self.http_client() as client:
+            response = client.get('/listings/x402/owned-fixture/edit')
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIn('name="call_example"', response.text)
+            response = client.post('/listings/x402/owned-fixture/edit', data={
+                'method': '', 'price_usdc': '', 'resources': '', 'well_known_url': '', 'openapi_url': '',
+                'call_example': json.dumps(self.EXAMPLE)})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIn('Declaration Status: Pending', response.text)
+            self.assertIn('/api/resolve/', response.text)
+        self.assertEqual(self.row()['owner_declaration']['fields'], {'call_example': self.EXAMPLE})

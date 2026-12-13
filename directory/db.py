@@ -5587,7 +5587,7 @@ def upsert_user(conn: sqlite3.Connection, provider: str, provider_uid: str,
 
 _EDITABLE_FIELDS = {
     "x402": ("name", "description", "category", "tags", "links", "url", "mcp_url",
-             "method", "price_usdc", "resources", "well_known_url", "openapi_url"),
+             "method", "price_usdc", "resources", "well_known_url", "openapi_url", "call_example"),
     "mcp": ("name", "description", "tags", "links", "homepage_url", "endpoint_url", "cost_hint",
             "auth_method", "pricing"),
     "a2a": ("name", "description", "links", "homepage_url", "documentation_url",

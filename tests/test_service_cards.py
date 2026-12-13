@@ -346,6 +346,29 @@ class CallExampleEvidenceTests(unittest.TestCase):
         tpl = cards.build_call_template(_discovery_listing(http_status=308, resource_samples=[], declared=None))["http_x402"]
         self.assertIn("got HTTP 308 here, not 402", tpl["curl_probe"])
 
+    def test_owner_example_that_passed_verification_outranks_everything_else(self):
+        declaration = {"version": 1, "revision": "0" * 32, "primary_url": LISTING, "status": "verified",
+                       "checked_at": 1797120000,
+                       "fields": {"call_example": {"url": ROUTE, "method": "POST", "body": {"need": "owner input"}}}}
+        for status in (200, 402, None):
+            with self.subTest(status=status):
+                row = _discovery_listing(http_status=status, owner_verified=1, owner_declaration=declaration)
+                tpl = cards.build_call_template(row)["http_x402"]
+                tokens = shlex.split(tpl["curl_probe"], comments=True)
+                self.assertEqual(tokens[tokens.index("-X") + 1:tokens.index("-X") + 3], ["POST", ROUTE])
+                self.assertEqual(json.loads(tokens[tokens.index("--data") + 1]), {"need": "owner input"})
+                self.assertEqual(tpl["example"]["basis"], "owner_declaration")
+                self.assertIn("got a valid 402 on 2026-12-13.", tpl["note"])
+                self.assertNotIn("declared", tpl)
+                self.assertEqual((tpl["url"], tpl["method"]), (LISTING, "GET"))
+        # not verified, not this listing's address, or no verified ownership: not used
+        for change in ({"status": "pending"}, {"status": "blocked"}, {"primary_url": "https://agent.example.test/other"}):
+            with self.subTest(change=change):
+                row = _discovery_listing(http_status=402, owner_verified=1, owner_declaration=dict(declaration, **change))
+                self.assertEqual(cards.build_call_template(row)["http_x402"]["example"]["url"], LISTING)
+        row = _discovery_listing(http_status=402, owner_verified=0, owner_declaration=declaration)
+        self.assertEqual(cards.build_call_template(row)["http_x402"]["example"]["url"], LISTING)
+
 
 if __name__ == "__main__":
     unittest.main()
