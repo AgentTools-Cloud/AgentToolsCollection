@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import shlex
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import bazaar
 from .url_identity import exact_endpoint
@@ -57,6 +59,75 @@ def primary_http_request(row: dict[str, Any]) -> dict[str, Any]:
         or info_matches and str(info['method']).upper() == 'POST' and info.get('probe_body') == {})
     return {'url': url, 'method': method, 'method_known': known, 'empty_post_probe': empty_probe,
             'declared': declared}
+
+
+# A live 402 quote this recent (the daily re-verification writes live_quote_at) still says that the
+# listing address quotes, whatever status the lighter availability check recorded since.
+LIVE_QUOTE_FRESH = 3 * 86400
+
+
+def _address(url: str) -> str:
+    """Endpoint identity that also ignores one trailing slash: /mcp and /mcp/ are one address to a caller."""
+    identity = exact_endpoint(url)
+    return identity if '?' in identity else identity.rstrip('/')
+
+
+def last_check_at_address(row: dict[str, Any]) -> int | None:
+    """HTTP status of the last availability check, when that check talked to the listing address.
+
+    A listing with an MCP endpoint at another address is checked by an MCP handshake there, so its
+    stored status says nothing about the listing address."""
+    status = row.get('http_status')
+    if isinstance(status, bool) or not isinstance(status, int):
+        return None
+    url = str(row.get('url') or '').strip()
+    mcp_url = str(row.get('mcp_url') or '').strip()
+    if mcp_url and _address(mcp_url) != _address(url):
+        from . import owner_declarations
+        if not owner_declarations.has_verified_interface(row):
+            return None
+    return status
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or '').lower().rstrip('.')
+    except ValueError:
+        return ''
+
+
+def _samples(row: dict[str, Any]) -> list:
+    info = row.get('call_info') if isinstance(row.get('call_info'), dict) else {}
+    samples = row.get('resource_samples') or info.get('resource_samples') or []
+    return [sample for sample in samples if isinstance(sample, dict)] if isinstance(samples, list) else []
+
+
+def address_advertised(row: dict[str, Any], url: str) -> bool:
+    """The seller's own resource list names the listing address."""
+    here = _address(url)
+    return any(_address(str(sample.get('url') or sample.get('resource') or '')) == here for sample in _samples(row))
+
+
+def paid_route(row: dict[str, Any], url: str) -> dict[str, Any] | None:
+    """Another paid route on the listing's host that a call example can show.
+
+    The first route the seller itself declared how to call (its own 402 or the Bazaar feed: an
+    unpaid request made that way answered 402 for 67 of 70 sampled listings, 2026-12-13), else the
+    first whose method its descriptor gives (54 of 70: the rest check their input first)."""
+    here, host = _address(url), _host(url)
+    by_descriptor = None
+    for sample in _samples(row):
+        target = str(sample.get('url') or sample.get('resource') or '').strip()
+        identity = _address(target)
+        if not identity or identity == here or not host or _host(target) != host:
+            continue
+        declared = bazaar.for_url(row, target)
+        if declared and declared.get('type') == 'http' and declared.get('method') in ('GET', 'POST'):
+            return {'url': target, 'method': declared['method'], 'declared': declared, 'sample': sample}
+        method = str(sample.get('method') or '').upper()
+        if by_descriptor is None and method in ('GET', 'POST'):
+            by_descriptor = {'url': target, 'method': method, 'declared': None, 'sample': sample}
+    return by_descriptor
 
 
 def primary_json_body(row: dict[str, Any], url: str) -> str | None:
@@ -124,6 +195,7 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
     declared = request.get('declared')
     declared_here = bool(declared and declared.get('type') == 'http'
                          and declared.get('method') == primary_method)
+    shown_declaration = declared
     if url:
         json_body = ('{}' if empty_probe else primary_json_body(row, url)) if primary_method == 'POST' else None
         probe_url = url
@@ -141,6 +213,65 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
             else "(price advertised in the 402 response)"
         )
         header = x402_payment_header(row)
+
+        # The example promises a 402 only where something shows one: the last availability check at
+        # this address, the seller's own declaration for it, a verified owner interface, or a live
+        # quote read in the last days. An address that answered otherwise is not presented as the
+        # paid call (2026-12-13: a free A2A endpoint was shown with "expect HTTP 402"; sampling put
+        # about a third of the healthy listings in the same position).
+        example = {'url': url, 'method': primary_method}
+        command = (probe_url, primary_method, json_body)
+        comment = "# expect HTTP 402 Payment Required " + price_hint
+        note = None
+        checked = last_check_at_address(row)
+        quoted = row.get('live_quote_at')
+        from . import owner_declarations
+        if checked == 402:
+            example['basis'] = 'availability_check'
+        elif declared:
+            example['basis'] = 'seller_declaration'
+        elif owner_declarations.has_verified_interface(row):
+            example['basis'] = 'owner_declaration'
+        elif (isinstance(quoted, int) and not isinstance(quoted, bool)
+              and 0 <= time.time() - quoted < LIVE_QUOTE_FRESH):
+            example['basis'] = 'live_quote'
+        elif checked is None:
+            example['basis'] = 'not_checked'
+        else:
+            advertised = address_advertised(row, url)
+            route = None if advertised else paid_route(row, url)
+            if route:
+                route_declared = route['declared']
+                route_body = primary_json_body(row, route['url']) if route['method'] == 'POST' else None
+                target = route['url']
+                if route_declared:
+                    if (route['method'] == 'POST' and route_body is None
+                            and bazaar.probe_body(route_declared) is not None):
+                        route_body = json.dumps(route_declared['body'], ensure_ascii=False, separators=(',', ':'))
+                    if route['method'] == 'GET':
+                        target = bazaar.query_url(route['url'], route_declared)
+                route_price = route['sample'].get('price_usd')
+                route_hint = (
+                    f"(about ${route_price}/call)"
+                    if isinstance(route_price, (int, float)) and not isinstance(route_price, bool)
+                    else price_hint if price_min is not None and price_min == row.get("price_max")
+                    else "(price advertised in the 402 response)")
+                example = {'url': route['url'], 'method': route['method'],
+                           'basis': 'seller_declaration' if route_declared else 'descriptor'}
+                command = (target, route['method'], route_body)
+                shown_declaration = route_declared
+                comment = ("# expect HTTP 402 Payment Required " + route_hint if route_declared
+                           else "# a paid route this origin advertises; our check has not confirmed its 402")
+                note = (f"Our last availability check got HTTP {checked} at the listing address, not 402, "
+                        "so the example calls a paid route this origin advertises instead.")
+            else:
+                example['basis'] = 'not_confirmed'
+                comment = f"# our last availability check got HTTP {checked} here, not 402"
+                note = (
+                    "The seller's descriptor lists this address as a paid resource, but our last "
+                    f"availability check got HTTP {checked} here, not 402." if advertised
+                    else f"Our last availability check got HTTP {checked} at the listing address, not 402, "
+                         "and no other paid route with a known method is on record.")
         out["http_x402"] = {
             "url": url,
             "method": primary_method,
@@ -150,7 +281,7 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
                 else f"Use the {primary_method} method advertised for the primary endpoint." if method_known
                 else "No unambiguous primary method is recorded; GET is a fallback. Check the linked request schema."),
             "flow": [
-                f"1. Probe {url} and expect HTTP 402 + accepts[] if it is gated"
+                f"1. Probe {example['url']} and expect HTTP 402 + accepts[] if it is gated"
                 + (" (x402 v2 sends them base64-encoded in the `PAYMENT-REQUIRED` header)."
                    if header == "PAYMENT-SIGNATURE" else "."),
                 "2. Pick an accepts[] option matching your network and budget.",
@@ -160,13 +291,18 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
                       "x402Version 2, or `X-PAYMENT: <base64 payload>` for version 1."),
                 "5. Parse the service response; if the probe returned docs-only JSON, follow its request schema.",
             ],
+            # The request the curl line makes and what stands behind its comment. `url` and `method`
+            # above always describe the listing address itself.
+            "example": example,
             "curl_probe": (
-                f'curl -sS -i -X {primary_method} {shlex.quote(probe_url)}'
-                + (" -H 'Content-Type: application/json' --data " + shlex.quote(json_body)
-                   if json_body is not None else "")
-                + "  "
-                "# expect HTTP 402 Payment Required " + price_hint
+                f'curl -sS -i -X {command[1]} {shlex.quote(command[0])}'
+                + (" -H 'Content-Type: application/json' --data " + shlex.quote(command[2])
+                   if command[2] is not None else "")
+                + "  " + comment
             ),
+            "note": note,
+            "availability_check": ({"http_status": checked, "checked_at": row.get("health_checked")}
+                                   if checked is not None else None),
             "well_known": row.get("well_known_url"),
             "openapi": row.get("openapi_url"),
             "chains": row.get("chains") or payment.get("chains") or [],
@@ -178,8 +314,8 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
     out = _clean(out)
     # Added after _clean: the seller's example values (empty lists, "" etc.)
     # are shown exactly as declared.
-    if "http_x402" in out and declared:
-        out["http_x402"]["declared"] = bazaar.public(declared)
+    if "http_x402" in out and shown_declaration:
+        out["http_x402"]["declared"] = bazaar.public(shown_declaration)
     return out
 
 

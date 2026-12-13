@@ -251,6 +251,7 @@
     <div>
       <div class="text-xs text-slate-500 mb-1.5">cURL · x402-fetch / x402-axios will auto-handle 402</div>
       <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto"><code>{{ call_template.http_x402.curl_probe }}</code></pre>
+      {% if call_template.http_x402.note %}<p class="text-xs text-slate-500 mt-1.5">{{ call_template.http_x402.note }}</p>{% endif %}
     </div>
     {% set declared = call_template.http_x402.declared if call_template.http_x402 is defined and call_template.http_x402 else none %}
     {% if declared %}
@@ -263,6 +264,8 @@
         <dt class="text-slate-500">Input schema</dt><dd><pre class="bg-slate-50 ring-1 ring-slate-200 text-xs p-2 rounded overflow-x-auto"><code>{{ declared.input_schema | tojson(indent=2) }}</code></pre></dd>
         {% if declared.example %}<dt class="text-slate-500">Example arguments</dt><dd><pre class="bg-slate-50 ring-1 ring-slate-200 text-xs p-2 rounded overflow-x-auto"><code>{{ declared.example | tojson(indent=2) }}</code></pre></dd>{% endif %}
         {% else %}
+        {% set example = call_template.http_x402.example %}
+        {% if example and example.url != call_template.http_x402.url %}<dt class="text-slate-500">URL</dt><dd class="mono break-all">{{ example.url }}</dd>{% endif %}
         <dt class="text-slate-500">Method</dt><dd class="mono">{{ declared.method }}</dd>
         {% if declared.route_template %}<dt class="text-slate-500">Route</dt><dd class="mono break-all">{{ declared.route_template }}</dd>{% endif %}
         {% if declared.query_params %}<dt class="text-slate-500">Query example</dt><dd><pre class="bg-slate-50 ring-1 ring-slate-200 text-xs p-2 rounded overflow-x-auto"><code>{{ declared.query_params | tojson(indent=2) }}</code></pre></dd>{% endif %}
