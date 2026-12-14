@@ -153,8 +153,8 @@ def call_example(value, primary_url):
         raise DeclarationError('call_example must be an object with url, method and, for POST, an optional body')
     example = {'url': url(value.get('url'), primary_url), 'method': method(value.get('method'))}
     if exact_endpoint(example['url']).rstrip('/') == exact_endpoint(primary_url).rstrip('/'):
-        raise DeclarationError('call_example must be another address than the listing address; '
-                               'declare the method of the listing address instead')
+        raise DeclarationError('call_example must name another address than the listing address; '
+                               'for the listing address itself, declare its method instead')
     body = value.get('body')
     if body is not None:
         if example['method'] != 'POST' or not isinstance(body, (dict, list)):

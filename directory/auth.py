@@ -775,7 +775,7 @@ _FIELD_LABELS = {
     "resources": "Resources (JSON array)",
     "well_known_url": "x402 descriptor URL",
     "openapi_url": "OpenAPI URL",
-    "call_example": "Paid call example (JSON) — only when the paid call is another address than this listing's",
+    "call_example": "Paid call example (JSON) — only when the paid call is at another address than this listing's",
 }
 
 
