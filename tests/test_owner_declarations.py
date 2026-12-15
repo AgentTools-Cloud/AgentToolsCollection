@@ -306,6 +306,22 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         result = self.observe(openapi={'openapi': '3.0.0', 'paths': {}, 'x-pad': 'x' * (800 * 1024)})
         self.assertEqual(result['status'], 'verified', result)
 
+    def test_openapi_of_a_seller_with_a_thousand_routes_is_accepted(self):
+        # 2026-12-15: 1,037 routes in 5.45 MiB; the owner's re-verification ended in document_too_large.
+        self.edit({'method': 'POST', 'price_usdc': 0.002})
+        result = self.observe(openapi={'openapi': '3.0.0', 'paths': {}, 'x-pad': 'x' * (6 * 1024 * 1024)})
+        self.assertEqual(result['status'], 'verified', result)
+
+    def test_openapi_beyond_its_limit_and_descriptor_beyond_2mb_stay_blocked(self):
+        self.edit({'method': 'POST', 'price_usdc': 0.002})
+        result = self.observe(openapi={'openapi': '3.0.0', 'paths': {},
+                                       'x-pad': 'x' * declarations.MAX_OPENAPI_BYTES})
+        self.assertEqual(result['blocker'], 'document_too_large')
+        padded = [{'url': 'https://owned.example/v1/r%d' % i, 'method': 'GET', 'description': 'x' * 600}
+                  for i in range(4000)]
+        result = self.observe(extra_resources=padded)
+        self.assertEqual(result['blocker'], 'document_too_large')
+
     def test_primary_post_requires_explicit_empty_probe(self):
         self.edit({'method': 'POST', 'price_usdc': 0.002})
         result = self.observe(has_probe=False)
@@ -344,10 +360,10 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         self.assertEqual(row['call_info']['method'], 'POST')
         self.assertIn('sibling resources', row['owner_declaration']['verification_scope'])
 
-    def verified_row(self):
+    def verified_row(self, **observed):
         self.edit({'method': 'POST', 'price_usdc': 0.002})
         before = self.row()['owner_declaration']
-        result = self.observe()
+        result = self.observe(**observed)
         with db.writer(immediate=True) as conn:
             declarations.apply_validation(conn, self.lid, self.uid, self.claim, before, result)
         return self.row()
@@ -359,6 +375,62 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         with closing(db.connect(read_only=True)) as conn:
             self.assertEqual(reverify_x402._gather(conn, ('services',), None, False), [])
         self.assertTrue(declarations.has_verified_interface(row))
+
+    def refresh_counts(self, descriptor):
+        with patch.object(reverify_x402.crawlers, 'fetch_wellknown_resources', return_value=descriptor):
+            return reverify_x402.refresh_owner_interface_counts()
+
+    def test_daily_reverify_follows_the_descriptor_count_of_a_verified_interface(self):
+        # 2026-12-15: three cards of one seller still said 141 resources ten days after the owner's
+        # verification, while the descriptor listed 1,037.
+        row = self.verified_row()
+        self.assertEqual(row['resource_count'], 1)
+        result = self.refresh_counts({'descriptor_observed': True, 'resource_count': 1037,
+                                      'resource_samples': [{'url': 'https://owned.example/other', 'method': 'GET'}],
+                                      'price_min': 0.5, 'price_max': 0.9})
+        self.assertEqual(result, {'read': 1, 'changed': 1})
+        after = self.row()
+        self.assertEqual(after['resource_count'], 1037)
+        self.assertTrue(after['descriptor_checked_at'])
+        for field in ('payment', 'call_info', 'resource_samples', 'price_min', 'price_max', 'owner_declaration'):
+            self.assertEqual(after[field], row[field])
+        self.assertTrue(declarations.has_verified_interface(after))
+
+    def test_daily_count_keeps_the_resources_the_owner_verified_and_ignores_an_unread_descriptor(self):
+        extra = [{'url': 'https://owned.example/v1/r%d' % i, 'method': 'GET'} for i in range(3)]
+        self.assertEqual(self.verified_row(extra_resources=extra)['resource_count'], 4)
+        for descriptor, expected in (
+                ({'descriptor_observed': True, 'resource_count': 2}, 4),     # fewer than the owner verified
+                ({'descriptor_observed': False, 'resource_count': 0}, 4),    # descriptor could not be read
+                ({'descriptor_observed': True, 'resource_count': 9}, 9),
+                ({'descriptor_observed': True, 'resource_count': 6}, 6)):    # the origin removed routes
+            self.refresh_counts(descriptor)
+            self.assertEqual(self.row()['resource_count'], expected, descriptor)
+
+    def test_daily_count_is_not_written_once_the_listing_left_its_owner(self):
+        row = self.verified_row()
+
+        def read(url, well_known=None):
+            with db.writer() as conn:      # the claim is revoked while the descriptor is being read
+                conn.execute('UPDATE services SET owner_verified=0 WHERE id=?', (self.lid,))
+            return {'descriptor_observed': True, 'resource_count': 50}
+        with patch.object(reverify_x402.crawlers, 'fetch_wellknown_resources', side_effect=read):
+            self.assertEqual(reverify_x402.refresh_owner_interface_counts(), {'read': 1, 'changed': 0})
+        after = self.row()
+        self.assertEqual((after['resource_count'], after['descriptor_checked_at']),
+                         (row['resource_count'], row['descriptor_checked_at']))
+
+    def test_owner_interface_counts_run_with_the_pass_over_services_only(self):
+        self.verified_row()
+        with patch.object(reverify_x402, '_gather', return_value=[]), \
+                patch.object(reverify_x402.crawlers, 'fetch_wellknown_resources',
+                             return_value={'descriptor_observed': True, 'resource_count': 77}):
+            reverify_x402.reverify(targets=('mcp', 'a2a'), workers=1)
+            self.assertEqual(self.row()['resource_count'], 1)
+            reverify_x402.reverify(targets=('services',), workers=1, limit=5)
+            self.assertEqual(self.row()['resource_count'], 1)
+            reverify_x402.reverify(targets=('services',), workers=1)
+        self.assertEqual(self.row()['resource_count'], 77)
 
     def test_new_pending_revision_still_keeps_previous_verified_interface(self):
         self.verified_row()
@@ -479,7 +551,8 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         completed = dict(task, verdict={'status': 'verified', 'verified_url': row['url'],
                                        'payment': stale_payment}, resources=stale_metadata)
         with patch.object(reverify_x402, '_gather', return_value=[task]), \
-                patch.object(reverify_x402, '_probe', return_value=completed):
+                patch.object(reverify_x402, '_probe', return_value=completed), \
+                patch.object(reverify_x402.crawlers, 'fetch_wellknown_resources', return_value=stale_metadata):
             reverify_x402.reverify(targets=('services',), workers=1)
         after = self.row()
         for field in ('payment', 'call_info', 'resource_samples', 'resource_count', 'price_min', 'price_max'):

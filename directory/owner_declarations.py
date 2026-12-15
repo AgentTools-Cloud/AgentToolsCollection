@@ -19,6 +19,12 @@ METHODS = ('GET', 'POST')
 MAX_RESOURCES = 50
 MAX_BYTES = 65536
 MAX_EXAMPLE_BODY = 4096
+# Description documents are larger than the 512 KB allowed for a probed response.
+MAX_DESCRIPTOR_BYTES = 2 * 1024 * 1024
+# An OpenAPI document grows with every route: one seller published 1,037 routes in 5.45 MiB on
+# 2026-12-15 and its owner could no longer re-verify at 2 MiB, then the limit for both documents.
+# Fetching and parsing that document took 0.8 s; parsing peaked at 36 MiB.
+MAX_OPENAPI_BYTES = 16 * 1024 * 1024
 # Two kinds of declaration. The first five fields describe the listing address as the paid resource.
 # call_example is for a listing whose address is not paid itself (an A2A or MCP endpoint, a discovery
 # document): the owner names the paid call on the same origin and that call is what gets verified.
@@ -299,9 +305,8 @@ def _response(client, target, primary_url, deadline, request_method='GET', limit
         return httpx.Response(response.status_code, headers=headers, content=bytes(raw), request=response.request)
 
 
-def _document(client, target, primary_url, deadline, required):
-    # Generated OpenAPI documents for multi-endpoint sellers routinely exceed 512 KB.
-    response = _response(client, target, primary_url, deadline, limit=2 * 1024 * 1024)
+def _document(client, target, primary_url, deadline, required, limit=MAX_DESCRIPTOR_BYTES):
+    response = _response(client, target, primary_url, deadline, limit=limit)
     if response.status_code != 200:
         if required:
             raise VerificationBlocked('document_unavailable')
@@ -437,7 +442,8 @@ def observe(row):
         with public_http.client(timeout=httpx.Timeout(connect=3, read=8, write=5, pool=3),
                                 follow_redirects=False, headers={'Accept': 'application/json', 'User-Agent': crawlers.UA}) as client:
             descriptor = _document(client, descriptor_url, primary_url, deadline, bool(fields.get('well_known_url')))
-            openapi = _document(client, openapi_url, primary_url, deadline, bool(fields.get('openapi_url')))
+            openapi = _document(client, openapi_url, primary_url, deadline, bool(fields.get('openapi_url')),
+                                limit=MAX_OPENAPI_BYTES)
             advertised, operations = _advertised(descriptor, openapi, primary_url)
             primary_key = exact_endpoint(primary_url)
             entry = advertised.get(primary_key) or {}
