@@ -2809,6 +2809,7 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
     endpoint_http: dict[str, int] = {}
     docs_seen: list[Any] = []
     advertised_targets: list[tuple[str, str, dict | None]] = []
+    method_named_targets: list[tuple[str, str, dict | None]] = []  # those whose entry names its method
     declared: dict[str, dict] = {}
     live_quotes: list[dict[str, Any]] = []
     # False when some advertised resource could not be quoted (cap, no
@@ -2890,12 +2891,14 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 if len(entries) > LIVE_QUOTE_MAX:
                     quotes_complete = False
                 for res in entries[:LIVE_QUOTE_MAX]:
+                    method_named = False
                     if isinstance(res, str):
                         res_url, res_method, probe_body = res.strip(), "GET", None
                         parts = res_url.split(None, 1)
                         if len(parts) == 2 and parts[0].upper() in (
                                 "GET", "POST", "PUT", "PATCH", "DELETE"):
                             res_method, res_url = parts[0].upper(), parts[1].strip()
+                            method_named = True
                         if res_url.startswith("/"):
                             base = (descriptor.get("baseUrl")
                                     if isinstance(descriptor, dict) else None)
@@ -2905,6 +2908,7 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                                 if isinstance(descriptor, dict) else None)
                         res_url = _entry_url(res, str(base or origin))
                         res_method = str(res.get("method") or "GET").upper()
+                        method_named = bool(res.get("method"))
                         probe_body = (res.get("probe_body")
                                       if isinstance(res.get("probe_body"), dict)
                                       else None)
@@ -2916,12 +2920,27 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     target = (res_url, res_method, probe_body)
                     if target not in advertised_targets:
                         advertised_targets.append(target)
+                        if method_named:
+                            method_named_targets.append(target)
             # Every advertised resource is asked for its live quote (up to
             # LIVE_QUOTE_MAX): a seller pricing per task states the prices only
             # in these 402s, and they outrank any directory's stored copy.
             if len(advertised_targets) > LIVE_QUOTE_MAX:
                 quotes_complete = False
-            for res_url, res_method, probe_body in advertised_targets[:LIVE_QUOTE_MAX]:
+
+            def targets_to_ask():
+                yield from advertised_targets[:LIVE_QUOTE_MAX]
+                # An entry that names no method is asked with GET: a guess. When
+                # the allowance went on such entries and none of them quoted, the
+                # entries beyond it that do name their method get one allowance of
+                # their own. Trading AI (2026-12-15) listed 31 bare addresses in
+                # /.well-known/x402 and the same 31 as POST in /.well-known/x402.json:
+                # every GET answered 200 and no POST was ever asked.
+                if not probed_402:
+                    yield from [t for t in advertised_targets[LIVE_QUOTE_MAX:]
+                                if t in method_named_targets][:LIVE_QUOTE_MAX]
+
+            for res_url, res_method, probe_body in targets_to_ask():
                 if res_method not in ("GET", "POST"):
                     quotes_complete = False
                     continue

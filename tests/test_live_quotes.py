@@ -94,6 +94,38 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         self.assertIn(("POST", "/no_body", b"{}"), posts)  # no probe_body: an empty one
         self.assertFalse(out["live_quotes_complete"])   # /no_body quoted nothing: the span only widens
 
+    def test_named_methods_beyond_the_allowance_are_asked_when_the_guessed_gets_quote_nothing(self):
+        # One descriptor lists bare addresses, the other the same addresses as POST.
+        paths = ["/tool/%d" % i for i in range(crawlers.LIVE_QUOTE_MAX + 1)]
+        challenge = {"accepts": [{"scheme": "exact", "network": "eip155:8453", "amount": "5000",
+                                  "asset": ASSET, "payTo": PAY_TO, "maxTimeoutSeconds": 60}]}
+
+        def site(get_quotes, seen):
+            def handle(request):
+                path = request.url.path
+                seen.append((request.method, path))
+                if path == "/.well-known/x402":
+                    return httpx.Response(200, json={"version": 1, "resources": [ORIGIN + p for p in paths]})
+                if path == "/.well-known/x402.json":
+                    return httpx.Response(200, json={"x402Version": 2, "resources": [
+                        {"url": ORIGIN + p, "method": "POST"} for p in paths]})
+                if request.method == "GET" and not (get_quotes and path.startswith("/tool/")):
+                    return httpx.Response(200, json={"name": "a tool", "method": "POST"})
+                return httpx.Response(402, json={"x402Version": 2, "resource": {"url": ORIGIN + path}, **challenge})
+            return handle
+
+        asked = lambda seen: [m for m, p in seen if p.startswith("/tool/")]  # noqa: E731
+        seen = []
+        out = _verify(site(False, seen))  # every GET answers 200 with a description: the POSTs get their turn
+        self.assertEqual((out["status"], out["verified_url"]), ("verified", ORIGIN + "/tool/0"))
+        self.assertEqual(len(out["live_quotes"]), crawlers.LIVE_QUOTE_MAX)
+        self.assertEqual(asked(seen), ["GET"] * crawlers.LIVE_QUOTE_MAX + ["POST"] * crawlers.LIVE_QUOTE_MAX)
+        self.assertFalse(out["live_quotes_complete"])
+        seen = []
+        out = _verify(site(True, seen))  # the GETs quote: nothing more is asked, as before
+        self.assertEqual((out["status"], out["verified_url"]), ("verified", ORIGIN + "/tool/0"))
+        self.assertEqual(asked(seen), ["GET"] * crawlers.LIVE_QUOTE_MAX)
+
     def test_a_route_template_is_the_verified_address_only_when_nothing_else_quotes(self):
         template, plain = "/score/{address}", "/trending"
 
