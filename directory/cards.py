@@ -130,6 +130,57 @@ def paid_route(row: dict[str, Any], url: str) -> dict[str, Any] | None:
     return by_descriptor
 
 
+def seller_form(row: dict[str, Any], url: str) -> dict[str, Any] | None:
+    """The listing address the way the seller's own resource list writes it, as a route to call.
+
+    Only when the two differ by the trailing slash alone and the seller's form comes with a
+    declaration or a method. A caller of the other form gets a redirect, and a redirect drops a POST
+    body (2026-12-15: a listing at .../resolve answered 308; the seller lists POST .../resolve/)."""
+    here, exact = _address(url), exact_endpoint(url)
+    if not here:
+        return None
+    found = None
+    for sample in _samples(row):
+        target = str(sample.get('url') or sample.get('resource') or '').strip()
+        if not target or _address(target) != here:
+            continue
+        if exact_endpoint(target) == exact:
+            return None
+        if found is None:
+            declared = bazaar.for_url(row, target)
+            if declared and declared.get('type') == 'http' and declared.get('method') in ('GET', 'POST'):
+                found = {'url': target, 'method': declared['method'], 'declared': declared, 'sample': sample}
+            else:
+                method = str(sample.get('method') or '').upper()
+                if method in ('GET', 'POST'):
+                    found = {'url': target, 'method': method, 'declared': None, 'sample': sample}
+    return found
+
+
+def _route_example(row: dict[str, Any], route: dict[str, Any], price_hint: str) -> tuple:
+    """Example, command, shown declaration and comment for a paid route the seller lists."""
+    declared = route['declared']
+    body = primary_json_body(row, route['url']) if route['method'] == 'POST' else None
+    target = route['url']
+    if declared:
+        if route['method'] == 'POST' and body is None and bazaar.probe_body(declared) is not None:
+            body = json.dumps(declared['body'], ensure_ascii=False, separators=(',', ':'))
+        if route['method'] == 'GET':
+            target = bazaar.query_url(route['url'], declared)
+    price = route['sample'].get('price_usd')
+    price_min = row.get("price_min")
+    hint = (
+        f"(about ${price}/call)"
+        if isinstance(price, (int, float)) and not isinstance(price, bool)
+        else price_hint if price_min is not None and price_min == row.get("price_max")
+        else "(price advertised in the 402 response)")
+    example = {'url': route['url'], 'method': route['method'],
+               'basis': 'seller_declaration' if declared else 'descriptor'}
+    comment = ("# expect HTTP 402 Payment Required " + hint if declared
+               else "# a paid route this origin advertises; our check has not confirmed its 402")
+    return example, (target, route['method'], body), declared, comment
+
+
 def primary_json_body(row: dict[str, Any], url: str) -> str | None:
     info = row.get('call_info') if isinstance(row.get('call_info'), dict) else {}
     samples = row.get('resource_samples') or info.get('resource_samples') or []
@@ -254,32 +305,40 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
               and 0 <= time.time() - quoted < LIVE_QUOTE_FRESH):
             example['basis'] = 'live_quote'
         elif checked is None:
+            # No request of ours has shown what this address answers: a listing whose MCP endpoint is
+            # elsewhere is checked by a handshake there, a new one not yet, and some checks record no
+            # HTTP status. That is no ground for promising a 402 (2026-12-15: of the 163 healthy
+            # listings in this position, 67 answered 402 to the example as it was shown until then).
             example['basis'] = 'not_checked'
+            if mcp_url and _address(mcp_url) != _address(url):
+                unseen = "our availability check talks to this listing's MCP endpoint, not to the listing address"
+                comment = "# not confirmed: our availability check has not requested this address"
+            elif row.get('health_checked'):
+                unseen = "our last availability check recorded no HTTP status for the listing address"
+                comment = "# not confirmed: our last availability check recorded no HTTP status here"
+            else:
+                unseen = "no availability check of the listing address is on record yet"
+                comment = "# not confirmed: our availability check has not requested this address yet"
+            advertised = address_advertised(row, url)
+            own_form = seller_form(row, url)
+            route = own_form or (None if advertised else paid_route(row, url))
+            if route:
+                example, command, shown_declaration, comment = _route_example(row, route, price_hint)
+                note = ("The example uses the listing address the way the seller's descriptor writes it "
+                        f"({route['url']}); the two differ only by the trailing slash." if own_form
+                        else f"We have not seen what the listing address answers ({unseen}), and the "
+                             "seller's descriptor does not list it as a paid resource, so the example "
+                             "calls a paid route this origin advertises instead.")
+            else:
+                note = ("The seller's descriptor lists this address as a paid resource, but we have not "
+                        f"seen what it answers: {unseen}." if advertised
+                        else f"We have not seen what this address answers ({unseen}), and no other paid "
+                             "route with a known method is on record.")
         else:
             advertised = address_advertised(row, url)
             route = None if advertised else paid_route(row, url)
             if route:
-                route_declared = route['declared']
-                route_body = primary_json_body(row, route['url']) if route['method'] == 'POST' else None
-                target = route['url']
-                if route_declared:
-                    if (route['method'] == 'POST' and route_body is None
-                            and bazaar.probe_body(route_declared) is not None):
-                        route_body = json.dumps(route_declared['body'], ensure_ascii=False, separators=(',', ':'))
-                    if route['method'] == 'GET':
-                        target = bazaar.query_url(route['url'], route_declared)
-                route_price = route['sample'].get('price_usd')
-                route_hint = (
-                    f"(about ${route_price}/call)"
-                    if isinstance(route_price, (int, float)) and not isinstance(route_price, bool)
-                    else price_hint if price_min is not None and price_min == row.get("price_max")
-                    else "(price advertised in the 402 response)")
-                example = {'url': route['url'], 'method': route['method'],
-                           'basis': 'seller_declaration' if route_declared else 'descriptor'}
-                command = (target, route['method'], route_body)
-                shown_declaration = route_declared
-                comment = ("# expect HTTP 402 Payment Required " + route_hint if route_declared
-                           else "# a paid route this origin advertises; our check has not confirmed its 402")
+                example, command, shown_declaration, comment = _route_example(row, route, price_hint)
                 note = (f"Our last availability check got HTTP {checked} at the listing address, not 402, "
                         "so the example calls a paid route this origin advertises instead.")
             else:

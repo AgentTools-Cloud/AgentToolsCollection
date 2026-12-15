@@ -12,6 +12,7 @@ class ServiceCardCurrencyTests(unittest.TestCase):
             "url": "https://example.test/pay",
             "price_min": 0.02,
             "currency": "USDT0",
+            "http_status": 402,
         })
         self.assertIn("0.02 USDT0/call", template["http_x402"]["curl_probe"])
         self.assertNotIn("USDC", template["http_x402"]["curl_probe"])
@@ -113,7 +114,7 @@ class ServiceCardCurrencyTests(unittest.TestCase):
         self.assertNotIn('private-revision', str(card))
 
     def test_matching_empty_post_probe_has_json_body_but_sibling_does_not(self):
-        row = {'url': 'https://example.test/ping', 'resource_samples': [
+        row = {'url': 'https://example.test/ping', 'http_status': 402, 'resource_samples': [
             {'url': 'https://example.test/ping', 'method': 'POST', 'probe_body': {}},
         ]}
         self.assertIn("--data '{}'", cards.build_call_template(row)['http_x402']['curl_probe'])
@@ -175,7 +176,7 @@ class ServiceCardCurrencyTests(unittest.TestCase):
         self.assertNotIn('--data', probe)
 
     def test_query_scoped_sibling_body_does_not_match_primary(self):
-        row = {'url': 'https://example.test/pay?tenant=one', 'call_info': {
+        row = {'url': 'https://example.test/pay?tenant=one', 'http_status': 402, 'call_info': {
             'primary_url': 'https://example.test/pay?tenant=one', 'method': 'POST',
         }, 'resource_samples': [
             {'url': 'https://example.test/pay?tenant=two', 'method': 'POST', 'input_example': {'intent': 'other tenant'}},
@@ -229,6 +230,7 @@ class ServiceCardCurrencyTests(unittest.TestCase):
 
 LISTING = "https://agent.example.test/api/a2a/"
 ROUTE = "https://agent.example.test/api/machine/resolve/"
+MCP_ELSEWHERE = "https://agent.example.test/mcp"
 ROUTE_DECLARATION = {"type": "http", "method": "POST", "body_type": "json",
                      "body": {"need": "verify this tool call before execution"}}
 
@@ -308,9 +310,8 @@ class CallExampleEvidenceTests(unittest.TestCase):
         cases = {
             "availability_check": _discovery_listing(http_status=402),
             "live_quote": _discovery_listing(live_quote_at=int(time.time()) - 3600),
-            "not_checked": _discovery_listing(http_status=None),
-            # an MCP handshake at another address says nothing about this one
-            "not_checked ": _discovery_listing(mcp_url="https://agent.example.test/mcp"),
+            # a live quote also stands for an address our availability check does not request
+            "live_quote ": _discovery_listing(live_quote_at=int(time.time()) - 3600, mcp_url=MCP_ELSEWHERE),
         }
         for basis, row in cases.items():
             with self.subTest(basis=basis):
@@ -324,6 +325,77 @@ class CallExampleEvidenceTests(unittest.TestCase):
         self.assertIn("expect HTTP 402", tpl["curl_probe"])
         self.assertIn(shlex.quote(LISTING + "?q=btc"), tpl["curl_probe"])
         self.assertEqual(tpl["example"]["basis"], "seller_declaration")
+
+    def test_address_we_never_saw_answering_does_not_promise_a_402(self):
+        # the availability check of this listing is an MCP handshake at another address
+        own = [{"url": LISTING, "method": "GET"}]
+        tpl = cards.build_call_template(_discovery_listing(mcp_url=MCP_ELSEWHERE, resource_samples=own, declared=None))["http_x402"]
+        self.assertEqual(tpl["curl_probe"], "curl -sS -i -X GET " + shlex.quote(LISTING)
+                         + "  # not confirmed: our availability check has not requested this address")
+        self.assertEqual(tpl["example"], {"url": LISTING, "method": "GET", "basis": "not_checked"})
+        self.assertIn("lists this address as a paid resource", tpl["note"])
+        self.assertIn("talks to this listing's MCP endpoint", tpl["note"])
+        self.assertNotIn("availability_check", tpl)
+        for samples in ([], [{"url": ROUTE}], [{"url": "https://other.example.test/pay", "method": "POST"}]):
+            with self.subTest(samples=samples):
+                row = _discovery_listing(mcp_url=MCP_ELSEWHERE, resource_samples=samples, declared=None)
+                tpl = cards.build_call_template(row)["http_x402"]
+                tokens = shlex.split(tpl["curl_probe"], comments=True)
+                self.assertEqual(tokens[tokens.index("-X") + 1:], ["GET", LISTING])
+                self.assertNotIn("expect HTTP 402", tpl["curl_probe"])
+                self.assertEqual(tpl["example"]["basis"], "not_checked")
+                self.assertIn("no other paid route", tpl["note"])
+        # the same for a check that recorded no HTTP status, and for a listing not checked yet
+        no_answer = cards.build_call_template(_discovery_listing(http_status=None, resource_samples=own, declared=None))["http_x402"]
+        self.assertIn("# not confirmed: our last availability check recorded no HTTP status here", no_answer["curl_probe"])
+        new = cards.build_call_template(_discovery_listing(http_status=None, health_checked=None, resource_samples=own, declared=None))["http_x402"]
+        self.assertIn("# not confirmed: our availability check has not requested this address yet", new["curl_probe"])
+        self.assertIn("no availability check of the listing address is on record yet", new["note"])
+
+    def test_address_we_never_saw_answering_gives_way_to_a_route_the_seller_lists(self):
+        tpl = cards.build_call_template(_discovery_listing(mcp_url=MCP_ELSEWHERE))["http_x402"]
+        tokens = shlex.split(tpl["curl_probe"], comments=True)
+        self.assertEqual(tokens[tokens.index("-X") + 1:tokens.index("-X") + 3], ["POST", ROUTE])
+        self.assertEqual(json.loads(tokens[tokens.index("--data") + 1]), ROUTE_DECLARATION["body"])
+        self.assertIn("# expect HTTP 402 Payment Required (about 0.001 USDC/call)", tpl["curl_probe"])
+        self.assertEqual(tpl["example"], {"url": ROUTE, "method": "POST", "basis": "seller_declaration"})
+        self.assertEqual(tpl["declared"], ROUTE_DECLARATION)
+        self.assertIn("We have not seen what the listing address answers", tpl["note"])
+        self.assertIn("does not list it as a paid resource", tpl["note"])
+        self.assertNotIn("got HTTP", tpl["note"])
+        self.assertEqual((tpl["url"], tpl["method"]), (LISTING, "GET"))
+        # a route known only by its method is shown without the promise
+        tpl = cards.build_call_template(_discovery_listing(mcp_url=MCP_ELSEWHERE, declared=None))["http_x402"]
+        self.assertIn(ROUTE, tpl["curl_probe"])
+        self.assertNotIn("expect HTTP 402", tpl["curl_probe"])
+        self.assertEqual(tpl["example"]["basis"], "descriptor")
+
+    def test_address_the_seller_writes_with_the_other_trailing_slash_is_called_the_sellers_way(self):
+        listing = ROUTE.rstrip("/")
+        row = _discovery_listing(url=listing, mcp_url=MCP_ELSEWHERE)
+        tpl = cards.build_call_template(row)["http_x402"]
+        tokens = shlex.split(tpl["curl_probe"], comments=True)
+        self.assertEqual(tokens[tokens.index("-X") + 1:tokens.index("-X") + 3], ["POST", ROUTE])
+        self.assertEqual(json.loads(tokens[tokens.index("--data") + 1]), ROUTE_DECLARATION["body"])
+        self.assertIn("# expect HTTP 402 Payment Required (about 0.001 USDC/call)", tpl["curl_probe"])
+        self.assertEqual(tpl["example"], {"url": ROUTE, "method": "POST", "basis": "seller_declaration"})
+        self.assertEqual(tpl["declared"], ROUTE_DECLARATION)
+        self.assertIn("(" + ROUTE + "); the two differ only by the trailing slash", tpl["note"])
+        self.assertEqual((tpl["url"], tpl["method"]), (listing, "GET"))
+        # the seller's form known only by its method: called that way, without the promise
+        tpl = cards.build_call_template(_discovery_listing(url=listing, mcp_url=MCP_ELSEWHERE, declared=None))["http_x402"]
+        self.assertIn("-X POST " + ROUTE + " ", tpl["curl_probe"])
+        self.assertNotIn("expect HTTP 402", tpl["curl_probe"])
+        # the seller lists the listing's own form too: nothing to replace
+        row["resource_samples"].append({"url": listing, "method": "GET"})
+        self.assertIsNone(cards.seller_form(row, listing))
+        tpl = cards.build_call_template(row)["http_x402"]
+        self.assertEqual(tpl["example"], {"url": listing, "method": "GET", "basis": "not_checked"})
+        self.assertIn("# not confirmed:", tpl["curl_probe"])
+        # an address the check did see is not touched by this rule
+        seen = cards.build_call_template(_discovery_listing(url=listing))["http_x402"]
+        self.assertEqual(seen["example"]["basis"], "not_confirmed")
+        self.assertIn("got HTTP 200 here, not 402", seen["curl_probe"])
 
     def test_stale_live_quote_is_not_evidence(self):
         row = _discovery_listing(live_quote_at=int(time.time()) - cards.LIVE_QUOTE_FRESH - 60)
