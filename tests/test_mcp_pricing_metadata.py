@@ -300,6 +300,41 @@ class OwnerPricingTests(TemporaryDatabaseTestCase):
         self.assertTrue(access["buyer_approval_required"])
         self.assertFalse(access["agent_can_self_serve"])
 
+    def test_the_connection_example_carries_the_credentials_our_probe_was_asked_for(self):
+        def example(status, auth, endpoint="https://owned.example/mcp"):
+            return routes.mcp_connect_example({"endpoint_url": endpoint, "http_status": status, "auth_method": auth})
+
+        plain = example(200, None)
+        self.assertEqual(plain["curl"].split("\n")[0], "curl -X POST https://owned.example/mcp \\")
+        self.assertNotIn("Authorization", plain["curl"])
+        self.assertIsNone(plain["note"])
+        # A server that answered the probe keeps the plain request whatever it declares; 403 may be about us.
+        for status in (200, 403, None):
+            self.assertEqual(example(status, "bearer_api_key"), plain, status)
+        for auth, header in (("bearer_api_key", "Authorization: Bearer <YOUR_API_KEY>"),
+                             ("apify_token", "Authorization: Bearer <YOUR_APIFY_TOKEN>"),
+                             ("authorization_header", "Authorization: <YOUR_CREDENTIALS>")):
+            got = example(401, auth)
+            self.assertEqual(got["curl"].split("\n")[3], "  -H '%s' \\" % header, auth)
+            self.assertIn("answered our last probe with HTTP 401", got["note"])
+        for auth, word in (("oauth", "OAuth"), (None, "does not record in which header"),
+                           ("smithery_api_key", "does not record in which header")):
+            got = example(401, auth)
+            self.assertEqual(got["curl"], plain["curl"], auth)
+            self.assertIn(word, got["note"])
+        # An address with a query is quoted, or a shell would cut it at the "&".
+        self.assertEqual(example(200, None, "https://mcp.example/?tools=a,b&x=1")["curl"].split("\n")[0],
+                         "curl -X POST 'https://mcp.example/?tools=a,b&x=1' \\")
+        with db.writer() as connection:
+            connection.execute("UPDATE mcp_servers SET http_status=401, auth_method='bearer_api_key' WHERE id=?",
+                               (self.listing_id,))
+        with self.review_http_client() as client:
+            page = client.get("/mcp/servers/owned-pricing")
+        self.assertEqual(page.status_code, 200)
+        shown = page.text.split("JSON-RPC initialize probe", 1)[1].split("</section>", 1)[0]
+        self.assertIn("-H &#39;Authorization: Bearer &lt;YOUR_API_KEY&gt;&#39;", shown)
+        self.assertIn("it needs an API key, sent as a Bearer token", shown)
+
     def test_review_key_required_label_stays_key_required(self):
         with self.review_http_client() as client:
             response = client.patch("/api/v1/listings/mcp/owned-pricing", headers=self.review_owner_headers(), json={"auth_method": "api_key", "pricing": self.declaration})

@@ -122,13 +122,13 @@
       <div class="text-xs text-slate-500 mb-1.5">MCP endpoint ({{ m.transport or "streamable-http" }})</div>
       <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto"><code>{{ m.endpoint_url }}</code></pre>
     </div>
+    {% if connect %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">JSON-RPC initialize probe</div>
-      <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto"><code>curl -X POST {{ m.endpoint_url }} \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'</code></pre>
+      <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto"><code>{{ connect.curl }}</code></pre>
+      {% if connect.note %}<p class="text-xs text-slate-500 mt-1.5">{{ connect.note }}</p>{% endif %}
     </div>
+    {% endif %}
     {% endif %}
     {% if m.homepage_url %}
     <div>

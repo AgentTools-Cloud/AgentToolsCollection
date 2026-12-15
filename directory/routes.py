@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 import calendar
+import shlex
 import json
 import logging
 import sqlite3
@@ -893,6 +894,48 @@ def mcp_page(
     return _directory_page(request, "mcp", page, q=q, health=health, x402=x402, access=access, sort=sort, view=view)
 
 
+_MCP_INITIALIZE = ('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25",'
+                   '"capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}')
+# Credential schemes whose request header is known: the header line for the example, and what it stands for.
+_MCP_CREDENTIAL_HEADER = {
+    "bearer_api_key": ("Authorization: Bearer <YOUR_API_KEY>", "an API key, sent as a Bearer token"),
+    "bearer": ("Authorization: Bearer <YOUR_API_KEY>", "an API key, sent as a Bearer token"),
+    "apify_token": ("Authorization: Bearer <YOUR_APIFY_TOKEN>", "an Apify API token, sent as a Bearer token"),
+    "authorization_header": ("Authorization: <YOUR_CREDENTIALS>", "credentials in the Authorization header"),
+}
+
+
+def mcp_connect_example(m: dict) -> dict:
+    """The initialize request shown on an MCP page: {"curl": ..., "note": ... or None}.
+
+    Until 2026-12-16 every page showed the same request without credentials. 27,792 of the 86,169 listed
+    endpoints had answered our last probe with HTTP 401, so on a third of the pages the request was refused
+    as printed. Now a server that answered 401 gets the credential header when the listing records a scheme
+    whose header is known, and a note saying what our probe got. Nothing is inferred: a server that answered
+    the probe keeps the plain request whatever scheme it declares, and so does one that answered 403, which
+    can be a refusal of our probe rather than a demand for credentials.
+    """
+    lines = ["curl -X POST %s \\" % shlex.quote(m.get("endpoint_url") or ""),
+             "  -H 'Content-Type: application/json' \\",
+             "  -H 'Accept: application/json, text/event-stream' \\"]
+    note, status = None, m.get("http_status")
+    if status == 401:
+        scheme = (m.get("auth_method") or "").strip().lower()
+        header, what = _MCP_CREDENTIAL_HEADER.get(scheme, (None, None))
+        got = "This server answered our last probe with HTTP 401"
+        if header:
+            lines.append("  -H '%s' \\" % header)
+            note = "%s: it needs %s. Put yours in place of the placeholder." % (got, what)
+        elif scheme in ("oauth", "oauth2"):
+            note = ("%s and declares OAuth, so this request is refused as it stands. "
+                    "An MCP client that supports MCP authorization signs in for you." % got)
+        else:
+            note = ("%s, so this request is refused as it stands. "
+                    "It needs credentials; the listing does not record in which header." % got)
+    lines.append("  -d '%s'" % _MCP_INITIALIZE)
+    return {"curl": "\n".join(lines), "note": note}
+
+
 @router.get("/mcp/servers/{slug}", response_class=HTMLResponse, include_in_schema=False)
 def mcp_detail(request: Request, slug: str):
     if replacement_slug := LEGACY_MCP_SLUG_REDIRECTS.get(slug):
@@ -915,7 +958,7 @@ def mcp_detail(request: Request, slug: str):
     if not (m.get("endpoint_url") or "").strip():
         return Response(status_code=301, headers={"Location": f"/mcp/code/{slug}"})
     return TEMPLATES.TemplateResponse(request, "mcp_server.html", {
-        "request": request, "m": m, "quality": db.rate_row("mcp", m),
+        "request": request, "m": m, "quality": db.rate_row("mcp", m), "connect": mcp_connect_example(m),
         "changes": _listing_changes("mcp", m["id"]),
         "noindex": _detail_noindex("mcp", m["id"]), "meta_desc": directory_measured.meta_description("mcp", m)},
         headers=_owned_detail_headers(m))
