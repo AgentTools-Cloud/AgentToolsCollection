@@ -1674,15 +1674,33 @@ def _authority_prefix(column: str, key: str) -> tuple[str, list]:
     return "(lower(%s) >= ? AND lower(%s) < ?)" % (column, column), [low, high]
 
 
+# An Apify Actor's standby host (<user>--<actor>.apify.actor) serves that one Actor. The Apify Store source lists
+# the standby root; the official registry and other directories list the MCP path the Actor's build declares, /mcp.
+# 2026-12-15: 379 Actors were listed twice that way, 310 of them after the Store source proposed 1,294 Actors in
+# one night (12-14) and each was written at its root next to the /mcp listing the registry had brought.
+_APIFY_STANDBY_RE = re.compile(r"(https://[a-z0-9][a-z0-9-]*\.apify\.actor)(?:/|/mcp/?)\Z")
+
+
+def _apify_standby_twins(key: str) -> list:
+    """The other address of the same Apify Actor: its /mcp for the standby root, the root for its /mcp."""
+    match = _APIFY_STANDBY_RE.match(key)
+    if match is None:
+        return []
+    root = match.group(1) + "/"
+    return [root + "mcp", root + "mcp/"] if key == root else [root]
+
+
 def _slash_variants(key: str) -> list:
-    """An endpoint key and the same address with/without a trailing slash: sources disagree on it."""
+    """The addresses that are one A2A/MCP listing with `key`, itself first: the same address with/without a
+    trailing slash (sources disagree on it), then, for an Apify Actor's standby host, its root and its /mcp."""
     if not key or "?" in key or ";" in key:
         return [key]
-    return [key, key[:-1] if key.endswith("/") else key + "/"]
+    return [key, key[:-1] if key.endswith("/") else key + "/"] + _apify_standby_twins(key)
 
 
 def same_listing_address(a: str, b: str) -> bool:
-    """A2A/MCP address equality: the exact key, ignoring only a trailing slash."""
+    """A2A/MCP address equality: the exact key, ignoring a trailing slash; an Apify Actor's standby root and
+    its /mcp are one address too."""
     key = _exact_endpoint(b or "")
     return bool(key) and _exact_endpoint(a or "") in _slash_variants(key)
 

@@ -2,7 +2,8 @@
 
   python -m directory.listing_folds --kind a2a|mcp [--retired] [--apply]
 
-Dry run by default. One address means the same endpoint up to a trailing slash. The survivor
+Dry run by default. One address means the same endpoint up to a trailing slash; the standby root of
+an Apify Actor (<user>--<actor>.apify.actor) and its /mcp are one address too. The survivor
 is the oldest claimed listing, else one the protocol review confirmed, else a healthy one, else
 the oldest. Claimed listings are never folded or changed: a group that holds two of them keeps
 both (reported for the owner); only fold_into(owner_approved=True), for a fold the owner asked
@@ -85,6 +86,9 @@ def fold_into(conn, kind: str, survivor_id: int, absorbed_id: int, *, owner_appr
 
 def _group_key(url) -> str:
     key = db._exact_endpoint(url or "")
+    match = db._APIFY_STANDBY_RE.match(key)
+    if match is not None:  # an Apify Actor's standby root and its /mcp
+        return match.group(1)
     return key[:-1] if key.endswith("/") and "?" not in key and ";" not in key else key
 
 

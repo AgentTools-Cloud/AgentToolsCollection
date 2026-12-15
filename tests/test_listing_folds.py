@@ -55,6 +55,37 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
                                  (False, lid))
                 self.assertEqual(self.source_names(kind, lid), {"registry-a", "registry-b"})
 
+    def test_an_apify_actor_at_its_standby_root_and_at_its_mcp_path_is_one_listing(self):
+        host = "https://someone--%s.apify.actor"
+        # The Store source lists the standby root, the registry the MCP path: whichever comes second joins the first.
+        first = self.seed("mcp", _row("mcp", "actor-a-root", endpoint=host % "a" + "/", source="apify"))
+        self.assertEqual(self.upsert("mcp", _row("mcp", "actor-a-mcp", endpoint=host % "a" + "/mcp", source="registry-b")),
+                         (False, first))
+        self.assertEqual(self.source_names("mcp", first), {"apify", "registry-b"})
+        self.assertEqual(self.row("mcp", first)[0]["endpoint_url"], host % "a" + "/")
+        second = self.seed("mcp", _row("mcp", "actor-b-mcp", endpoint=host % "b" + "/mcp/", source="registry-b"))
+        self.assertEqual(self.upsert("mcp", _row("mcp", "actor-b-root", endpoint=host % "b", source="apify")),
+                         (False, second))
+        # wellknown.network naming the MCP path binds to the listing at the root instead of being held for review.
+        named = _row("mcp", "actor-a-wellknown", endpoint=host % "a" + "/mcp", source="wellknown")
+        result = self.ingest_wellknown("mcp", [named])
+        self.assertEqual((result["added"], result["errors"]), (0, []))
+        self.assertEqual([b["listing_id"] for b in self.bindings("mcp")], [first])
+        # Pairs listed before this rule fold like any two listings at one address: the older one stays.
+        keep = self.legacy("mcp", _row("mcp", "actor-c-mcp", endpoint=host % "c" + "/mcp", source="registry-b"))
+        copy = _row("mcp", "actor-c-root", endpoint=host % "c" + "/", source="apify")
+        self.legacy("mcp", copy)
+        out = self.fold("mcp")
+        self.assertEqual((out["groups"], out["folded"]), (1, 1))
+        self.assertEqual([r["id"] for r in self.query("SELECT id FROM mcp_servers ORDER BY id")], [first, second, keep])
+        self.assertEqual(self.source_names("mcp", keep), {"registry-b", "apify"})
+        self.assertEqual(self.upsert("mcp", copy), (False, keep))
+        # Not one listing: another path on a standby host, and a root next to /mcp on any other host.
+        self.seed("mcp", _row("mcp", "actor-d-sse", endpoint=host % "d" + "/sse", source="registry-b"))
+        self.assertTrue(self.upsert("mcp", _row("mcp", "actor-d-root", endpoint=host % "d" + "/", source="apify"))[0])
+        self.assertFalse(db.same_listing_address("https://api.example/", "https://api.example/mcp"))
+        self.assertFalse(db.same_listing_address(host % "a" + "/mcp?token=1", host % "a" + "/"))
+
     def test_copies_fold_into_one_listing_and_stay_folded(self):
         app = FastAPI()
         app.include_router(routes.router)
