@@ -124,9 +124,10 @@ class AddressCheck(_TempDB):
         self.add("known", D)
         probe = {"status": "ok", "latency_ms": 1, "http_status": 200, "x402": False}
         with patch.object(jobs.crawlers, "probe_health", return_value=probe), \
-                patch.object(jobs, "cmd_ownership_recheck"), patch.object(jobs, "cmd_rescore"), \
+                patch.object(jobs, "cmd_ownership_recheck") as claims, patch.object(jobs, "cmd_rescore"), \
                 patch.object(jobs, "_maintain_down_since"):
             self.assertEqual(self.asked({C: 402}, run=jobs.cmd_health, only_unknown=True), [("GET", C, None)])
+            claims.assert_called_once_with()
             self.assertEqual(self.template("new")["example"]["basis"], "availability_check")
             self.assertEqual(self.stored()["known"], (None, None))
             with db.writer() as c:
@@ -147,7 +148,7 @@ class AddressCheck(_TempDB):
             return {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True}
 
         with patch.object(jobs.crawlers, "probe_health", side_effect=probe), \
-                patch.object(jobs, "cmd_ownership_recheck"), patch.object(jobs, "cmd_rescore"), \
+                patch.object(jobs, "cmd_ownership_recheck") as claims, patch.object(jobs, "cmd_rescore"), \
                 patch.object(jobs, "cmd_health_a2a") as a2a, patch.object(jobs, "cmd_health_mcp") as mcp, \
                 patch.object(jobs, "cmd_stats_snapshot") as snapshot:
             self.assertEqual(self.asked({}, run=jobs.cmd_health, ids=ids), [])
@@ -156,8 +157,9 @@ class AddressCheck(_TempDB):
         self.assertEqual({r["slug"]: (r["health"], r["down_since"])
                           for r in self.q("SELECT slug, health, down_since FROM services")},
                          {"named": ("ok", None), "quarantined": ("ok", None), "other": ("degraded", None)})
-        for daily_only in (a2a, mcp, snapshot):
-            daily_only.assert_not_called()
+        # a miss in the ownership recheck counts towards revoking a claim: only the scheduled passes run it
+        for scheduled_only in (claims, a2a, mcp, snapshot):
+            scheduled_only.assert_not_called()
         with patch.object(jobs, "cmd_health", return_value=0) as run:
             self.assertEqual(jobs.main(["health", "--ids", "%d,%d" % tuple(ids)]), 0)
             run.assert_called_once_with(ids=ids)

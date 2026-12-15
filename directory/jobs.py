@@ -778,8 +778,9 @@ def _health_snapshot_matches(snapshot, current):
 
 def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=None) -> int:
     """Probe the x402 listings. `ids`: just these listings, now, quarantined or not (after a change
-    to the probe, or when a status is reported wrong); like the pass over new listings it leaves the
-    A2A and MCP passes and the daily rollups to the daily run."""
+    to the probe, or when a status is reported wrong). Like the pass over new listings it leaves the
+    A2A and MCP passes and the daily rollups to the daily run; unlike it, it does not re-check the
+    ownership claims either."""
     n_ok = n_down = n_degraded = 0
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     if ids is not None:
@@ -930,7 +931,11 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
             c.execute("DELETE FROM health_history WHERE checked_at < ?", (cutoff,))
     db.with_retry(_prune)
 
-    cmd_ownership_recheck()
+    if ids is None:
+        # Each run of it counts a claim whose proof is missing one step closer to being revoked
+        # (ownership.MAX_FAILS). That count belongs to the scheduled passes, not to a look at a
+        # few named listings.
+        cmd_ownership_recheck()
     cmd_rescore()
 
     _maintain_down_since("services")
