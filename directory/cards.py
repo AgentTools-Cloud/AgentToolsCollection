@@ -72,11 +72,70 @@ def _address(url: str) -> str:
     return identity if '?' in identity else identity.rstrip('/')
 
 
-def last_check_at_address(row: dict[str, Any]) -> int | None:
-    """HTTP status of the last availability check, when that check talked to the listing address.
+def _whole(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
-    A listing with an MCP endpoint at another address is checked by an MCP handshake there, so its
-    stored status says nothing about the listing address."""
+
+def address_request(row: dict[str, Any]) -> tuple[str, str, str | None] | None:
+    """The request the call example makes when it calls the listing address itself: URL, method, JSON body.
+
+    The daily check sends exactly this, unpaid, where its health probe leaves open what the address
+    answers (jobs.cmd_address_check)."""
+    request = primary_http_request(row)
+    url, method = request['url'], request['method']
+    if not url:
+        return None
+    declared = request.get('declared')
+    body = ('{}' if request['empty_post_probe'] else primary_json_body(row, url)) if method == 'POST' else None
+    target = url
+    if declared and declared.get('type') == 'http' and declared.get('method') == method:
+        if method == 'POST' and body is None and bazaar.probe_body(declared) is not None:
+            body = json.dumps(declared['body'], ensure_ascii=False, separators=(',', ':'))
+        if method == 'GET':
+            target = bazaar.query_url(url, declared)
+    return target, method, body
+
+
+# The daily request to the listing address is made right after the health probes of the same round.
+# An answer of this round or the one before stands; an older one says nothing any more.
+ADDRESS_CHECK_FRESH = 36 * 3600
+
+
+def address_check(row: dict[str, Any]) -> tuple[int | None, int] | None:
+    """What the daily check's own request to the listing address got: (HTTP status, time).
+
+    The status is None when there was no HTTP answer. None when no such request was made in the
+    last check rounds."""
+    at = row.get('address_checked')
+    if not _whole(at):
+        return None
+    last = row.get('health_checked')
+    if _whole(last) and at < last - ADDRESS_CHECK_FRESH:
+        return None
+    status = row.get('address_status')
+    return (status if _whole(status) else None), at
+
+
+def checked_at_address(row: dict[str, Any]) -> tuple[int | None, int | None]:
+    """(HTTP status, time) of what our availability check last got at the listing address.
+
+    A 402 the health probe got there itself stands. Otherwise the check's own request to the address
+    decides (address_check), and without one the health probe's status."""
+    probe = _probe_status(row)
+    asked = address_check(row)
+    if probe != 402 and asked and asked[0] is not None:
+        return asked
+    return probe, (row.get('health_checked') if probe is not None else None)
+
+
+def last_check_at_address(row: dict[str, Any]) -> int | None:
+    """HTTP status our availability check last got at the listing address, when it asked there."""
+    return checked_at_address(row)[0]
+
+
+def _probe_status(row: dict[str, Any]) -> int | None:
+    """HTTP status of the health probe, unless that probe was an MCP handshake at another address:
+    it says nothing about the listing address."""
     status = row.get('http_status')
     if isinstance(status, bool) or not isinstance(status, int):
         return None
@@ -181,6 +240,28 @@ def _route_example(row: dict[str, Any], route: dict[str, Any], price_hint: str) 
     return example, (target, route['method'], body), declared, comment
 
 
+def unconfirmed_address_request(row: dict[str, Any]) -> tuple[str, str, str | None] | None:
+    """address_request(row) when the call example has no evidence for the listing address as written:
+    it says "not confirmed" or what a probe saw instead of a 402, or it calls another address (another
+    route, or the seller's way of writing this one)."""
+    url = str(row.get('url') or '').strip()
+    if not url.lower().startswith(('http://', 'https://')):
+        return None
+    # Judged without the answers of earlier rounds: every round asks again.
+    bare = dict(row, address_status=None, address_checked=None)
+    example = (build_call_template(bare).get('http_x402') or {}).get('example') or {}
+    basis = example.get('basis')
+    moved = exact_endpoint(str(example.get('url') or '')) != exact_endpoint(url)
+    if not (basis in ('not_checked', 'not_confirmed') or (moved and basis in ('seller_declaration', 'descriptor'))):
+        return None
+    target, method, body = address_request(row)
+    if method == 'POST' and body not in (None, '{}'):
+        # An example input taken from the descriptor is shown to callers, not sent by us every day:
+        # an address that turns out not to be gated would act on it.
+        return None
+    return target, method, body
+
+
 def primary_json_body(row: dict[str, Any], url: str) -> str | None:
     info = row.get('call_info') if isinstance(row.get('call_info'), dict) else {}
     samples = row.get('resource_samples') or info.get('resource_samples') or []
@@ -242,19 +323,13 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
 
     request = primary_http_request(row)
     url, primary_method = request['url'], request['method']
-    method_known, empty_probe = request['method_known'], request['empty_post_probe']
+    method_known = request['method_known']
     declared = request.get('declared')
     declared_here = bool(declared and declared.get('type') == 'http'
                          and declared.get('method') == primary_method)
     shown_declaration = declared
     if url:
-        json_body = ('{}' if empty_probe else primary_json_body(row, url)) if primary_method == 'POST' else None
-        probe_url = url
-        if declared_here:
-            if primary_method == 'POST' and json_body is None and bazaar.probe_body(declared) is not None:
-                json_body = json.dumps(declared['body'], ensure_ascii=False, separators=(',', ':'))
-            if primary_method == 'GET':
-                probe_url = bazaar.query_url(url, declared)
+        probe_url, _, json_body = address_request(row)
         price_min = row.get("price_min")
         payment = row.get("payment") if isinstance(row.get("payment"), dict) else {}
         currency = row.get("currency") or payment.get("currency")
@@ -274,7 +349,8 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
         command = (probe_url, primary_method, json_body)
         comment = "# expect HTTP 402 Payment Required " + price_hint
         note = None
-        checked = last_check_at_address(row)
+        asked = address_check(row)
+        checked, checked_at = checked_at_address(row)
         quoted = row.get('live_quote_at')
         from . import owner_declarations
         owner_example = owner_declarations.verified_call_example(row)
@@ -305,12 +381,16 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
               and 0 <= time.time() - quoted < LIVE_QUOTE_FRESH):
             example['basis'] = 'live_quote'
         elif checked is None:
-            # No request of ours has shown what this address answers: a listing whose MCP endpoint is
-            # elsewhere is checked by a handshake there, a new one not yet, and some checks record no
-            # HTTP status. That is no ground for promising a 402 (2026-12-15: of the 163 healthy
-            # listings in this position, 67 answered 402 to the example as it was shown until then).
+            # No request of ours has shown what this address answers: the daily request to the address
+            # (jobs.cmd_address_check) got no HTTP answer or has not been made in this round, and the
+            # health probe says nothing about it (an MCP handshake elsewhere, no status, no check
+            # yet). That is no ground for promising a 402 (2026-12-15: of the 163 healthy listings
+            # then in this position, 67 answered 402 to the example as it was shown).
             example['basis'] = 'not_checked'
-            if mcp_url and _address(mcp_url) != _address(url):
+            if asked:
+                unseen = "our last availability check got no HTTP answer from the listing address"
+                comment = "# not confirmed: our last availability check got no HTTP answer here"
+            elif mcp_url and _address(mcp_url) != _address(url):
                 unseen = "our availability check talks to this listing's MCP endpoint, not to the listing address"
                 comment = "# not confirmed: our availability check has not requested this address"
             elif row.get('health_checked'):
@@ -336,11 +416,17 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
                              "route with a known method is on record.")
         else:
             advertised = address_advertised(row, url)
-            route = None if advertised else paid_route(row, url)
+            # A redirect from an address the seller writes with the other trailing slash: the seller's
+            # form is the one to call.
+            own_form = seller_form(row, url) if checked in (301, 302, 303, 307, 308) else None
+            route = own_form or (None if advertised else paid_route(row, url))
             if route:
                 example, command, shown_declaration, comment = _route_example(row, route, price_hint)
-                note = (f"Our last availability check got HTTP {checked} at the listing address, not 402, "
-                        "so the example calls a paid route this origin advertises instead.")
+                note = (f"Our last availability check got a redirect (HTTP {checked}) at the listing address as "
+                        "written; the example uses it the way the seller's descriptor writes it "
+                        f"({route['url']}), which differs only by the trailing slash." if own_form
+                        else f"Our last availability check got HTTP {checked} at the listing address, not 402, "
+                             "so the example calls a paid route this origin advertises instead.")
             else:
                 example['basis'] = 'not_confirmed'
                 comment = f"# our last availability check got HTTP {checked} here, not 402"
@@ -378,7 +464,7 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
                 + "  " + comment
             ),
             "note": note,
-            "availability_check": ({"http_status": checked, "checked_at": row.get("health_checked")}
+            "availability_check": ({"http_status": checked, "checked_at": checked_at}
                                    if checked is not None else None),
             "well_known": row.get("well_known_url"),
             "openapi": row.get("openapi_url"),

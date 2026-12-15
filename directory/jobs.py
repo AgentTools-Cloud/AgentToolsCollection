@@ -907,6 +907,13 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> in
         log.info("health progress: checked=%d/%d ok=%d degraded=%d down=%d",
                  min(start + batch_size, len(rows)), len(rows), n_ok, n_degraded, n_down)
 
+    # What the probes above leave open about the listing address itself (an MCP handshake at another
+    # address, an answer to HEAD): ask it the way the call example does.
+    try:
+        cmd_address_check(ids=[r["id"] for r in rows])
+    except Exception as e:  # noqa: BLE001 - the health job goes on without it
+        log.warning("listing address check failed: %r", e)
+
     # keep the time series bounded (90d window is plenty for uptime stats)
     cutoff = int(time.time()) - 90 * 86400
     def _prune():
@@ -953,6 +960,83 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> in
             cmd_history_rollup()
         except Exception as e:
             log.warning("history rollup failed: %r", e)
+    return 0
+
+
+def _address_answer(method: str, url: str, body: str | None) -> int | None:
+    """HTTP status of one unpaid request made the way the call example shows it: redirects are not
+    followed and the body is not read. None when there was no HTTP answer."""
+    headers = {"User-Agent": crawlers.UA, "Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        with public_http.client(
+                timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+                headers=headers, follow_redirects=False) as client:
+            with client.stream(method, url,
+                               content=body.encode("utf-8") if body is not None else None) as response:
+                return response.status_code
+    except Exception:  # noqa: BLE001 - unreachable, refused, or not a public address
+        return None
+
+
+def cmd_address_check(ids=None, quarantined_only: bool = False) -> int:
+    """Ask the listing address itself where the health probe leaves open what it answers.
+
+    The health probe of a listing with an MCP endpoint elsewhere is a handshake there, and a probe
+    that began with HEAD may have kept HEAD's answer. The call example then has no evidence for the
+    address it shows (cards.unconfirmed_address_request). Each such listing gets the example's own
+    request once, unpaid. The answer goes to address_status / address_checked and nowhere else:
+    health, x402_ok and the score stay the health probe's business.
+
+    `ids` limits the round to those listings; without it every listing that is not quarantined (or,
+    with quarantined_only, every quarantined one) is looked at.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from . import cards
+    wanted = None if ids is None else {int(i) for i in ids}
+    cutoff = int(time.time()) - QUARANTINE_DAYS * 86400
+    work = []
+    with closing(db.connect(read_only=True)) as c:
+        for r in c.execute("SELECT * FROM services"):
+            if wanted is not None:
+                if r["id"] not in wanted:
+                    continue
+            elif (r["down_since"] is not None and r["down_since"] <= cutoff) != quarantined_only:
+                continue
+            try:
+                request = cards.unconfirmed_address_request(db.row_to_dict(r))
+            except Exception:  # noqa: BLE001 - one odd row must not stop the round
+                log.exception("address check: no request for listing %s", r["id"])
+                continue
+            if request:
+                work.append((r["id"], r["url"]) + tuple(request))
+    paid = other = silent = 0
+
+    def ask(item):
+        listing_id, listing_url, target, method, body = item
+        return _address_answer(method, target, body), int(time.time()), listing_id, listing_url
+
+    for start in range(0, len(work), 200):
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(ask, work[start:start + 200]))
+
+        def op(results=results):
+            with db.writer() as c:
+                db.set_change_source(c, "official:x402-probe")
+                c.executemany(
+                    "UPDATE services SET address_status=?, address_checked=? WHERE id=? AND url=?",
+                    results)
+        db.with_retry(op)
+        for status, _at, _id, _url in results:
+            if status == 402:
+                paid += 1
+            elif status is None:
+                silent += 1
+            else:
+                other += 1
+    log.info("address check: asked %d listings: 402=%d other=%d no answer=%d",
+             len(work), paid, other, silent)
     return 0
 
 
@@ -2878,6 +2962,7 @@ def main(argv=None) -> int:
     sub.add_parser("crawl-agenstry")
     sub.add_parser("health")
     sub.add_parser("health-quarantined")
+    sub.add_parser("address-check")
     sub.add_parser("health-a2a")
     sub.add_parser("readiness")
     sub.add_parser("stats-snapshot")
@@ -3004,6 +3089,8 @@ def main(argv=None) -> int:
         return cmd_crawl_agenstry()
     if args.cmd == "health":
         return cmd_health()
+    if args.cmd == "address-check":
+        return cmd_address_check()
     if args.cmd == "health-quarantined":
         return cmd_health_quarantined()
     if args.cmd == "health-a2a":

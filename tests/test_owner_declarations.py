@@ -444,7 +444,7 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
         with patch.object(jobs.crawlers, 'probe_health', side_effect=probe), \
                 patch.object(jobs, 'cmd_ownership_recheck'), patch.object(jobs, 'cmd_rescore'), \
                 patch.object(jobs, '_maintain_down_since'), patch.object(jobs, 'cmd_health_a2a'), \
-                patch.object(jobs, 'cmd_health_mcp'):
+                patch.object(jobs, 'cmd_health_mcp'), patch.object(jobs, '_address_answer', return_value=None):
             jobs.cmd_health()
 
     def test_health_uses_verified_primary_post_without_pending_method_override(self):

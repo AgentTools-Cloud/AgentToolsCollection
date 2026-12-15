@@ -904,6 +904,10 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             # When reverify last read the seller's own 402 quotes (see
             # LIVE_QUOTE_FIELDS): older directory copies must not replace them.
             "ALTER TABLE services ADD COLUMN live_quote_at INTEGER",
+            # What the daily check's own request to the listing address got, where the health probe
+            # leaves that open (jobs.cmd_address_check). A time with no status: no HTTP answer.
+            "ALTER TABLE services ADD COLUMN address_status INTEGER",
+            "ALTER TABLE services ADD COLUMN address_checked INTEGER",
             # Fields our probe last set from the service itself (see _keep_official).
             "ALTER TABLE services ADD COLUMN official_fields TEXT",
             "ALTER TABLE mcp_servers ADD COLUMN official_fields TEXT",
@@ -5610,7 +5614,7 @@ _MEASURED_RESET = {
                  "openapi_url", "quality", "confidence", "currency", "conformance",
          "tx_30d",
              "payto_tx_30d", "payto_payers_30d", "payto_checked", "down_since",
-             "last_seen", "latency_ms"),
+             "last_seen", "latency_ms", "address_status", "address_checked"),
     "mcp": ("health", "health_checked", "latency_ms", "http_status", "tool_count",
             "tools_json", "tools_text", "latency_p95_ms", "quality_score",
             "conformance", "down_since", "last_success_at", "safety_verdict",

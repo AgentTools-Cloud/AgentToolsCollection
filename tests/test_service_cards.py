@@ -397,6 +397,90 @@ class CallExampleEvidenceTests(unittest.TestCase):
         self.assertEqual(seen["example"]["basis"], "not_confirmed")
         self.assertIn("got HTTP 200 here, not 402", seen["curl_probe"])
 
+    def test_a_redirect_at_an_address_the_seller_writes_with_the_other_slash_gives_way_to_the_sellers_form(self):
+        listing = ROUTE.rstrip("/")
+        tpl = cards.build_call_template(_discovery_listing(url=listing, http_status=308))["http_x402"]
+        tokens = shlex.split(tpl["curl_probe"], comments=True)
+        self.assertEqual(tokens[tokens.index("-X") + 1:tokens.index("-X") + 3], ["POST", ROUTE])
+        self.assertEqual(tpl["example"], {"url": ROUTE, "method": "POST", "basis": "seller_declaration"})
+        self.assertIn("got a redirect (HTTP 308) at the listing address as written", tpl["note"])
+        self.assertIn("(" + ROUTE + "), which differs only by the trailing slash", tpl["note"])
+        self.assertEqual((tpl["url"], tpl["method"]), (listing, "GET"))
+
+    def test_the_checks_own_request_to_the_address_decides(self):
+        usual = "curl -sS -i -X GET " + shlex.quote(LISTING)
+        probed = 1797114604      # health_checked of the fixture
+
+        def template(**changes):
+            return cards.build_call_template(_discovery_listing(
+                mcp_url=MCP_ELSEWHERE, resource_samples=[{"url": LISTING, "method": "GET"}], declared=None,
+                **changes))["http_x402"]
+
+        tpl = template(address_status=402, address_checked=probed + 300)
+        self.assertEqual(tpl["curl_probe"], usual + "  # expect HTTP 402 Payment Required (about 0.001 USDC/call)")
+        self.assertEqual(tpl["example"], {"url": LISTING, "method": "GET", "basis": "availability_check"})
+        self.assertEqual(tpl["availability_check"], {"http_status": 402, "checked_at": probed + 300})
+        self.assertNotIn("note", tpl)
+        tpl = template(address_status=404, address_checked=probed)
+        self.assertEqual(tpl["curl_probe"], usual + "  # our last availability check got HTTP 404 here, not 402")
+        self.assertEqual(tpl["example"]["basis"], "not_confirmed")
+        self.assertEqual(tpl["availability_check"], {"http_status": 404, "checked_at": probed})
+        # asked, no HTTP answer
+        tpl = template(address_status=None, address_checked=probed + 300)
+        self.assertEqual(tpl["curl_probe"], usual + "  # not confirmed: our last availability check got no HTTP answer here")
+        self.assertEqual(tpl["example"]["basis"], "not_checked")
+        self.assertIn("got no HTTP answer from the listing address", tpl["note"])
+        self.assertNotIn("availability_check", tpl)
+        # the answer of the round before still stands; an older one does not
+        tpl = template(address_status=402, address_checked=probed - 86400)
+        self.assertEqual(tpl["example"]["basis"], "availability_check")
+        tpl = template(address_status=402, address_checked=probed - cards.ADDRESS_CHECK_FRESH - 1)
+        self.assertEqual(tpl["curl_probe"], usual + "  # not confirmed: our availability check has not requested this address")
+        # a 402 the health probe got at the address itself outranks an earlier answer
+        tpl = cards.build_call_template(_discovery_listing(
+            http_status=402, address_status=200, address_checked=probed - 86400))["http_x402"]
+        self.assertEqual(tpl["example"]["basis"], "availability_check")
+        self.assertEqual(tpl["availability_check"], {"http_status": 402, "checked_at": probed})
+        # it also settles what a probe that began with HEAD left open, and brings a moved example home
+        tpl = cards.build_call_template(_discovery_listing(
+            resource_samples=[], declared=None, address_status=402, address_checked=probed + 300))["http_x402"]
+        self.assertEqual(tpl["curl_probe"], usual + "  # expect HTTP 402 Payment Required (about 0.001 USDC/call)")
+        self.assertEqual(tpl["availability_check"], {"http_status": 402, "checked_at": probed + 300})
+        moved = cards.build_call_template(_discovery_listing(address_status=402, address_checked=probed + 300))["http_x402"]
+        self.assertEqual(moved["example"], {"url": LISTING, "method": "GET", "basis": "availability_check"})
+        # without an answer of its own the health probe's status stands, with its own time
+        tpl = cards.build_call_template(_discovery_listing(
+            resource_samples=[], declared=None, address_status=None, address_checked=probed + 300))["http_x402"]
+        self.assertEqual(tpl["availability_check"], {"http_status": 200, "checked_at": probed})
+
+    def test_the_address_is_asked_only_where_the_example_has_no_evidence_for_it(self):
+        ask = cards.unconfirmed_address_request
+        own = [{"url": LISTING, "method": "GET"}]
+        # not confirmed in either sense, or an example that moved to another route
+        self.assertEqual(ask(_discovery_listing(mcp_url=MCP_ELSEWHERE, resource_samples=own, declared=None)),
+                         (LISTING, "GET", None))
+        self.assertEqual(ask(_discovery_listing(resource_samples=[], declared=None)), (LISTING, "GET", None))
+        self.assertEqual(ask(_discovery_listing()), (LISTING, "GET", None))
+        self.assertEqual(ask(_discovery_listing(declared=None)), (LISTING, "GET", None))
+        # a known POST is asked by POST, with the body the example shows
+        post = _discovery_listing(url=ROUTE, mcp_url=MCP_ELSEWHERE, declared=None,
+                                  resource_samples=[{"url": ROUTE, "method": "POST", "probe_body": {}}])
+        self.assertEqual(ask(post), (ROUTE, "POST", "{}"))
+        # an example input from the descriptor is shown to callers but not sent by us
+        post["resource_samples"] = [{"url": ROUTE, "method": "POST", "input_example": {"to": "someone"}}]
+        self.assertIn("--data '{\"to\":\"someone\"}'", cards.build_call_template(post)["http_x402"]["curl_probe"])
+        self.assertIsNone(ask(post))
+        # an example in the seller's way of writing the address: the address as listed is asked
+        self.assertEqual(ask(_discovery_listing(url=ROUTE.rstrip("/"), mcp_url=MCP_ELSEWHERE)),
+                         (ROUTE.rstrip("/"), "GET", None))
+        # evidence at the address: nothing to ask
+        self.assertIsNone(ask(_discovery_listing(http_status=402)))
+        self.assertIsNone(ask(_discovery_listing(live_quote_at=int(time.time()) - 3600)))
+        # an answer of an earlier round is no reason not to ask again
+        self.assertEqual(ask(_discovery_listing(address_status=402, address_checked=1797114604)), (LISTING, "GET", None))
+        self.assertIsNone(ask({"url": "ftp://agent.example.test/x"}))
+        self.assertIsNone(ask({"url": ""}))
+
     def test_stale_live_quote_is_not_evidence(self):
         row = _discovery_listing(live_quote_at=int(time.time()) - cards.LIVE_QUOTE_FRESH - 60)
         self.assertEqual(cards.build_call_template(row)["http_x402"]["example"]["url"], ROUTE)
