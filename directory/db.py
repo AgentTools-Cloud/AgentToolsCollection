@@ -1676,8 +1676,8 @@ def _authority_prefix(column: str, key: str) -> tuple[str, list]:
 
 # An Apify Actor's standby host (<user>--<actor>.apify.actor) serves that one Actor. The Apify Store source lists
 # the standby root; the official registry and other directories list the MCP path the Actor's build declares, /mcp.
-# 2026-12-15: 379 Actors were listed twice that way, 310 of them after the Store source proposed 1,294 Actors in
-# one night (12-14) and each was written at its root next to the /mcp listing the registry had brought.
+# 2026-12-15: 379 Actors were listed twice that way. 214 of the pairs appeared on 12-14 alone, when the Store source
+# proposed 1,294 Actors in one night and 1,293 were written at their roots; 158 had built up since June.
 _APIFY_STANDBY_RE = re.compile(r"(https://[a-z0-9][a-z0-9-]*\.apify\.actor)(?:/|/mcp/?)\Z")
 
 
