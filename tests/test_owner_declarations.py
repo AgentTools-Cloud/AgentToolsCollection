@@ -376,25 +376,72 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
             self.assertEqual(reverify_x402._gather(conn, ('services',), None, False), [])
         self.assertTrue(declarations.has_verified_interface(row))
 
-    def refresh_counts(self, descriptor):
+    def follow_descriptor(self, descriptor):
         with patch.object(reverify_x402.crawlers, 'fetch_wellknown_resources', return_value=descriptor):
-            return reverify_x402.refresh_owner_interface_counts()
+            return reverify_x402.refresh_owner_interfaces()
+
+    def search(self, q):
+        with closing(db.connect(read_only=True)) as conn:
+            return [hit['id'] for hit in db.search(conn, q=q)]
 
     def test_daily_reverify_follows_the_descriptor_count_of_a_verified_interface(self):
         # 2026-12-15: three cards of one seller still said 141 resources ten days after the owner's
         # verification, while the descriptor listed 1,037.
         row = self.verified_row()
         self.assertEqual(row['resource_count'], 1)
-        result = self.refresh_counts({'descriptor_observed': True, 'resource_count': 1037,
-                                      'resource_samples': [{'url': 'https://owned.example/other', 'method': 'GET'}],
-                                      'price_min': 0.5, 'price_max': 0.9})
-        self.assertEqual(result, {'read': 1, 'changed': 1})
+        result = self.follow_descriptor({'descriptor_observed': True, 'resource_count': 1037,
+                                         'resource_samples': [{'url': 'https://owned.example/other', 'method': 'GET'}],
+                                         'price_min': 0.5, 'price_max': 0.9})
+        self.assertEqual(result, {'read': 1, 'unread': 0, 'counts': 1, 'texts': 0})
         after = self.row()
         self.assertEqual(after['resource_count'], 1037)
         self.assertTrue(after['descriptor_checked_at'])
-        for field in ('payment', 'call_info', 'resource_samples', 'price_min', 'price_max', 'owner_declaration'):
+        for field in ('payment', 'call_info', 'resource_samples', 'resources_text', 'price_min', 'price_max',
+                      'owner_declaration'):
             self.assertEqual(after[field], row[field])
         self.assertTrue(declarations.has_verified_interface(after))
+
+    def test_daily_reverify_follows_the_descriptor_search_text_of_a_verified_interface(self):
+        # 2026-12-15: nothing wrote the search text of a verified interface - not the owner's verification,
+        # not a crawl of a claimed listing - and a search by route words found one seller for 47 of its
+        # 233 route families.
+        row = self.verified_row()
+        self.assertEqual(self.search('atlas wdi'), [])
+        descriptor = {'descriptor_observed': True, 'resource_count': 1, 'resources_text':
+                      'v1 ping\nv1 atlas wdi indicators | World Bank indicators by country\nv1 atlas compute'}
+        self.assertEqual(self.follow_descriptor(descriptor), {'read': 1, 'unread': 0, 'counts': 0, 'texts': 1})
+        after = self.row()
+        self.assertEqual(after['resources_text'], descriptor['resources_text'])
+        self.assertEqual(self.search('atlas wdi'), [self.lid])
+        self.assertEqual(self.search('world bank indicators'), [self.lid])
+        for field in ('payment', 'call_info', 'resource_samples', 'resource_count', 'price_min', 'price_max',
+                      'owner_declaration'):
+            self.assertEqual(after[field], row[field])
+        self.assertEqual(self.follow_descriptor(descriptor), {'read': 1, 'unread': 0, 'counts': 0, 'texts': 0})
+
+    def test_daily_search_text_adds_what_the_owner_verified_and_stays_without_a_descriptor_text(self):
+        extra = [{'url': 'https://owned.example/v1/quotes/latest', 'method': 'GET',
+                  'description': 'Latest quote per symbol'},
+                 {'url': 'https://owned.example/v1/hidden/report', 'method': 'GET'}]
+        self.verified_row(extra_resources=extra)
+        # Today the descriptor lists the first one bare and no longer lists the second; the page shows both.
+        self.follow_descriptor({'descriptor_observed': True, 'resource_count': 3, 'resources_text':
+                                'v1 ping\nv1 quotes latest\nv1 atlas compute | GPU prices'})
+        text = 'v1 hidden report\nv1 ping\nv1 quotes latest | Latest quote per symbol\nv1 atlas compute | GPU prices'
+        self.assertEqual(self.row()['resources_text'], text)
+        self.assertEqual(self.search('hidden report'), [self.lid])
+        for descriptor, unread in (
+                ({'descriptor_observed': True, 'resource_count': 3}, 0),                            # lists nothing
+                ({'descriptor_observed': True, 'resource_count': 3, 'resources_text': ''}, 0),
+                ({'descriptor_observed': False, 'resource_count': 0, 'resources_text': 'v1 other'}, 1)):  # not read
+            result = self.follow_descriptor(descriptor)
+            self.assertEqual((result['texts'], result['unread']), (0, unread), descriptor)
+            self.assertEqual(self.row()['resources_text'], text, descriptor)
+
+    def test_search_text_size_limit_cuts_the_descriptor_tail_not_what_the_owner_verified(self):
+        text = reverify_x402._owner_interface_text(
+            'a one\na two\na three', [{'url': 'https://owned.example/b/four'}], limit=20)
+        self.assertEqual(text, 'b four\na one\na two')
 
     def test_daily_count_keeps_the_resources_the_owner_verified_and_ignores_an_unread_descriptor(self):
         extra = [{'url': 'https://owned.example/v1/r%d' % i, 'method': 'GET'} for i in range(3)]
@@ -404,23 +451,24 @@ class OwnerDeclarationTests(TemporaryDatabaseTestCase):
                 ({'descriptor_observed': False, 'resource_count': 0}, 4),    # descriptor could not be read
                 ({'descriptor_observed': True, 'resource_count': 9}, 9),
                 ({'descriptor_observed': True, 'resource_count': 6}, 6)):    # the origin removed routes
-            self.refresh_counts(descriptor)
+            self.follow_descriptor(descriptor)
             self.assertEqual(self.row()['resource_count'], expected, descriptor)
 
-    def test_daily_count_is_not_written_once_the_listing_left_its_owner(self):
+    def test_daily_step_writes_nothing_once_the_listing_left_its_owner(self):
         row = self.verified_row()
 
         def read(url, well_known=None):
             with db.writer() as conn:      # the claim is revoked while the descriptor is being read
                 conn.execute('UPDATE services SET owner_verified=0 WHERE id=?', (self.lid,))
-            return {'descriptor_observed': True, 'resource_count': 50}
+            return {'descriptor_observed': True, 'resource_count': 50, 'resources_text': 'v1 new route'}
         with patch.object(reverify_x402.crawlers, 'fetch_wellknown_resources', side_effect=read):
-            self.assertEqual(reverify_x402.refresh_owner_interface_counts(), {'read': 1, 'changed': 0})
+            self.assertEqual(reverify_x402.refresh_owner_interfaces(),
+                             {'read': 1, 'unread': 0, 'counts': 0, 'texts': 0})
         after = self.row()
-        self.assertEqual((after['resource_count'], after['descriptor_checked_at']),
-                         (row['resource_count'], row['descriptor_checked_at']))
+        self.assertEqual((after['resource_count'], after['resources_text'], after['descriptor_checked_at']),
+                         (row['resource_count'], row['resources_text'], row['descriptor_checked_at']))
 
-    def test_owner_interface_counts_run_with_the_pass_over_services_only(self):
+    def test_owner_interfaces_are_followed_with_the_pass_over_services_only(self):
         self.verified_row()
         with patch.object(reverify_x402, '_gather', return_value=[]), \
                 patch.object(reverify_x402.crawlers, 'fetch_wellknown_resources',

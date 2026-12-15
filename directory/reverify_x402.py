@@ -705,16 +705,44 @@ def _owner_interface_tasks(conn):
             for r in rows if owner_declarations.has_verified_interface(r)]
 
 
+def _verified_samples(value):
+    """The resources the owner's verification stored: the ones the listing page shows."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    return [s for s in value if isinstance(s, dict)] if isinstance(value, list) else []
+
+
 def _owner_interface_count(advertised, samples):
     """The count the owner's verification itself stores: everything the descriptor advertises,
     and never fewer than the resources that verification sampled."""
-    if isinstance(samples, str):
-        try:
-            samples = json.loads(samples)
-        except ValueError:
-            samples = None
-    kept = sum(1 for s in samples if isinstance(s, dict)) if isinstance(samples, list) else 0
-    return max(int(advertised), kept)
+    return max(int(advertised), len(_verified_samples(samples)))
+
+
+def _owner_interface_text(advertised, samples, limit=120000):
+    """The search text: the descriptor's routes as the main pass stores them for any other
+    listing, plus what the owner's verification stored - its wording for a route the descriptor
+    lists bare, and the resources the descriptor does not list - so that every route the
+    listing page shows can be found. Without such additions it is the descriptor's text itself."""
+    def key(line):
+        return line.partition(" | ")[0].strip()
+    verified = {key(line): line
+                for line in (db.resources_text(_verified_samples(samples)) or "").splitlines()}
+    listed = []
+    for line in advertised.splitlines():
+        mine = verified.pop(key(line), None)
+        listed.append(mine if mine and " | " in mine and " | " not in line else line)
+    # What only the verification knows goes first: the size limit then cuts the descriptor's tail,
+    # as it does for any other listing, and never a route the page shows.
+    out, size = [], 0
+    for line in [*verified.values(), *listed]:
+        if size + len(line) + 1 > limit:
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out)
 
 
 def _read_owner_interface(task):
@@ -722,30 +750,37 @@ def _read_owner_interface(task):
         res = crawlers.fetch_wellknown_resources(task["endpoint"], task.get("well_known")) or {}
     except Exception:  # one bad host must not stop the others
         res = {}
-    count = res.get("resource_count") if res.get("descriptor_observed") else None
-    return dict(task, count=count if isinstance(count, int) and not isinstance(count, bool) else None)
+    observed = bool(res.get("descriptor_observed"))
+    count, text = res.get("resource_count"), res.get("resources_text")
+    return dict(task, observed=observed,
+                count=count if observed and isinstance(count, int) and not isinstance(count, bool) else None,
+                text=text if observed and isinstance(text, str) and text.strip() else None)
 
 
-def refresh_owner_interface_counts(workers=8) -> dict:
-    """Follow the descriptor's resource count for listings whose owner verified the interface.
+def refresh_owner_interfaces(workers=8) -> dict:
+    """Follow the descriptor for listings whose owner verified the interface: the resource
+    count and the search text.
 
     The main pass leaves such a listing alone: its payment terms and sampled resources are the
-    owner's. That also froze the count on the day of the owner's verification (2026-12-15: three
-    cards of one seller said 141 resources while its descriptor listed 1,037; 12 of the 24 such
-    listings differed from their descriptor). The count is what the descriptor says today, so it
-    is read here every day. Nothing else the owner verified is touched.
+    owner's. That also froze what only the descriptor says. 2026-12-15: three cards of one seller
+    said 141 resources while its descriptor listed 1,037 (12 of the 24 such listings differed
+    from their descriptor); and resources_text, which neither the owner's verification nor a
+    crawl writes for a claimed listing, let a search by route words find that seller for 47 of
+    its 233 route families (18 of the 24 lacked routes). Both are read here every day. Nothing
+    the owner verified is touched.
     """
     with db.connect(read_only=True) as c:
         tasks = _owner_interface_tasks(c)
     if not tasks:
-        return {"read": 0, "changed": 0}
+        return {"read": 0, "unread": 0, "counts": 0, "texts": 0}
     with ThreadPoolExecutor(max_workers=max(1, min(int(workers or 1), 8))) as ex:
         read = list(ex.map(_read_owner_interface, tasks))
     now = int(time.time())
-    changed = []
+    counts, texts = [], []
 
     def op():
-        changed.clear()
+        counts.clear()
+        texts.clear()
         with db.writer() as c:
             db.set_change_source(c, "official:x402-descriptor")
             for t in read:
@@ -754,19 +789,25 @@ def refresh_owner_interface_counts(workers=8) -> dict:
                     continue
                 c.execute("UPDATE services SET descriptor_checked_at=? WHERE id=? AND url=?",
                           (now, t["id"], t["endpoint"]))
-                if t["count"] is None:
-                    continue
-                row = c.execute("SELECT resource_count, resource_samples FROM services "
+                row = c.execute("SELECT resource_count, resource_samples, resources_text FROM services "
                                 "WHERE id=? AND url=?", (t["id"], t["endpoint"])).fetchone()
-                count = _owner_interface_count(t["count"], row["resource_samples"])
-                if count == row["resource_count"]:
-                    continue
-                c.execute("UPDATE services SET resource_count=?, updated_at=? WHERE id=? AND url=?",
-                          (count, now, t["id"], t["endpoint"]))
-                db.mark_official(c, "services", t["id"], ("resource_count",))
-                changed.append(t["id"])
+                if t["count"] is not None:
+                    count = _owner_interface_count(t["count"], row["resource_samples"])
+                    if count != row["resource_count"]:
+                        c.execute("UPDATE services SET resource_count=?, updated_at=? WHERE id=? AND url=?",
+                                  (count, now, t["id"], t["endpoint"]))
+                        db.mark_official(c, "services", t["id"], ("resource_count",))
+                        counts.append(t["id"])
+                # A descriptor that lists nothing leaves the stored text, as in the main pass.
+                if t["text"] is not None:
+                    text = _owner_interface_text(t["text"], row["resource_samples"])
+                    if text and text != row["resources_text"]:
+                        c.execute("UPDATE services SET resources_text=?, updated_at=? WHERE id=? AND url=?",
+                                  (text, now, t["id"], t["endpoint"]))
+                        texts.append(t["id"])
     db.with_retry(op)
-    return {"read": len(read), "changed": len(changed)}
+    seen = sum(1 for t in read if t["observed"])
+    return {"read": seen, "unread": len(read) - seen, "counts": len(counts), "texts": len(texts)}
 
 
 def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
@@ -775,11 +816,12 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
         # First and on its own: two dozen descriptor reads that neither wait for the long pass
         # below nor fall with it.
         try:
-            counts = refresh_owner_interface_counts(workers)
-            print(f"[reverify] owner-verified interfaces: descriptors read={counts['read']} "
-                  f"resource counts changed={counts['changed']}", flush=True)
+            done = refresh_owner_interfaces(workers)
+            print(f"[reverify] owner-verified interfaces: descriptors read={done['read']} "
+                  f"unread={done['unread']} resource counts changed={done['counts']} "
+                  f"search texts changed={done['texts']}", flush=True)
         except Exception as exc:
-            print(f"[reverify] owner_interface_counts_failed {type(exc).__name__}: {exc}",
+            print(f"[reverify] owner_interfaces_failed {type(exc).__name__}: {exc}",
                   flush=True)
     with db.connect(read_only=True) as c:
         tasks = _gather(c, targets, limit, only_unverified)
