@@ -141,6 +141,35 @@ class ReviewedAliasTests(TemporaryDatabaseTestCase):
         with db.writer() as conn:
             wellknown_binding.record_reviewed_alias(conn, kind, row["source_id"], row["endpoint_url"], lid)
 
+    def test_a_listing_that_followed_its_card_is_not_held_when_the_source_still_names_the_old_address(self):
+        first = _row("a2a", "card-move", source="wellknown", source_id="card-move-identity")
+        _, lid = self.bind("a2a", first)
+        stored = self.listings("a2a")[0]["endpoint_url"]
+        new = "https://card-move.example/v2/a2a"
+        with db.writer() as conn:
+            self.assertEqual(db.follow_card_address(conn, lid, stored, new), "moved")
+        before, bindings = self.listings("a2a"), self.bindings("a2a")
+        self.assertEqual(before[0]["endpoint_url"], new)
+        # The source keeps reporting the old address (27 of 40 did the night after 12-15), with or without a
+        # trailing slash, and later the new one: the same listing every time, nothing held, nothing moved back.
+        for reported in (first["endpoint_url"], first["endpoint_url"] + "/", new):
+            self.assert_result(self.ingest_wellknown("a2a", [dict(first, endpoint_url=reported)]), updated=1)
+        self.assertEqual([{k: v for k, v in row.items() if k not in ("last_seen", "updated_at")}
+                          for row in self.listings("a2a")],
+                         [{k: v for k, v in row.items() if k not in ("last_seen", "updated_at")} for row in before])
+        self.assertEqual(len(self.bindings("a2a")), len(bindings) + 1)  # the new address is bound, the old one kept
+        self.assertFalse([i for i in self.issues() if i["resolved_at"] is None])
+        # A decision recorded earlier for the old address stays as it was.
+        from directory import wellknown_binding
+        other = _row("a2a", "card-kept", source="wellknown", source_id="card-kept-identity")
+        _, kept = self.bind("a2a", other)
+        with db.writer() as conn:
+            wellknown_binding.record_reviewed_rejection(conn, "a2a", other["source_id"], other["endpoint_url"])
+            self.assertEqual(wellknown_binding.cover_left_address(conn, "a2a", kept, other["endpoint_url"]), 1)
+        rejected = self.query("SELECT listing_id FROM wellknown_reviewed_aliases WHERE identity_hash=? "
+                              "ORDER BY listing_id", (ingestion.digest(other["source_id"]),))
+        self.assertEqual([r["listing_id"] for r in rejected], [wellknown_binding.REVIEW_REJECTED, kept])
+
     def test_reviewed_alias_resolves_hold_without_touching_listings(self):
         for kind in ("mcp", "a2a"):
             with self.subTest(kind=kind):

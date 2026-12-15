@@ -3717,7 +3717,9 @@ def follow_card_address(conn, listing_id: int, stored: str, new: str, now: int |
 
     The intake candidate at the old address becomes "redirected" to this listing, so a source that still names
     the old address keeps the stored one (intake_hold) instead of moving the listing back. A candidate waiting
-    at the new address is settled as approved."""
+    at the new address is settled as approved. wellknown.network identities attached to the listing get the
+    old address recorded as covered by it (wellknown_binding.cover_left_address), so their next report of the
+    old address is not held for review."""
     now = int(now or time.time())
     row = conn.execute("SELECT id, name, endpoint_url, card_url, source, source_id, owner_verified, owner_edited, "
                        "created_at FROM a2a_agents WHERE id=?", (int(listing_id),)).fetchone()
@@ -3757,6 +3759,8 @@ def follow_card_address(conn, listing_id: int, stored: str, new: str, now: int |
     conn.executemany("UPDATE intake_candidates SET state='approved', listing_id=?, reason=?, reviewed_at=? WHERE id=?",
                      [(row["id"], reason, now, c["id"]) for c in at_new])
     conn.execute("UPDATE a2a_agents SET endpoint_url=?, updated_at=? WHERE id=?", (key, now, row["id"]))
+    from . import wellknown_binding  # it imports this module
+    wellknown_binding.cover_left_address(conn, "a2a", row["id"], stored)
     return "moved"
 
 

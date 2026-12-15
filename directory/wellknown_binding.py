@@ -102,6 +102,37 @@ def record_reviewed_rejection(conn, kind, source_id, endpoint_url):
     )
 
 
+def cover_left_address(conn, kind, listing_id, old_endpoint_url):
+    """A listing left `old_endpoint_url` on first-hand evidence: its own card, read by the daily health check
+    (db.follow_card_address). An upstream identity already attached to the listing that still reports the old
+    address is covered by the listing, as a reviewed alias says. A decision already recorded for that
+    (identity, address) is kept. Never edits the listing. Returns the number of aliases added.
+
+    2026-12-16: wellknown.network re-reports an identity's addresses every night and often keeps the old one.
+    Of the 40 listings that followed their card on 12-15, 27 were held as "binding target changed" that night.
+    """
+    table = {'mcp': 'mcp_servers', 'a2a': 'a2a_agents'}[kind]
+    listing = conn.execute(f'SELECT id, source, source_id FROM {table} WHERE id=?', (int(listing_id),)).fetchone()
+    old = db._exact_endpoint(old_endpoint_url or '')
+    if listing is None or not old:
+        return 0
+    identities = {row['source_id'] for row in conn.execute(
+        'SELECT source_id FROM wellknown_endpoint_sources WHERE kind=? AND listing_id=?', (kind, listing['id']))}
+    identities.update(row['source_id'] for row in conn.execute(
+        "SELECT source_id FROM listing_sources WHERE kind=? AND listing_id=? AND source='wellknown'",
+        (kind, listing['id'])))
+    if listing['source'] == 'wellknown':
+        identities.add(listing['source_id'])
+    added, now = 0, int(time.time())
+    for source_id in sorted(str(s) for s in identities if s):
+        for form in db._slash_variants(old):  # sources disagree on a trailing slash
+            added += conn.execute(
+                'INSERT OR IGNORE INTO wellknown_reviewed_aliases '
+                '(kind,identity_hash,endpoint_hash,listing_id,reviewed_at) VALUES(?,?,?,?,?)',
+                (kind, digest(source_id), digest(form), listing['id'], now)).rowcount
+    return added
+
+
 def _reviewed_alias_target(conn, kind, table, ih, eh, legacy_eh=None):
     alias = conn.execute(
         'SELECT listing_id, reviewed_at, endpoint_hash FROM wellknown_reviewed_aliases '
