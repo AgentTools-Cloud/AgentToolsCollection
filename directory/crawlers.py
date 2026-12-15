@@ -948,6 +948,20 @@ def _post_health(r, url: str, dt: int) -> dict[str, Any]:
     return {"status": "down", "latency_ms": dt, "http_status": sc, "x402": False}
 
 
+# HEAD was sent and no answer came back (not: the host could not be reached).
+_NO_ANSWER_TO_HEAD = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
+
+
+def _quote_by_get(c, url):
+    """(the 402 response, when it was asked) if an unpaid GET is answered with a quote, else None."""
+    started = time.monotonic()
+    try:
+        r = c.get(url)
+    except Exception:  # noqa: BLE001 - no answer to GET changes nothing
+        return None
+    return (r, started) if r.status_code == 402 else None
+
+
 def probe_health(url, well_known=None, inspect_payment=True,
                  method_hint: str | None = None,
                  post_body: dict | list | None = None):
@@ -1019,19 +1033,35 @@ def probe_health(url, well_known=None, inspect_payment=True,
                 try:
                     t0 = time.monotonic()
                     method = "HEAD"
-                    r = c.head(t)
-                    # Plenty of hosts answer HEAD with 404 on a path that GETs
-                    # fine, so a bare 404 here is not evidence of anything.
-                    if r.status_code in (404, 405, 501):
+                    quote = None
+                    try:
+                        r = c.head(t)
+                    except _NO_ANSWER_TO_HEAD:
+                        # The request went out and nothing came back. Some paid
+                        # resources leave HEAD hanging and quote on GET; without
+                        # that quote this is the failure it was.
+                        quote = _quote_by_get(c, t) if t == url else None
+                        if quote is None:
+                            raise
+                    else:
+                        # Plenty of hosts answer HEAD with 404 on a path that GETs
+                        # fine, so a bare 404 here is not evidence of anything.
+                        if r.status_code in (404, 405, 501):
+                            method = "GET"
+                            r = c.get(t)
+                        elif r.status_code == 400 or (
+                                t == url and r.status_code > 400
+                                and r.status_code not in (402, 429)):
+                            # Some paid resources call HEAD itself a bad request,
+                            # or answer it with 401, 403 or a 5xx, and quote on GET
+                            # (2026-12-15: 51 listings were degraded or down for
+                            # that alone). Any other GET answer leaves HEAD's
+                            # standing: it says no more than HEAD did. A 429 is
+                            # not asked again.
+                            quote = _quote_by_get(c, t)
+                    if quote is not None:
                         method = "GET"
-                        r = c.get(t)
-                    elif r.status_code == 400:
-                        # Some paid resources call HEAD itself a bad request
-                        # and quote on GET. Any other GET answer leaves the
-                        # 400 standing: it says no more than the 400 did.
-                        again = c.get(t)
-                        if again.status_code == 402:
-                            method, r = "GET", again
+                        r, t0 = quote
                     dt = int((time.monotonic() - t0) * 1000)
                     sc = r.status_code
                     if t == url and sc in (404, 405, 501):

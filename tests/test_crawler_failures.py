@@ -615,6 +615,82 @@ class CrawlerFailureTests(unittest.TestCase):
                 result = crawlers.probe_health(endpoint, inspect_payment=False)
                 self.assertEqual((result["status"], result["http_status"], result["x402"]), expected)
 
+    _QUOTE = {"x402Version": 2, "resource": {"url": "https://api.example.test/v1/quote"}, "accepts": [{
+        "scheme": "exact", "network": "eip155:8453", "amount": "10000",
+        "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "payTo": "0x95de884E9eb3F90E496200693d94a636942a130D"}]}
+
+    def _head_then_get(self, head, get, well_known=None):
+        """probe_health against a stub: `head` and `get` map a URL to a status, an exception to raise,
+        or None for "no answer" on GET. Returns the verdict and the URLs asked by GET."""
+        quote, asked = self._QUOTE, []
+
+        class Client:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def head(self, url):
+                answer = head(url)
+                if isinstance(answer, Exception):
+                    raise answer
+                return _Response(answer)
+
+            def get(self, url):
+                asked.append(url)
+                answer = get(url)
+                if answer is None:
+                    raise crawlers.httpx.ReadTimeout("no answer")
+                return _Response(answer, quote if answer == 402 else None)
+
+        with patch.object(crawlers.httpx, "Client", return_value=Client()):
+            result = crawlers.probe_health("https://api.example.test/v1/quote", well_known, inspect_payment=False)
+        return (result["status"], result["http_status"], result["x402"]), asked
+
+    def test_probe_health_asks_again_by_get_when_head_is_answered_with_an_error(self):
+        # A paid resource may answer HEAD with 401, 403 or a 5xx and quote on GET. The quote decides;
+        # any other GET answer, or none, leaves HEAD's verdict standing.
+        standing = {401: "degraded", 403: "degraded", 409: "down", 422: "degraded",
+                    500: "down", 502: "down", 503: "down"}
+        for head_status, verdict in standing.items():
+            for get_answer in (402, head_status, 200, None):
+                with self.subTest(head=head_status, get=get_answer):
+                    result, asked = self._head_then_get(lambda _url: head_status, lambda _url: get_answer)
+                    self.assertEqual(result, ("ok", 402, True) if get_answer == 402
+                                     else (verdict, head_status, False))
+                    self.assertEqual(asked, ["https://api.example.test/v1/quote"])
+
+    def test_probe_health_does_not_ask_again_after_a_rate_limit(self):
+        result, asked = self._head_then_get(lambda _url: 429, lambda _url: 402)
+        self.assertEqual(result, ("degraded", 429, False))
+        self.assertEqual(asked, [])
+
+    def test_probe_health_asks_by_get_when_head_gets_no_answer(self):
+        http = crawlers.httpx
+        for error, get_answer, expected, gets in (
+                (http.ReadTimeout("hangs"), 402, ("ok", 402, True), 1),
+                (http.RemoteProtocolError("closed"), 402, ("ok", 402, True), 1),
+                (http.ReadTimeout("hangs"), 200, ("down", None, False), 1),
+                (http.ReadTimeout("hangs"), None, ("down", None, False), 1),
+                # the host was not reached: GET would not reach it either
+                (http.ConnectError("refused"), 402, ("down", None, False), 0),
+                (http.ConnectTimeout("no route"), 402, ("down", None, False), 0)):
+            with self.subTest(error=type(error).__name__, get=get_answer):
+                result, asked = self._head_then_get(lambda _url: error, lambda _url: get_answer)
+                self.assertEqual(result, expected)
+                self.assertEqual(len(asked), gets)
+
+    def test_probe_health_a_failing_head_on_the_descriptor_is_not_asked_again(self):
+        well_known = "https://api.example.test/.well-known/x402"
+        for descriptor_head in (500, crawlers.httpx.ReadTimeout("hangs")):
+            with self.subTest(descriptor_head=descriptor_head):
+                result, asked = self._head_then_get(
+                    lambda url: descriptor_head if url == well_known else 402, lambda _url: 402, well_known)
+                self.assertEqual(result, ("ok", 402, True))
+                self.assertEqual(asked, [])
+
     def test_probe_health_empty_post_input_error_is_degraded(self):
         endpoint = "https://api.example.test/v1/scan"
 

@@ -135,6 +135,35 @@ class AddressCheck(_TempDB):
                 self.assertEqual(jobs.cmd_health(only_unknown=True), 0)
             self.assertEqual(self.q("SELECT health FROM services WHERE slug='new'"), [{"health": "ok"}])
 
+    def test_the_health_job_can_probe_just_the_listings_named(self):
+        self.add("named", A)
+        self.add("quarantined", B, health="down", down_since=1000)
+        self.add("other", D, health="degraded")
+        ids = [r["id"] for r in self.q("SELECT id FROM services WHERE slug IN ('named', 'quarantined')")]
+        probed = []
+
+        def probe(url, *_args, **_kw):
+            probed.append(url)
+            return {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True}
+
+        with patch.object(jobs.crawlers, "probe_health", side_effect=probe), \
+                patch.object(jobs, "cmd_ownership_recheck"), patch.object(jobs, "cmd_rescore"), \
+                patch.object(jobs, "cmd_health_a2a") as a2a, patch.object(jobs, "cmd_health_mcp") as mcp, \
+                patch.object(jobs, "cmd_stats_snapshot") as snapshot:
+            self.assertEqual(self.asked({}, run=jobs.cmd_health, ids=ids), [])
+            self.assertEqual(self.asked({}, run=jobs.cmd_health, ids=[]), [])
+        self.assertEqual(sorted(probed), [A, B])
+        self.assertEqual({r["slug"]: (r["health"], r["down_since"])
+                          for r in self.q("SELECT slug, health, down_since FROM services")},
+                         {"named": ("ok", None), "quarantined": ("ok", None), "other": ("degraded", None)})
+        for daily_only in (a2a, mcp, snapshot):
+            daily_only.assert_not_called()
+        with patch.object(jobs, "cmd_health", return_value=0) as run:
+            self.assertEqual(jobs.main(["health", "--ids", "%d,%d" % tuple(ids)]), 0)
+            run.assert_called_once_with(ids=ids)
+            self.assertEqual(jobs.main(["health"]), 0)
+            self.assertEqual(run.call_args_list[-1].kwargs, {})
+
 
 if __name__ == "__main__":
     unittest.main()

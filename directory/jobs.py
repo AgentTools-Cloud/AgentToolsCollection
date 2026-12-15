@@ -776,10 +776,19 @@ def _health_snapshot_matches(snapshot, current):
     return old_info.get('owner_declaration_revision') == fresh_info.get('owner_declaration_revision')
 
 
-def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> int:
+def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=None) -> int:
+    """Probe the x402 listings. `ids`: just these listings, now, quarantined or not (after a change
+    to the probe, or when a status is reported wrong); like the pass over new listings it leaves the
+    A2A and MCP passes and the daily rollups to the daily run."""
     n_ok = n_down = n_degraded = 0
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
-    if quarantined_only:
+    if ids is not None:
+        sql = (
+            "SELECT id, url, well_known_url, mcp_url, x402_ok, "
+            "resource_samples,call_info,owner_verified,owner_declaration,declared FROM services "
+            "WHERE id IN (%s)" % ",".join(str(i) for i in sorted({int(i) for i in ids}))
+        )
+    elif quarantined_only:
         sql = (
             "SELECT id, url, well_known_url, mcp_url, x402_ok, "
             "resource_samples,call_info,owner_verified,owner_declaration,declared FROM services "
@@ -927,7 +936,7 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False) -> in
     _maintain_down_since("services")
     log.info("health: ok=%d degraded=%d down=%d", n_ok, n_degraded, n_down)
     # The single agent-tools-health timer also refreshes A2A + MCP liveness.
-    if not only_unknown and not quarantined_only:
+    if not only_unknown and not quarantined_only and ids is None:
         try:
             cmd_health_a2a()
         except Exception as e:
@@ -2960,7 +2969,8 @@ def main(argv=None) -> int:
     p_part.add_argument("--words", default=None, help="JSON list of Baidu keywords")
     sub.add_parser("crawl-a2a")
     sub.add_parser("crawl-agenstry")
-    sub.add_parser("health")
+    p_health = sub.add_parser("health")
+    p_health.add_argument("--ids", help="comma-separated x402 listing ids: probe just these now")
     sub.add_parser("health-quarantined")
     sub.add_parser("address-check")
     sub.add_parser("health-a2a")
@@ -3088,6 +3098,8 @@ def main(argv=None) -> int:
     if args.cmd == "crawl-agenstry":
         return cmd_crawl_agenstry()
     if args.cmd == "health":
+        if args.ids is not None:
+            return cmd_health(ids=[int(i) for i in args.ids.split(",") if i.strip()])
         return cmd_health()
     if args.cmd == "address-check":
         return cmd_address_check()
