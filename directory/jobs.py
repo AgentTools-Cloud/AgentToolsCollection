@@ -1198,8 +1198,14 @@ def cmd_readiness(kinds=("mcp", "x402")) -> int:
     return 0
 
 
+A2A_ENDPOINT_RETRY_PAUSE = 2.0  # seconds before the one repeat of an endpoint probe that got no answer
+
+
 def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -> int:
-    """Liveness-probe indexed A2A agents (card / endpoint reachability)."""
+    """Liveness-probe indexed A2A agents: the card, then the JSON-RPC address it names.
+
+    A card that cannot be read is a failed probe, and so is a readable card whose JSON-RPC address gives no
+    answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed."""
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     cols = ("SELECT id, card_url, endpoint_url, owner_verified, last_seen, "
             "x402_supported, anon_access, anon_access_checked FROM a2a_agents ")
@@ -1255,10 +1261,19 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
             jwks_cache[url] = value
         return value
 
+    def _ask_endpoint(endpoint, flavour):
+        try:
+            with public_http.client(timeout=httpx.Timeout(a2a_readiness.RPC_TIMEOUT),
+                                    follow_redirects=False,
+                                    headers={"User-Agent": a2a_mod.UA}) as hc:
+                return a2a_readiness.probe_jsonrpc(hc, endpoint, flavour)
+        except Exception as exc:  # unsafe/invalid URL counts as unreachable
+            return {"state": "unreachable", "latency_ms": None, "http_status": None,
+                    "detail": type(exc).__name__, "no_answer": bool(endpoint)}
+
     def _probe(r):
         res = a2a_mod.probe_a2a_health(r["card_url"], r["endpoint_url"])
         h = res["status"]
-        last_ok = now if h == "ok" else None
         card = db._exact_endpoint(res.get("card_url") or r["card_url"] or "")
         card = card or r["card_url"]
         parsed = res.get("card")
@@ -1278,14 +1293,15 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
                 card_refresh[r["id"]] = fresh
         if isinstance(parsed, dict):
             endpoint, flavour = a2a_readiness.preferred_rpc(parsed, res.get("card_url"))
-            try:
-                with public_http.client(timeout=httpx.Timeout(a2a_readiness.RPC_TIMEOUT),
-                                        follow_redirects=False,
-                                        headers={"User-Agent": a2a_mod.UA}) as hc:
-                    rpc = a2a_readiness.probe_jsonrpc(hc, endpoint, flavour)
-            except Exception as exc:  # unsafe/invalid URL counts as unreachable
-                rpc = {"state": "unreachable", "latency_ms": None,
-                       "http_status": None, "detail": type(exc).__name__}
+            rpc = _ask_endpoint(endpoint, flavour)
+            if rpc.get("no_answer"):  # asked once more: one lost request is not a dead endpoint
+                time.sleep(A2A_ENDPOINT_RETRY_PAUSE)
+                rpc = _ask_endpoint(endpoint, flavour)
+            if h == "ok" and rpc.get("no_answer"):
+                # 2026-12-15: a readable card used to be "ok" by itself. 18 listings showed healthy while
+                # nothing answered at the address their card names (host gone, timeouts, 502/503).
+                h = "down"
+        last_ok = now if h == "ok" else None
         access = _access_check(r, parsed, rpc, res.get("card_url"))
         ok_prev, n_prev = history.get(r["id"], (0, 0))
         counted = not listing_readiness.is_refused(h, res.get("http_status"))

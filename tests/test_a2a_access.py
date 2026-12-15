@@ -128,6 +128,43 @@ class HealthRoundTests(unittest.TestCase):
             jobs.cmd_health_a2a()
         return sent
 
+    def run_round(self, *endpoint_answers):
+        probe = {"status": "ok", "latency_ms": 10, "http_status": 200, "conformance": "pass",
+                 "card_url": CARD_URL, "card": card(), "callable": True, "endpoint": ENDPOINT}
+        asked = MagicMock(side_effect=list(endpoint_answers))
+        with patch.object(jobs.a2a_mod, "probe_a2a_health", return_value=probe), \
+                patch.object(jobs.a2a_readiness, "probe_jsonrpc", asked), \
+                patch.object(jobs.a2a_access, "probe",
+                             MagicMock(return_value={"access": "unknown", "detail": ""})), \
+                patch.object(jobs.public_http, "client", MagicMock()), \
+                patch.object(jobs, "A2A_ENDPOINT_RETRY_PAUSE", 0):
+            jobs.cmd_health_a2a()
+        with closing(db.connect(read_only=True)) as c:
+            last = c.execute("SELECT status, rpc_state FROM a2a_health_history WHERE agent_id=? "
+                             "ORDER BY id DESC LIMIT 1", (self.id,)).fetchone()
+        return asked.call_count, tuple(last)
+
+    def test_a_readable_card_with_a_silent_endpoint_is_a_failed_probe(self):
+        silent = {"state": "unreachable", "latency_ms": None, "http_status": None,
+                  "detail": "ConnectError", "no_answer": True}
+        live = {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
+        not_found = {"state": "unreachable", "latency_ms": 5, "http_status": 404, "detail": "HTTP 404"}
+
+        # Asked twice, still nothing: failed. A failure younger than 14 days is shown as degraded.
+        self.assertEqual(self.run_round(silent, silent), (2, ("down", "unreachable")))
+        row = self.row()
+        self.assertEqual(row["health"], "degraded")
+        self.assertIsNotNone(row["down_since"])
+
+        # One lost request is not a dead endpoint.
+        self.assertEqual(self.run_round(silent, live), (2, ("ok", "live")))
+        row = self.row()
+        self.assertEqual((row["health"], row["down_since"]), ("ok", None))
+
+        # A 404 is an answer (an HTTP+JSON base address gives one to JSON-RPC): asked once, stays healthy.
+        self.assertEqual(self.run_round(not_found), (1, ("ok", "unreachable")))
+        self.assertEqual(self.row()["health"], "ok")
+
     def test_optional_key_answered_unsigned_becomes_open(self):
         self.assertEqual(self.access_tier(), "key")
         sent = self.run_health(card())

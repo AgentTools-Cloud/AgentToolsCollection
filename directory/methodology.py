@@ -45,7 +45,9 @@ QUALITY_COMPONENTS = {
                 "transport declared 3."},
     ],
     "a2a": [
-        {"name": "Availability", "max": 30, "how": "Agent card fetched and parsed: ok 30, degraded 12."},
+        {"name": "Availability", "max": 30,
+         "how": "Agent card fetched and parsed, and the JSON-RPC address it names (if any) gave an answer: "
+                "ok 30, degraded 12."},
         {"name": "Conformance", "max": 20, "how": "pass 20, partial 8."},
         {"name": "Card detail", "max": 15,
          "how": "Skills declared 8, three or more skills 4, callable endpoint 6, capabilities 4, "

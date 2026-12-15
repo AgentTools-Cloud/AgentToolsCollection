@@ -124,7 +124,7 @@ def funnel(conn):
         "a2a": [
             ("Indexed", "1=1"),
             ("Has an Agent Card URL", "COALESCE(card_url,'')!=''"),
-            ("Card fetched", "health='ok'"),
+            ("Card fetched, endpoint not silent", "health='ok'"),
             ("Answers JSON-RPC", "health='ok' AND " + _A2A_RPC_LIVE),
             ("Readiness A or B", "readiness_grade IN ('A','B')"),
         ],
@@ -650,12 +650,13 @@ def failures(conn):
         counts = dict(_q(conn, f"SELECT {_STATUS_BUCKET_SQL}, COUNT(*) FROM {TABLE[kind]} GROUP BY 1"))
         out[kind] = _rows([(FAILURE_LABELS[k], int(counts.get(k, 0))) for k in FAILURE_ORDER
                            if k == "answered" or counts.get(k)])
-    # A2A rows keep no HTTP status: the card either parsed or did not.
+    # A2A rows keep no HTTP status. Since 2026-12-15 a parsed card whose JSON-RPC address gives no answer
+    # is a failed probe too (jobs.cmd_health_a2a).
     counts = dict(_q(conn, "SELECT COALESCE(health, 'none'), COUNT(*) FROM a2a_agents GROUP BY 1"))
     out["a2a"] = _rows([(label, int(counts.get(k, 0))) for k, label in (
-        ("ok", "Agent Card fetched and valid"),
-        ("degraded", "Card fetched, with errors"),
-        ("down", "Card not fetched (no response or error)"),
+        ("ok", "Agent Card fetched and valid; the JSON-RPC address it names, if any, answers"),
+        ("degraded", "Card has errors, or the card or its endpoint has failed for under 14 days"),
+        ("down", "Card or its endpoint has not answered for 14 days or more"),
         ("unknown", "Not probed yet"),
         ("none", "No card URL")) if k == "ok" or counts.get(k)])
     return out

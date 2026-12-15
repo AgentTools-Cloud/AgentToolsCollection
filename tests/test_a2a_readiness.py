@@ -157,6 +157,26 @@ class RpcProbeTests(unittest.TestCase):
         self.assertEqual(R.probe_jsonrpc(FakeClient(OSError()), "https://x", "v1")["state"], "unreachable")
         self.assertEqual(R.probe_jsonrpc(FakeClient(None), None, "v1")["state"], "unreachable")
 
+    def test_no_answer_is_told_from_an_address_that_answered(self):
+        def probe(resp):
+            return R.probe_jsonrpc(FakeClient(resp), "https://x/a2a", "v03")
+
+        for status in (410, 502, 503, 504):
+            res = probe(FakeResp(status, {"error": "retired"}))
+            self.assertEqual((res["state"], res.get("no_answer")), ("unreachable", True), status)
+        self.assertTrue(probe(OSError()).get("no_answer"))
+        # An HTTP+JSON base address answers 404 to JSON-RPC; a 500 can be the agent's own error.
+        for status in (404, 500, 405, 429):
+            self.assertFalse(probe(FakeResp(status, None)).get("no_answer"), status)
+        # A JSON-RPC envelope is an answer whatever the HTTP status.
+        enveloped = FakeResp(503, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "busy"}})
+        self.assertEqual(probe(enveloped)["state"], "live")
+        nothing = R.probe_jsonrpc(FakeClient(None), None, "v03")
+        self.assertTrue(nothing.get("not_probed"))
+        self.assertFalse(nothing.get("no_answer"))
+        self.assertIn("nothing was asked", R.score_live_jsonrpc(nothing)["detail"])
+        self.assertIn("did not answer", R.score_live_jsonrpc(probe(OSError()))["detail"])
+
     def test_live_points_and_latency(self):
         self.assertEqual(R.score_live_jsonrpc({"state": "live", "latency_ms": 300})["points"], 25)
         self.assertEqual(R.score_live_jsonrpc({"state": "live", "latency_ms": 6000})["points"], 23)

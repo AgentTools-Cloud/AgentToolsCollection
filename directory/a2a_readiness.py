@@ -361,15 +361,25 @@ def score_signature(card: Any, card_url: str | None,
 # Observed criteria
 # --------------------------------------------------------------------------
 
+# Answers that mean nothing is served at the address, whatever the transport: it is gone, or a gateway has
+# no backend behind it. A 404 or a 500 is not one of them: the base address of an HTTP+JSON agent answers 404
+# to a JSON-RPC call, and some agents answer 500 to a task id they do not know.
+NO_ANSWER_STATUS = (410, 502, 503, 504)
+
+
 def probe_jsonrpc(client, endpoint: str | None, flavour: str) -> dict:
     """Read-only liveness probe: GetTask/tasks/get for a random task id.
 
     Returns {"state": live|auth_gated|wrong_shape|unreachable, "latency_ms",
     "http_status"}. Never sends a message, so it cannot trigger agent work.
+
+    "no_answer" is set when nothing answered at the address (no connection, a timeout, or a status in
+    NO_ANSWER_STATUS); the daily health check counts that as a failed probe. "not_probed" is set when the card
+    names no JSON-RPC address, so nothing was sent.
     """
     if not endpoint:
         return {"state": "unreachable", "latency_ms": None, "http_status": None,
-                "detail": "no JSON-RPC endpoint"}
+                "detail": "no JSON-RPC endpoint", "not_probed": True}
     task_id = str(uuid.uuid4())
     if flavour == "v1":
         body = {"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": task_id}}
@@ -382,7 +392,7 @@ def probe_jsonrpc(client, endpoint: str | None, flavour: str) -> dict:
         r = client.post(endpoint, json=body, headers=headers, timeout=RPC_TIMEOUT)
     except Exception as exc:  # noqa: BLE001
         return {"state": "unreachable", "latency_ms": None, "http_status": None,
-                "detail": type(exc).__name__}
+                "detail": type(exc).__name__, "no_answer": True}
     dt = int((time.monotonic() - t0) * 1000)
     sc = r.status_code
     if sc in (401, 402, 403, 407):
@@ -396,6 +406,9 @@ def probe_jsonrpc(client, endpoint: str | None, flavour: str) -> dict:
             "result" in data or isinstance(data.get("error"), dict)):
         return {"state": "live", "latency_ms": dt, "http_status": sc,
                 "detail": f"{body['method']} answered with JSON-RPC 2.0"}
+    if sc in NO_ANSWER_STATUS:
+        return {"state": "unreachable", "latency_ms": dt, "http_status": sc,
+                "detail": f"HTTP {sc}", "no_answer": True}
     if sc >= 500 or sc == 404:
         return {"state": "unreachable", "latency_ms": dt, "http_status": sc,
                 "detail": f"HTTP {sc}"}
@@ -428,6 +441,8 @@ def score_live_jsonrpc(rpc: dict | None) -> dict:
               "auth_gated": "Endpoint requires authentication or payment",
               "wrong_shape": "Endpoint answers, but not with JSON-RPC 2.0",
               "unreachable": "Endpoint did not answer"}.get(state, state)
+    if rpc.get("not_probed"):
+        detail = "The card names no JSON-RPC address, so nothing was asked"
     if rpc.get("latency_ms") is not None:
         detail += f" ({rpc['latency_ms']} ms)"
     if pen:
