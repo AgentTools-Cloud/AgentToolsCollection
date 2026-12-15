@@ -271,9 +271,25 @@ def silent(kind, rec):
 # ---------------------------------------------------------------- Apify Actors
 
 APIFY_MCP = ("Apify Actor 的定义声明了 MCP 端点（latest build 的 webServerMcpPath=%s），standby 已启用、未弃用；"
-             "按 Apify 来源惯例收录 standby 根地址，调用需 Apify API Token")
+             "收录在 standby 地址加这个路径上，调用需 Apify API Token")
+APIFY_MCP_ROOT = ("Apify Actor 的定义声明了 MCP 端点（latest build 的 webServerMcpPath=%s），standby 已启用、未弃用；"
+                  "声明的路径就是根或不是普通路径，收录 standby 根地址，调用需 Apify API Token")
 APIFY_NO_MCP = ("Apify Actor 的定义没有声明 MCP 端点（latest build 无 webServerMcpPath），standby 地址只是普通 HTTP 接口，"
                 "只回 Apify 通用的缺 Token 401；商店的 MCP 分类不等于 MCP 端点，按规则不收录")
+
+
+_APIFY_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._~-]+)+/?\Z")
+
+
+def apify_mcp_address(facts) -> str | None:
+    """Where the build says its MCP interface is: the standby address plus webServerMcpPath. Apify's
+    actor.json reference: "This path becomes part of the Actor's stable URL". The Store only gives the standby
+    root, and until 2026-12-15 the listing was written there: 1,696 listings, each with a call example aimed
+    at the root. None when the declared path is the root itself or is not a plain path."""
+    base, path = (facts.get("standby_url") or "").rstrip("/"), facts.get("mcp_path") or ""
+    if not base or not _APIFY_PATH_RE.match(path) or any(part in (".", "..") for part in path.split("/")):
+        return None
+    return base + path
 
 
 def apify_decision(cand):
@@ -281,7 +297,8 @@ def apify_decision(cand):
     Its standby address answers a missing token with Apify's generic 401 whether or not it serves MCP, and the
     Store's MCP category is self-assigned, so the reviewers cannot tell and it ended up "manual" every day.
     Returns (decision, verdict object, facts); None for any other candidate, and when the definition cannot be
-    read or does not belong to this address: those are reviewed as usual."""
+    read or does not belong to this address: those are reviewed as usual. For "write", facts["mcp_address"] is
+    the address to write it at (None: the candidate's own, the standby root)."""
     if cand["kind"] != "mcp" or cand.get("source") != "apify":
         return None
     facts = crawlers.apify_mcp_declaration(cand.get("source_id"))
@@ -290,7 +307,9 @@ def apify_decision(cand):
     if not facts["mcp_path"]:
         return "refuse", {"verdict": "not_mcp", "reason": APIFY_NO_MCP}, facts
     if facts["standby"] and facts["public"] and not facts["deprecated"]:
-        return "write", {"verdict": "mcp", "reason": APIFY_MCP % facts["mcp_path"]}, facts
+        facts["mcp_address"] = apify_mcp_address(facts)
+        reason = (APIFY_MCP if facts["mcp_address"] else APIFY_MCP_ROOT) % facts["mcp_path"]
+        return "write", {"verdict": "mcp", "reason": reason}, facts
     return None
 
 
@@ -455,15 +474,15 @@ def run(limit=300, workers=4):
             count("errors")
             return None
 
-    def apply(cand, decision, verdict_obj, review, usage):
+    def apply(cand, decision, verdict_obj, review, usage, address=None):
         verdict = (verdict_obj or {}).get("verdict")
         reason = (verdict_obj or {}).get("reason")
         if not _still_pending(cand["id"]):
             return
         try:
             if decision == "write":
-                write_candidate(cand["id"], verdict=verdict, reason=reason, review=review, usage=usage,
-                                model=model if usage else None)
+                write_candidate(cand["id"], address=address, verdict=verdict, reason=reason, review=review,
+                                usage=usage, model=model if usage else None)
             elif decision == "refuse":
                 refuse_candidate(cand["id"], verdict, reason, review, usage)
             else:
@@ -483,7 +502,8 @@ def run(limit=300, workers=4):
         if settled:
             decision, verdict_obj, facts = settled
             count("apify")
-            apply(cand, decision, verdict_obj, {"evidence": dict(payload, APIFY=facts)}, {})
+            apply(cand, decision, verdict_obj, {"evidence": dict(payload, APIFY=facts)}, {},
+                  address=facts.get("mcp_address") if decision == "write" else None)
             return
         quiet = silent(cand["kind"], rec)
         if quiet and _parked(cand):

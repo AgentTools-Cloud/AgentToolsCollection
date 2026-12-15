@@ -427,7 +427,7 @@ class RunTests(GateTestCase):
         self.assertEqual(sorted(reviewed), ["elsewhere", "moved", "switched-off", "unreadable"])
         self.assertEqual((result["apify"], result["write"], result["refuse"], result["manual"]), (2, 1, 1, 4))
         states = {c["address"].split("--")[-1].split(".")[0]: (c["state"], c["verdict"]) for c in self.candidates()}
-        self.assertEqual(states["serves-mcp"], ("approved", "mcp"))
+        self.assertEqual(states["serves-mcp"], ("redirected", "mcp"))  # written at the declared path
         self.assertEqual(states["plain-http"], ("rejected", "not_mcp"))
         self.assertEqual([r["slug"] for r in self.listings("mcp")], ["serves-mcp"])
         (review,) = self.query("SELECT model, verdict, evidence_json FROM agent_reviews")
@@ -438,6 +438,51 @@ class RunTests(GateTestCase):
             self.propose("mcp", _row("mcp", "plain-http", "https://dev--plain-http.apify.actor",
                                      source="apify", source_id="dev/plain-http"))
         self.assertEqual({c["state"] for c in self.candidates() if "plain-http" in c["address"]}, {"rejected"})
+
+    def test_an_apify_actor_is_written_where_its_build_says_the_mcp_interface_is(self):
+        paths = {"at-mcp": "/mcp", "at-sse": "/sse", "at-root": "/", "odd-path": "/mcp?x=1"}
+
+        def root(label):
+            return "https://dev--%s.apify.actor" % label
+
+        def crawl(label):  # the Store only ever names the standby root
+            return self.propose("mcp", _row("mcp", label, root(label), source="apify", source_id="dev/" + label))
+
+        def declaration(source_id):
+            label = source_id.split("/")[1]
+            return {"mcp_path": paths[label], "standby_url": root(label), "standby": True, "public": True,
+                    "deprecated": False, "build": "b1"}
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": {"http": 401}}, False
+
+        for label in paths:
+            with self.assertRaises(db.IntakeHeld):
+                crawl(label)
+        with (patch.object(intake_gate, "collect", collect),
+              patch.object(intake_gate.crawlers, "apify_mcp_declaration", declaration),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=2)
+        self.assertEqual((result["apify"], result["write"]), (4, 4))
+        def where():
+            return {r["slug"]: r["endpoint_url"].rstrip("/") for r in self.listings("mcp")}
+
+        self.assertEqual(where(), {"at-mcp": root("at-mcp") + "/mcp", "at-sse": root("at-sse") + "/sse",
+                                   "at-root": root("at-root"), "odd-path": root("odd-path")})
+        self.assertEqual({c["address"].rstrip("/"): c["state"] for c in self.candidates()},
+                         {root("at-mcp"): "redirected", root("at-sse"): "redirected",
+                          root("at-root"): "approved", root("odd-path"): "approved"})
+        reasons = {c["address"].rstrip("/"): c["reason"] for c in self.candidates()}
+        self.assertIn("加这个路径", reasons[root("at-sse")])
+        self.assertIn("根地址", reasons[root("odd-path")])
+        # Later crawls name the root again: no new candidate, no second listing, no move back.
+        written = where()
+        for label in paths:
+            crawl(label)
+        self.assertEqual(where(), written)
+        self.assertEqual(len(self.candidates()), 4)
 
     def test_the_apify_definition_is_read_from_the_latest_build(self):
         builds = {"b1": {"actorDefinition": {"webServerMcpPath": " /mcp ", "usesStandbyMode": True}},
