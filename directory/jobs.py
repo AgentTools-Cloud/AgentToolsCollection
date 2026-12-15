@@ -1201,16 +1201,25 @@ def cmd_readiness(kinds=("mcp", "x402")) -> int:
 A2A_ENDPOINT_RETRY_PAUSE = 2.0  # seconds before the one repeat of an endpoint probe that got no answer
 
 
-def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -> int:
+def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, ids=None) -> int:
     """Liveness-probe indexed A2A agents: the card, then the JSON-RPC address it names.
 
     A card that cannot be read is a failed probe, and so is a readable card whose JSON-RPC address gives no
-    answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed."""
+    answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed.
+
+    A listing follows its own card's address: when the card no longer names the stored address and the one it
+    names now answers (JSON-RPC, or a demand for credentials), the listing moves there
+    (db.follow_card_address). When it cannot move, the stored address is the one asked and judged, because
+    that is the address the page tells people to call.
+
+    `ids`: only these listings, whatever their quarantine state."""
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     cols = ("SELECT id, card_url, endpoint_url, owner_verified, last_seen, "
             "x402_supported, anon_access, anon_access_checked FROM a2a_agents ")
     owned_cols = ("id", "endpoint_url", "owner_edited") + db.OWNED_CARD_FIELDS
-    if quarantined_only:
+    if ids is not None:
+        sql = cols + "WHERE id IN (%s)" % (",".join(str(int(i)) for i in ids) or "NULL")
+    elif quarantined_only:
         sql = cols + f"WHERE down_since IS NOT NULL AND down_since <= {_qc}"
     else:
         sql = cols + f"WHERE (down_since IS NULL OR down_since > {_qc})"
@@ -1219,6 +1228,15 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
     now = int(time.time())
     with db.connect(read_only=True) as c:
         rows = list(c.execute(sql).fetchall())
+        # For the address rule: who holds which address, and which addresses the review turned down.
+        taken: dict = {}
+        for t in c.execute("SELECT id, endpoint_url, card_url FROM a2a_agents ORDER BY id DESC"):
+            for address in (t["endpoint_url"], t["card_url"]):
+                if address:
+                    taken[address] = t["id"]
+        refused = {t["address"]: (t["listing_id"] if t["state"] == "redirected" else None) for t in c.execute(
+            "SELECT address, state, listing_id FROM intake_candidates "
+            "WHERE kind='a2a' AND state IN ('rejected','redirected')")}
         # 30-day probe history for the uptime criterion (current probe added below).
         history = {
             r["agent_id"]: (r["ok"], r["n"])
@@ -1236,6 +1254,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
     if not rows:
         return 0
     card_refresh: dict[int, dict] = {}
+    address_moves: dict[int, tuple] = {}  # listing id -> (stored address, the one its card names now)
     n_ok = n_deg = n_down = 0
     updates = []
     readiness_rows = []
@@ -1271,6 +1290,13 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
             return {"state": "unreachable", "latency_ms": None, "http_status": None,
                     "detail": type(exc).__name__, "no_answer": bool(endpoint)}
 
+    def _ask_twice(endpoint, flavour):
+        rpc = _ask_endpoint(endpoint, flavour)
+        if rpc.get("no_answer"):  # asked once more: one lost request is not a dead endpoint
+            time.sleep(A2A_ENDPOINT_RETRY_PAUSE)
+            rpc = _ask_endpoint(endpoint, flavour)
+        return rpc
+
     def _probe(r):
         res = a2a_mod.probe_a2a_health(r["card_url"], r["endpoint_url"])
         h = res["status"]
@@ -1278,8 +1304,10 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
         card = card or r["card_url"]
         parsed = res.get("card")
         rpc = None
-        if (isinstance(parsed, dict) and r["id"] in owned and r["card_url"]
-                and db._exact_endpoint(res.get("card_url") or "") == db._exact_endpoint(r["card_url"])):
+        declared = []
+        own_card = (isinstance(parsed, dict) and r["id"] in owned and bool(r["card_url"])
+                    and db._exact_endpoint(res.get("card_url") or "") == db._exact_endpoint(r["card_url"]))
+        if own_card:
             try:
                 card_row = a2a_mod.card_to_row(parsed, res["card_url"])
                 if not str(parsed.get("name") or "").strip():
@@ -1293,10 +1321,20 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
                 card_refresh[r["id"]] = fresh
         if isinstance(parsed, dict):
             endpoint, flavour = a2a_readiness.preferred_rpc(parsed, res.get("card_url"))
-            rpc = _ask_endpoint(endpoint, flavour)
-            if rpc.get("no_answer"):  # asked once more: one lost request is not a dead endpoint
-                time.sleep(A2A_ENDPOINT_RETRY_PAUSE)
-                rpc = _ask_endpoint(endpoint, flavour)
+            rpc = _ask_twice(endpoint, flavour)
+            stored = r["endpoint_url"] or ""
+            named = [u for u in (*declared, endpoint, res.get("endpoint")) if isinstance(u, str) and u]
+            if own_card and stored and not any(db.same_listing_address(u, stored) for u in named):
+                # The card has dropped the address this listing is stored at.
+                blocker = "no answer at the address the card names"
+                if rpc.get("state") in ("live", "auth_gated"):
+                    blocker = db.card_address_blocker(
+                        {"id": r["id"], "endpoint_url": stored, "owner_verified": r["owner_verified"],
+                         "owner_edited": owned[r["id"]]["owner_edited"]}, endpoint, taken, refused)
+                if blocker is None:
+                    address_moves[r["id"]] = (stored, endpoint)  # to the address that answered
+                else:  # it stays where it is, so that is the address to judge
+                    rpc = _ask_twice(stored, flavour)
             if h == "ok" and rpc.get("no_answer"):
                 # 2026-12-15: a readable card used to be "ok" by itself. 18 listings showed healthy while
                 # nothing answered at the address their card names (host gone, timeouts, 502/503).
@@ -1369,8 +1407,8 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
                 c.executemany(
                     "UPDATE a2a_agents SET health=?, health_checked=?, latency_ms=?, "
                     "conformance=?, last_success_at=COALESCE(?, last_success_at), "
-                    # Fill a missing endpoint only from the live card's own
-                    # declaration; never overwrite a stored one here.
+                    # Fill a missing endpoint from the live card's own declaration. A stored
+                    # one is changed only by db.follow_card_address, below.
                     "card_url=?, endpoint_url=COALESCE(NULLIF(endpoint_url, ''), ?) "
                     "WHERE id=?",
                     [updates[i] for i in idx],
@@ -1411,6 +1449,17 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False) -
     if card_refresh:
         log.info("a2a health: refreshed %d listing(s) from their own cards",
                  len(card_refresh))
+    followed: dict = {}
+    for agent_id, (stored, named_now) in address_moves.items():
+        def op(agent_id=agent_id, stored=stored, named_now=named_now):
+            with db.writer() as c:
+                db.set_change_source(c, "official:a2a-card")
+                return db.follow_card_address(c, agent_id, stored, named_now, now)
+        outcome = db.with_retry(op)
+        followed[outcome] = followed.get(outcome, 0) + 1
+    if address_moves:
+        log.info("a2a health: %d listing(s) whose card names another address that answers: %s",
+                 len(address_moves), followed)
     for idx in db.write_batches(range(len(access_rows)), 500):
         def op(idx=idx):
             with db.writer() as c:
@@ -2994,7 +3043,8 @@ def main(argv=None) -> int:
     p_health.add_argument("--ids", help="comma-separated x402 listing ids: probe just these now")
     sub.add_parser("health-quarantined")
     sub.add_parser("address-check")
-    sub.add_parser("health-a2a")
+    p_health_a2a = sub.add_parser("health-a2a")
+    p_health_a2a.add_argument("--ids", help="comma-separated listing ids: only these")
     sub.add_parser("readiness")
     sub.add_parser("stats-snapshot")
     sub.add_parser("bot-traffic")
@@ -3127,6 +3177,8 @@ def main(argv=None) -> int:
     if args.cmd == "health-quarantined":
         return cmd_health_quarantined()
     if args.cmd == "health-a2a":
+        if args.ids is not None:
+            return cmd_health_a2a(ids=[int(i) for i in args.ids.split(",") if i.strip()])
         return cmd_health_a2a()
     if args.cmd == "health-mcp":
         return cmd_health_mcp()

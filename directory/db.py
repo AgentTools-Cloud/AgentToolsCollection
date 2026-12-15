@@ -3688,6 +3688,78 @@ def owned_card_refresh(existing, card_row: dict, declared=()) -> dict:
     return out
 
 
+def card_address_blocker(listing: dict, new: str, taken: dict, refused: dict) -> str | None:
+    """Why an A2A listing may not move to `new`, the address its own card names now; None when it may.
+    `taken` maps listed endpoint and card addresses to their listing id. `refused` maps the addresses the
+    intake review turned down to None, and those it recorded as some listing's old address to that listing's
+    id (a listing may go back to an address of its own)."""
+    key = _exact_endpoint(new or "")
+    if not key:
+        return "not an address"
+    if same_listing_address(key, listing["endpoint_url"] or ""):
+        return "same address"
+    if int(listing["owner_verified"] or 0) or (listing["owner_edited"] or "[]") != "[]":
+        return "claimed or owner-edited"
+    forms = _slash_variants(key)
+    if any(taken.get(form) not in (None, listing["id"]) for form in forms):
+        return "another listing is at that address"
+    if any(form in refused and refused[form] != listing["id"] for form in forms):
+        return "the review refused that address"
+    return None
+
+
+def follow_card_address(conn, listing_id: int, stored: str, new: str, now: int | None = None) -> str:
+    """Move an A2A listing to the address its own card names now (2026-12-15); "moved", or why not.
+
+    For the daily health check, which has read the card from the listing's own card address, found that it no
+    longer names `stored`, and got an answer at `new`. Until then a listing kept its first address for good:
+    169 listed an address their card had dropped, 57 of them one that no longer worked while the card's did.
+
+    The intake candidate at the old address becomes "redirected" to this listing, so a source that still names
+    the old address keeps the stored one (intake_hold) instead of moving the listing back. A candidate waiting
+    at the new address is settled as approved."""
+    now = int(now or time.time())
+    row = conn.execute("SELECT id, name, endpoint_url, card_url, source, source_id, owner_verified, owner_edited, "
+                       "created_at FROM a2a_agents WHERE id=?", (int(listing_id),)).fetchone()
+    if row is None or (row["endpoint_url"] or "") != (stored or ""):
+        return "changed meanwhile"
+    key = _exact_endpoint(new or "")
+    if not key:
+        return "not an address"
+    forms = _slash_variants(key)
+    other = _find_exact_endpoint_row(conn, "a2a_agents", ("endpoint_url", "card_url"), key, exclude_id=row["id"])
+    taken = {key: int(other["id"])} if other is not None else {}
+    at_new = conn.execute("SELECT id, address, state, listing_id FROM intake_candidates WHERE kind='a2a' "
+                          "AND address IN (%s)" % ",".join("?" * len(forms)), forms).fetchall()
+    refused = {c["address"]: (c["listing_id"] if c["state"] == "redirected" else None)
+               for c in at_new if c["state"] in ("rejected", "redirected")}
+    blocker = card_address_blocker(dict(row), key, taken, refused)
+    if blocker:
+        return blocker
+    reason = "条目自己的名片把地址改成了 %s，健康检查在新地址得到应答，条目已改到新地址" % key
+    note = json.dumps({"moved": {"by": "official:a2a-card", "at": now, "from": stored, "to": key}}, ensure_ascii=False)
+    old_key = _exact_endpoint(stored or "")
+    old_forms = _slash_variants(old_key) if old_key else []
+    at_old = conn.execute("SELECT id FROM intake_candidates WHERE kind='a2a' AND address IN (%s)"
+                          % ",".join("?" * len(old_forms)), old_forms).fetchall() if old_forms else []
+    if at_old:
+        conn.executemany("UPDATE intake_candidates SET state='redirected', listing_id=?, reason=?, reviewed_at=? "
+                         "WHERE id=?", [(row["id"], reason, now, c["id"]) for c in at_old])
+    elif old_key:
+        conn.execute(
+            "INSERT INTO intake_candidates(kind,address,source,source_id,row_json,sources_json,state,verdict,reason,"
+            "listing_id,review_json,first_seen,last_seen,reviewed_at) VALUES('a2a',?,?,?,?,?,'redirected','a2a',?,?,?,?,?,?)",
+            (old_key, row["source"], row["source_id"],
+             json.dumps({"name": row["name"], "endpoint_url": stored, "card_url": row["card_url"],
+                         "source": row["source"], "source_id": row["source_id"]}, ensure_ascii=False),
+             json.dumps([[row["source"], row["source_id"], None]] if row["source"] else []),
+             reason, row["id"], note, int(row["created_at"] or now), now, now))
+    conn.executemany("UPDATE intake_candidates SET state='approved', listing_id=?, reason=?, reviewed_at=? WHERE id=?",
+                     [(row["id"], reason, now, c["id"]) for c in at_new])
+    conn.execute("UPDATE a2a_agents SET endpoint_url=?, updated_at=? WHERE id=?", (key, now, row["id"]))
+    return "moved"
+
+
 def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     """Insert/update an A2A agent. Dedup on (source, source_id) then slug.
 

@@ -165,6 +165,77 @@ class HealthRoundTests(unittest.TestCase):
         self.assertEqual(self.run_round(not_found), (1, ("ok", "unreachable")))
         self.assertEqual(self.row()["health"], "ok")
 
+    def run_card_round(self, named, answers):
+        """One health round with a card that names `named`; `answers` maps an address to what it replies."""
+        probe = {"status": "ok", "latency_ms": 10, "http_status": 200, "conformance": "pass",
+                 "card_url": CARD_URL, "card": card(url=named), "callable": True, "endpoint": named}
+        asked = []
+
+        def reply(_client, endpoint, _flavour):
+            asked.append(endpoint)
+            return answers[endpoint]
+
+        with patch.object(jobs.a2a_mod, "probe_a2a_health", return_value=probe), \
+                patch.object(jobs.a2a_readiness, "probe_jsonrpc", side_effect=reply), \
+                patch.object(jobs.a2a_access, "probe",
+                             MagicMock(return_value={"access": "unknown", "detail": ""})), \
+                patch.object(jobs.public_http, "client", MagicMock()), \
+                patch.object(jobs, "A2A_ENDPOINT_RETRY_PAUSE", 0):
+            jobs.cmd_health_a2a(ids=[self.id])
+        return asked
+
+    def test_a_listing_follows_the_address_its_own_card_names(self):
+        moved_to = "https://botpolis.example/v2/a2a"
+        live = {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
+        page = {"state": "wrong_shape", "latency_ms": 5, "http_status": 405, "detail": "HTTP 405"}
+        silent = {"state": "unreachable", "latency_ms": None, "http_status": 410, "detail": "HTTP 410",
+                  "no_answer": True}
+        with db.writer() as c:
+            db.set_meta(c, "intake_gate", "on")
+
+        # The card names a web page: the listing stays, and the stored address is the one asked and judged.
+        asked = self.run_card_round(moved_to, {moved_to: page, ENDPOINT: silent})
+        self.assertEqual(asked, [moved_to, ENDPOINT, ENDPOINT])
+        row = self.row()
+        self.assertEqual((row["endpoint_url"], row["health"]), (ENDPOINT, "degraded"))
+
+        # Another listing already sits at the address the card names: not moved.
+        with db.writer() as c:
+            _, other = db.upsert_a2a_agent(c, {
+                "slug": "squatter", "name": "Squatter", "description": "x", "_intake_approved": True,
+                "card_url": "https://squatter.example/.well-known/agent-card.json", "endpoint_url": moved_to,
+                "source": "fixture", "source_id": "squatter"})
+        self.run_card_round(moved_to, {moved_to: live, ENDPOINT: live})
+        self.assertEqual(self.row()["endpoint_url"], ENDPOINT)
+        with db.writer() as c:
+            c.execute("DELETE FROM a2a_agents WHERE id=?", (other,))
+
+        # The address the card names answers and is free: the listing moves there.
+        asked = self.run_card_round(moved_to, {moved_to: live})
+        self.assertEqual(asked, [moved_to])
+        row = self.row()
+        self.assertEqual((row["endpoint_url"], row["health"]), (moved_to, "ok"))
+        with closing(db.connect(read_only=True)) as c:
+            old = c.execute("SELECT state, listing_id FROM intake_candidates WHERE kind='a2a' AND address=?",
+                            (ENDPOINT,)).fetchone()
+            change = c.execute("SELECT source FROM listing_changes WHERE kind='a2a' AND listing_id=? "
+                               "AND field='endpoint_url' ORDER BY id DESC LIMIT 1", (self.id,)).fetchone()
+        self.assertEqual(tuple(old), ("redirected", self.id))
+        self.assertEqual(change[0], "official:a2a-card")
+
+        # A source that still names the old address does not move it back and adds no listing.
+        with db.writer() as c:
+            _, same = db.upsert_a2a_agent(c, {
+                "slug": "botpolis", "name": "Botpolis", "description": "Verdicts.", "card_url": CARD_URL,
+                "endpoint_url": ENDPOINT, "source": "fixture", "source_id": CARD_URL})
+        self.assertEqual((same, self.row()["endpoint_url"]), (self.id, moved_to))
+
+        # A claimed listing is left to its owner.
+        with db.writer() as c:
+            c.execute("UPDATE a2a_agents SET owner_verified=1 WHERE id=?", (self.id,))
+        self.run_card_round(ENDPOINT, {ENDPOINT: live, moved_to: live})
+        self.assertEqual(self.row()["endpoint_url"], moved_to)
+
     def test_optional_key_answered_unsigned_becomes_open(self):
         self.assertEqual(self.access_tier(), "key")
         sent = self.run_health(card())
