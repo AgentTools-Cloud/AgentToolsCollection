@@ -1024,6 +1024,33 @@ class WellknownBindingTests(TemporaryDatabaseTestCase):
         self.assert_hold('a2a', incoming, 'wellknown_synthetic_card_collision')
         self.assert_no_listing_artifacts('a2a', incoming)
 
+    def test_a_reported_site_root_is_the_listing_that_holds_the_sites_card(self):
+        from directory.wellknown import _agent_card_url  # how the crawler derives a card address
+        holder = _row("a2a", "card-holder", "https://agent.example/a2a", source="a2a-registry",
+                      card_url="https://agent.example/.well-known/agent-card.json")
+        lid = self.seed("a2a", holder)
+        before, sources = self.listings("a2a"), self.sources()
+        for n, root in enumerate(("https://agent.example", "https://agent.example/", "https://AGENT.example:443")):
+            incoming = _row("a2a", f"site-root-{n}", root, source="wellknown",
+                            card_url=_agent_card_url(root))
+            self.assert_result(self.ingest_wellknown("a2a", [incoming]), updated=1)
+        # Nothing is written: no second listing, no source line, no binding, nothing for a person.
+        self.assertEqual((self.listings("a2a"), self.sources(), self.bindings(), self.issues()),
+                         (before, sources, [], []))
+        # A report held before the rule is settled by the next one.
+        waiting = _row("a2a", "site-root-held", "https://agent.example/", source="wellknown",
+                       card_url=holder["card_url"])
+        with db.writer() as conn:
+            ingestion.record_issue(conn, "a2a", "wellknown", waiting, "hold", "wellknown_synthetic_card_collision")
+        self.assert_result(self.ingest_wellknown("a2a", [waiting]), updated=1)
+        self.assertEqual([issue["resolved_at"] is None for issue in self.issues()], [False])
+        # A card that two listings hold does not say which of them the root is.
+        self.legacy("a2a", dict(_row("a2a", "second-holder", "https://agent.example/v2", source="agenstry"),
+                                card_url=holder["card_url"]))
+        self.assert_hold("a2a", _row("a2a", "site-root-two-holders", "https://agent.example/", source="wellknown",
+                                     card_url=holder["card_url"]), "wellknown_synthetic_card_collision")
+        self.assertEqual(self.listings("a2a")[0]["id"], lid)
+
     def test_missing_upstream_identity_is_rejected_without_listing_or_binding(self):
         for kind in ("mcp", "a2a"):
             with self.subTest(kind=kind):

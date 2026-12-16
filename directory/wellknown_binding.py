@@ -133,6 +133,36 @@ def cover_left_address(conn, kind, listing_id, old_endpoint_url):
     return added
 
 
+def _card_holder_of_site_root(conn, endpoint, card_url):
+    """The one listing that holds a site's own agent card, when the address reported is that site's root.
+
+    wellknown.network lists some agents by their site root. The card address derived from it is then the
+    site's /.well-known/agent-card.json, and a listing made from that card sits at the interface the card
+    names. The root is that agent, not a second one: one card is one listing, and nothing can be listed at
+    the root beside it. 2026-12-16: 99 of the 108 card collisions held for a person from 12-03 to 12-16 were
+    this case (2 to 15 a day), and every one was settled by hand as "the listing that holds the card".
+
+    Anything else that meets a held card still waits for a person: a path on the site (/api/mcp, a tenant
+    path), or a card that two listings hold. Never edits the listing and records nothing, so the answer
+    follows the listings as they are on the day.
+    """
+    parts = urlsplit(endpoint)
+    if parts.path not in ('', '/') or parts.query or parts.fragment:
+        return None
+    key = db._exact_endpoint(card_url or '')
+    site_card = db._exact_endpoint(urlunsplit((parts.scheme, parts.netloc, '/.well-known/agent-card.json', '', '')))
+    if not key or key != site_card:
+        return None
+    keys = set(db._slash_variants(key))
+    clause, params = db._authority_prefix('card_url', key)
+    holders = [held for held in conn.execute(f'SELECT * FROM a2a_agents WHERE {clause} ORDER BY id', params)
+               if db._exact_endpoint(held['card_url'] or '') in keys]
+    if len(holders) != 1:
+        return None
+    db.assert_listing_not_retired(conn, 'a2a', dict(holders[0]))
+    return holders[0]
+
+
 def _reviewed_alias_target(conn, kind, table, ih, eh, legacy_eh=None):
     alias = conn.execute(
         'SELECT listing_id, reviewed_at, endpoint_hash FROM wellknown_reviewed_aliases '
@@ -223,6 +253,9 @@ def upsert_listing(conn, kind, row):
         if kind == 'a2a' and row.get('card_url'):
             existing_card = db._find_exact_endpoint_row(conn, table, ('card_url',), row['card_url'])
             if existing_card is not None:
+                holder = _card_holder_of_site_root(conn, endpoint, row['card_url'])
+                if holder is not None:
+                    return False, int(holder['id'])
                 raise SourceBindingConflict('wellknown_synthetic_card_collision')
         created, lid = (db.upsert_mcp_server if kind == 'mcp' else db.upsert_a2a_agent)(conn, row)
         target = conn.execute(f'SELECT * FROM {table} WHERE id=?', (lid,)).fetchone()
