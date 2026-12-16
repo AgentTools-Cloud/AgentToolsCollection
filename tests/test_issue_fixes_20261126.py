@@ -85,10 +85,15 @@ class BotPageTests(unittest.TestCase):
 
 class McpConnectSnippetTests(unittest.TestCase):
     def test_initialize_snippet_has_required_params(self):
-        html = (ROOT / "directory/templates/mcp_server.html").read_text()
-        self.assertNotIn('"params":{}}', html)
+        # Since 2026-12-16 the snippet is built by routes.mcp_connect_example and the page only prints it.
+        from directory import routes
+        snippet = routes.mcp_connect_example({"endpoint_url": "https://snippet.example/mcp"})["curl"]
+        self.assertNotIn('"params":{}}', snippet)
         for key in ('"protocolVersion"', '"capabilities"', '"clientInfo"'):
-            self.assertIn(key, html)
+            self.assertIn(key, snippet)
+        html = (ROOT / "directory/templates/mcp_server.html").read_text()
+        self.assertIn("{{ connect.curl }}", html)
+        self.assertNotIn('"method":"initialize"', html)
 
 
 class McpModernRevisionTests(unittest.TestCase):
