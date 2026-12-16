@@ -1854,9 +1854,15 @@ def intake_address(kind: str, row: dict) -> str:
 
 
 def _intake_payload(row: dict, now: int) -> str:
+    from .source_lifecycle import receipt_payload
     stored = {k: v for k, v in row.items() if k not in ("updated_at", "last_seen")}
     if stored.get("created_at") == now:
         stored.pop("created_at")  # set when it is written, not when it was first proposed
+    # The receipt of a registry or card fetch waits with the proposal; intake_gate.write_candidate reads it
+    # back when the review approves. Anything else under that key is not kept.
+    receipt = receipt_payload(stored.pop("_endpoint_observation", None))
+    if receipt is not None:
+        stored["_endpoint_observation"] = receipt
     return json.dumps(stored, ensure_ascii=False, default=str)
 
 
@@ -3898,7 +3904,7 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     if (len(source_identity_rows) == 1 and existing["source"] == row.get("source")
             and existing["source_id"] == row.get("source_id")):
         from .source_lifecycle import record_primary_observation
-        row["_stale_warning_count"] = record_primary_observation(conn, "a2a", existing, row)
+        row["_stale_warning_count"] = record_primary_observation(conn, "a2a", existing, row, held=approved)
     set_clause = ",".join(f"{c}=?" for c in _A2A_COLS if c != "created_at")
     params = [row.get(c) for c in _A2A_COLS if c != "created_at"]
     params.append(existing["id"])
@@ -4377,7 +4383,7 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
     if (len(source_identity_rows) == 1 and existing["source"] == row.get("source")
             and existing["source_id"] == row.get("source_id")):
         from .source_lifecycle import record_primary_observation
-        row["_stale_warning_count"] = record_primary_observation(conn, "mcp", existing, row)
+        row["_stale_warning_count"] = record_primary_observation(conn, "mcp", existing, row, held=approved)
     cur.execute(f"UPDATE mcp_servers SET {set_clause} WHERE id=?", params)
     _record_source(conn, "mcp", existing["id"], _src)
     return False, int(existing["id"])

@@ -34,7 +34,7 @@ from contextlib import closing
 from urllib.parse import urlsplit
 
 from . import agent_review as ar
-from . import crawlers, db, ingestion, notices, public_http
+from . import crawlers, db, ingestion, notices, public_http, source_lifecycle
 
 log = logging.getLogger(__name__)
 ACTOR = "agent:intake"
@@ -350,6 +350,11 @@ def write_candidate(cand_id, *, address=None, verdict=None, reason=None, review=
                 db.mark_submission(conn, sub_id, "pending", note="intake review approved")
                 return None
             row = json.loads(cand["row_json"])
+            # The receipt that waited with the proposal: the move it vouches for is recorded as a transition,
+            # so a source that still names the old address is stale, not held for a person.
+            receipt = source_lifecycle.receipt_from_payload(row.pop("_endpoint_observation", None))
+            if receipt is not None:
+                row["_endpoint_observation"] = receipt
             if address:
                 row[db.INTAKE_ADDRESS[kind]] = address
             row["_intake_approved"] = True

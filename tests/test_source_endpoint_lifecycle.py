@@ -159,6 +159,65 @@ class SourceLifecycleTests(TemporaryDatabaseTestCase):
         self.assertEqual(self.sources(), sources)
         self.assertEqual(self.warnings()[0]['occurrences'], 2)
 
+    def held_move(self, kind, label, age=0, forged=False):
+        """A refresh that moves a bound listing while the intake gate is on: the new address waits for the review."""
+        from time import time
+        with db.writer() as conn:
+            db.set_meta(conn, 'intake_gate', 'off')  # the listing and its binding exist before the move
+        row, alias, lid, _ = self.fixture(kind, label)
+        with db.writer() as conn:
+            db.set_meta(conn, 'intake_gate', 'on')
+        incoming = dict(row, endpoint_url='https://%s-moved.example/%s' % (label, kind))
+        receipt = self.receipt(kind, incoming, int(time()) - age)
+        incoming['_endpoint_observation'] = lifecycle.receipt_payload(receipt) if forged else receipt
+        self.ingest(kind, [incoming], source=row['source'])
+        (cand,) = self.query('SELECT * FROM intake_candidates WHERE kind=? AND listing_id=?', (kind, lid))
+        self.assertEqual(cand['state'], 'pending')
+        self.assertEqual(self.address_of(kind, lid), row['endpoint_url'])
+        self.assertEqual((self.binding_of(kind, alias)['state'], self.moves(kind, lid)), ('active', []))
+        return incoming, alias, lid, cand
+
+    def address_of(self, kind, lid):
+        return self.query('SELECT endpoint_url FROM %s WHERE id=?' % lifecycle.table(kind), (lid,))[0]['endpoint_url']
+
+    def binding_of(self, kind, alias):
+        (binding,) = [b for b in self.bindings(kind) if b['source_id'] == alias['source_id']]
+        return binding
+
+    def moves(self, kind, lid):
+        return [t['new_endpoint_hash'] for t in self.transitions() if (t['kind'], t['listing_id']) == (kind, lid)]
+
+    def test_a_move_the_intake_review_approves_keeps_its_receipt(self):
+        from directory import intake_gate
+        for kind in ('mcp', 'a2a'):
+            with self.subTest(kind=kind):
+                # Three hours between the crawl and the review: too old for a direct write, not for a held one.
+                incoming, alias, lid, cand = self.held_move(kind, 'gated-' + kind, age=3 * 3600)
+                self.assertEqual(json.loads(cand['row_json'])['_endpoint_observation'],
+                                 lifecycle.receipt_payload(incoming['_endpoint_observation']))
+                self.assertEqual(intake_gate.write_candidate(cand['id'], verdict=kind), lid)
+                moved = lifecycle.digest(db._exact_endpoint(incoming['endpoint_url']))
+                self.assertEqual(self.address_of(kind, lid), incoming['endpoint_url'])
+                binding = self.binding_of(kind, alias)
+                self.assertEqual((binding['state'], binding['stale_target_hash']), ('stale', moved))
+                self.assertEqual(self.moves(kind, lid), [moved])
+                # The source that still names the old address is stale, not held for a person.
+                result = self.ingest_wellknown(kind, [alias])
+                self.assertEqual((result['errors'], result.get('stale')), ([], 1))
+                self.assertEqual([i for i in self.issues() if i['kind'] == kind and i['resolved_at'] is None], [])
+
+    def test_a_held_receipt_expires_and_json_is_never_one(self):
+        from directory import intake_gate
+        for label, how in (('expired', dict(age=lifecycle.HELD_RECEIPT_MAX_AGE + 60)), ('forged', dict(forged=True))):
+            with self.subTest(label):
+                incoming, alias, lid, cand = self.held_move('mcp', label, **how)
+                self.assertEqual('_endpoint_observation' in json.loads(cand['row_json']), label == 'expired')
+                self.assertEqual(intake_gate.write_candidate(cand['id'], verdict='mcp'), lid)
+                self.assertEqual(self.address_of('mcp', lid), incoming['endpoint_url'])
+                self.assertEqual((self.binding_of('mcp', alias)['state'], self.moves('mcp', lid)), ('active', []))
+                self.assertIn('source binding held: wellknown_binding_target_changed',
+                              self.ingest_wellknown('mcp', [alias])['errors'])
+
     def test_unknown_sql_change_and_json_receipt_remain_real_holds(self):
         row, alias, lid, _ = self.fixture(label='unknown')
         incoming = dict(row, endpoint_url='https://changed.example/mcp',

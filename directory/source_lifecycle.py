@@ -30,6 +30,35 @@ class EndpointObservation:
     evidence_kind: str
 
 
+# How old a receipt may be when the update it vouches for is written.
+RECEIPT_MAX_AGE = 3600
+# A new address for a listed entry waits for the intake review (db.intake_hold) and its receipt waits with it.
+# 2026-12-16: the review wrote an approved move from the stored JSON, where the receipt had become text, so
+# from 12-01 no move left a transition and a source that still named the old address was held for a person
+# (6 to 24 a day) instead of being recorded as stale. Reviews end a median 2.1 h after the crawl (p99 10.4 h);
+# a proposal that is still waiting gets a new receipt from the next daily crawl.
+HELD_RECEIPT_MAX_AGE = 26 * 3600
+_RECEIPT_FIELDS = tuple(EndpointObservation.__dataclass_fields__)
+
+
+def receipt_payload(observation):
+    """JSON form of a receipt, kept with a proposal in intake_candidates. None for anything that is not one."""
+    if type(observation) is not EndpointObservation:
+        return None
+    return {'receipt': {name: getattr(observation, name) for name in _RECEIPT_FIELDS}}
+
+
+def receipt_from_payload(payload):
+    """The receipt that receipt_payload stored. Only for a row read back from intake_candidates: a row from
+    a source carries a receipt object or nothing, and JSON under that key is never a receipt."""
+    fields = payload.get('receipt') if isinstance(payload, dict) and set(payload) == {'receipt'} else None
+    if not isinstance(fields, dict) or set(fields) != set(_RECEIPT_FIELDS):
+        return None
+    if not all(type(fields[name]) is (int if name == 'observed_at' else str) for name in _RECEIPT_FIELDS):
+        return None
+    return EndpointObservation(**fields)
+
+
 class ObservedAgentCard(dict):
     def __init__(self, card, requested_url, final_url, endpoint):
         super().__init__(card)
@@ -63,7 +92,8 @@ def table(kind):
     return {'mcp': 'mcp_servers', 'a2a': 'a2a_agents'}[kind]
 
 
-def accepted_receipt(kind, existing, row):
+def accepted_receipt(kind, existing, row, held=False):
+    """`held`: the row is a proposal the intake review has just approved (its receipt waited with it)."""
     from . import db
     observation = row.get('_endpoint_observation')
     evidence_kind = {('mcp', 'mcp-registry'): 'current_mcp_registry',
@@ -79,7 +109,7 @@ def accepted_receipt(kind, existing, row):
             or existing['owner_verified'] or existing['owner_edited']
             or row.get('_snapshot_fallback')
             or observation.observed_at > time.time() + 60
-            or time.time() - observation.observed_at > 3600
+            or time.time() - observation.observed_at > (HELD_RECEIPT_MAX_AGE if held else RECEIPT_MAX_AGE)
             or digest(db._exact_endpoint(row.get('endpoint_url') or '')) != observation.endpoint_hash):
         return None
     return observation
@@ -217,10 +247,10 @@ def mark_transition_bindings(conn, kind, listing_id, old_hash, new_hash, event_i
     return fresh
 
 
-def record_primary_observation(conn, kind, existing, row):
+def record_primary_observation(conn, kind, existing, row, held=False):
     """Run only at the actual same-primary-identity UPDATE inside its transaction."""
     from . import db
-    observation = accepted_receipt(kind, existing, row)
+    observation = accepted_receipt(kind, existing, row, held)
     if observation is None:
         return 0
     db.assert_listing_not_retired(conn, kind, dict(existing))
