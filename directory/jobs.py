@@ -1198,14 +1198,15 @@ def cmd_readiness(kinds=("mcp", "x402")) -> int:
     return 0
 
 
-A2A_ENDPOINT_RETRY_PAUSE = 2.0  # seconds before the one repeat of an endpoint probe that got no answer
+A2A_ENDPOINT_RETRY_PAUSE = 2.0  # seconds before each repeat of an A2A probe whose endpoint gave no answer
 
 
 def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, ids=None) -> int:
     """Liveness-probe indexed A2A agents: the card, then the JSON-RPC address it names.
 
     A card that cannot be read is a failed probe, and so is a readable card whose JSON-RPC address gives no
-    answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed.
+    answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed. A listing whose
+    endpoint gave no answer is probed once more after the pass, one listing at a time, before it is judged.
 
     A listing follows its own card's address: when the card no longer names the stored address and the one it
     names now answers (JSON-RPC, or a demand for credentials), the listing moves there
@@ -1290,14 +1291,10 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
             return {"state": "unreachable", "latency_ms": None, "http_status": None,
                     "detail": type(exc).__name__, "no_answer": bool(endpoint)}
 
-    def _ask_twice(endpoint, flavour):
-        rpc = _ask_endpoint(endpoint, flavour)
-        if rpc.get("no_answer"):  # asked once more: one lost request is not a dead endpoint
-            time.sleep(A2A_ENDPOINT_RETRY_PAUSE)
-            rpc = _ask_endpoint(endpoint, flavour)
-        return rpc
-
     def _probe(r):
+        card_refresh.pop(r["id"], None)  # a repeat after the pass starts from nothing
+        address_moves.pop(r["id"], None)
+        silent = False
         res = a2a_mod.probe_a2a_health(r["card_url"], r["endpoint_url"])
         h = res["status"]
         card = db._exact_endpoint(res.get("card_url") or r["card_url"] or "")
@@ -1321,7 +1318,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                 card_refresh[r["id"]] = fresh
         if isinstance(parsed, dict):
             endpoint, flavour = a2a_readiness.preferred_rpc(parsed, res.get("card_url"))
-            rpc = _ask_twice(endpoint, flavour)
+            rpc = _ask_endpoint(endpoint, flavour)
             stored = r["endpoint_url"] or ""
             named = [u for u in (*declared, endpoint, res.get("endpoint")) if isinstance(u, str) and u]
             if own_card and stored and not any(db.same_listing_address(u, stored) for u in named):
@@ -1334,11 +1331,11 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                 if blocker is None:
                     address_moves[r["id"]] = (stored, endpoint)  # to the address that answered
                 else:  # it stays where it is, so that is the address to judge
-                    rpc = _ask_twice(stored, flavour)
+                    rpc = _ask_endpoint(stored, flavour)
             if h == "ok" and rpc.get("no_answer"):
                 # 2026-12-15: a readable card used to be "ok" by itself. 18 listings showed healthy while
                 # nothing answered at the address their card names (host gone, timeouts, 502/503).
-                h = "down"
+                h, silent = "down", True
         last_ok = now if h == "ok" else None
         access = _access_check(r, parsed, rpc, res.get("card_url"))
         ok_prev, n_prev = history.get(r["id"], (0, 0))
@@ -1357,7 +1354,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                 res.get("http_status"))
         return h, res.get("conformance"), (h, now, res["latency_ms"],
                                            res.get("conformance"), last_ok,
-                                           card, res.get("endpoint"), r["id"]), readiness, hist, access
+                                           card, res.get("endpoint"), r["id"]), readiness, hist, access, silent
 
     def _access_check(r, parsed, rpc, card_url):
         """Unsigned-message check (a2a_access.py) -> row update tuple or None."""
@@ -1384,21 +1381,35 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
     workers = min(32, max(4, len(rows)))
+    results: dict = {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_probe, r) for r in rows]
+        futs = {ex.submit(_probe, r): r for r in rows}
         for fut in as_completed(futs):
             try:
-                h, conf, upd, readiness, hist, access = fut.result()
+                results[futs[fut]["id"]] = fut.result()
             except Exception:
                 log.exception("a2a health probe failed")
-                continue
-            if access is not None:
-                access_rows.append(access)
-            updates.append(upd)
-            readiness_rows.append(readiness)
-            history_rows.append(hist)
-            n_ok += h == "ok"; n_deg += h == "degraded"; n_down += h == "down"
-            n_conf += conf == "pass"
+    # 2026-12-16: a listing whose endpoint gave no answer is probed once more here, after the pass and one
+    # at a time. The repeat used to come two seconds later, inside the pass: 12 of one platform's 100
+    # listings answered 5xx to both asks, and each of them answered when asked alone a few minutes later.
+    silent_rows = [r for r in rows if r["id"] in results and results[r["id"]][-1]]
+    for r in silent_rows:
+        time.sleep(A2A_ENDPOINT_RETRY_PAUSE)
+        try:
+            results[r["id"]] = _probe(r)
+        except Exception:
+            log.exception("a2a health probe failed")
+    if silent_rows:
+        log.info("a2a health: %d endpoint(s) gave no answer in the pass; asked again one at a time, %d still silent",
+                 len(silent_rows), sum(bool(results[r["id"]][-1]) for r in silent_rows))
+    for h, conf, upd, readiness, hist, access, _silent in results.values():
+        if access is not None:
+            access_rows.append(access)
+        updates.append(upd)
+        readiness_rows.append(readiness)
+        history_rows.append(hist)
+        n_ok += h == "ok"; n_deg += h == "degraded"; n_down += h == "down"
+        n_conf += conf == "pass"
 
     for idx in db.write_batches(range(len(updates)), 500):
         def op(idx=idx):

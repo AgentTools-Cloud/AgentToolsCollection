@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -150,7 +151,7 @@ class HealthRoundTests(unittest.TestCase):
         live = {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
         not_found = {"state": "unreachable", "latency_ms": 5, "http_status": 404, "detail": "HTTP 404"}
 
-        # Asked twice, still nothing: failed. A failure younger than 14 days is shown as degraded.
+        # Asked in the pass and again after it, still nothing: failed. Younger than 14 days: shown as degraded.
         self.assertEqual(self.run_round(silent, silent), (2, ("down", "unreachable")))
         row = self.row()
         self.assertEqual(row["health"], "degraded")
@@ -164,6 +165,49 @@ class HealthRoundTests(unittest.TestCase):
         # A 404 is an answer (an HTTP+JSON base address gives one to JSON-RPC): asked once, stays healthy.
         self.assertEqual(self.run_round(not_found), (1, ("ok", "unreachable")))
         self.assertEqual(self.row()["health"], "ok")
+
+    def test_a_silent_endpoint_is_asked_again_only_after_the_pass(self):
+        # 12-16: 12 of one platform's 100 listings answered 5xx to both asks of the pass, two seconds apart,
+        # and each of them answered (429) when asked alone a few minutes later.
+        other = "https://calm.example/a2a"
+        with db.writer() as c:
+            _, other_id = db.upsert_a2a_agent(c, {
+                "slug": "calm", "name": "Calm", "description": "x", "endpoint_url": other,
+                "card_url": "https://calm.example/.well-known/agent-card.json",
+                "source": "fixture", "source_id": "calm"})
+        live = {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
+        refused = {"state": "unreachable", "latency_ms": 2300, "http_status": 503, "detail": "HTTP 503",
+                   "no_answer": True}
+        limited = {"state": "wrong_shape", "latency_ms": 400, "http_status": 429, "detail": "HTTP 429"}
+        events = []
+
+        def card_probe(card_url, endpoint_url):
+            return {"status": "ok", "latency_ms": 10, "http_status": 200, "conformance": "pass",
+                    "card_url": card_url, "card": card(url=endpoint_url), "callable": True,
+                    "endpoint": endpoint_url}
+
+        def reply(_client, endpoint, _flavour):
+            if endpoint == other:
+                time.sleep(0.2)  # the pass is still running after the first listing got its 503
+                events.append("other answered")
+                return live
+            events.append("asked")
+            return refused if events.count("asked") == 1 else limited
+
+        with patch.object(jobs.a2a_mod, "probe_a2a_health", side_effect=card_probe), \
+                patch.object(jobs.a2a_readiness, "probe_jsonrpc", side_effect=reply), \
+                patch.object(jobs.a2a_access, "probe",
+                             MagicMock(return_value={"access": "unknown", "detail": ""})), \
+                patch.object(jobs.public_http, "client", MagicMock()), \
+                patch.object(jobs, "A2A_ENDPOINT_RETRY_PAUSE", 0):
+            jobs.cmd_health_a2a(ids=[self.id, other_id])
+        self.assertEqual(events.count("asked"), 2)
+        self.assertEqual(events[-1], "asked")  # the repeat came after the last probe of the pass
+        self.assertEqual(self.row()["health"], "ok")
+        with closing(db.connect(read_only=True)) as c:
+            rows = c.execute("SELECT status, rpc_state FROM a2a_health_history WHERE agent_id=?",
+                             (self.id,)).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("ok", "wrong_shape")])  # one record: the repeat's
 
     def run_card_round(self, named, answers):
         """One health round with a card that names `named`; `answers` maps an address to what it replies."""
@@ -193,9 +237,10 @@ class HealthRoundTests(unittest.TestCase):
         with db.writer() as c:
             db.set_meta(c, "intake_gate", "on")
 
-        # The card names a web page: the listing stays, and the stored address is the one asked and judged.
+        # The card names a web page: the listing stays, and the stored address is the one asked and judged
+        # (in the pass and, having given no answer, once more after it).
         asked = self.run_card_round(moved_to, {moved_to: page, ENDPOINT: silent})
-        self.assertEqual(asked, [moved_to, ENDPOINT, ENDPOINT])
+        self.assertEqual(asked, [moved_to, ENDPOINT, moved_to, ENDPOINT])
         row = self.row()
         self.assertEqual((row["endpoint_url"], row["health"]), (ENDPOINT, "degraded"))
 
