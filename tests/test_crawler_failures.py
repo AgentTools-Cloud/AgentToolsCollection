@@ -385,6 +385,29 @@ class CrawlerFailureTests(unittest.TestCase):
             self.assertNotIn(name, crawlers.MCP_CRAWLERS)
             self.assertFalse(hasattr(crawlers, fetcher))
 
+    def test_smithery_is_not_a_source_and_its_key_is_not_sent(self):
+        # Smithery retired its API and hosted gateway (smithery.ai/future); registry.smithery.ai
+        # and server.smithery.ai lost their DNS records on 2026-12-17.
+        from directory import notices, public_http
+        self.assertNotIn("smithery", crawlers.MCP_CRAWLERS)
+        self.assertFalse(hasattr(crawlers, "fetch_smithery"))
+        self.assertIn("mcp:smithery", notices.RETIRED_CRAWL_SOURCES)
+        addresses = ["https://server.smithery.ai/acme/tool/mcp", "https://tool.run.tools/mcp"]
+        asked = []
+
+        def handle(request):
+            asked.append(str(request.url))
+            return crawlers.httpx.Response(401, request=request)
+
+        def factory(**kwargs):
+            return crawlers.httpx.Client(transport=crawlers.httpx.MockTransport(handle), **kwargs)
+
+        with patch.dict("os.environ", {"SMITHERY_API_KEY": "a-key-that-stays-here"}), \
+                patch.object(public_http, "client", side_effect=factory):
+            for address in addresses:
+                self.assertEqual(crawlers.probe_mcp_health(address)["http_status"], 401)
+        self.assertEqual(asked, addresses)
+
     def test_retired_chiark_is_not_scheduled(self):
         self.assertNotIn("chiark", crawlers.MCP_CRAWLERS)
 

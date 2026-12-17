@@ -262,12 +262,13 @@ class IncrementalTests(_TempDB):
 
 
 class InstallHintTests(_TempDB):
-    def test_smithery_local_server_gets_the_smithery_install_command(self):
+    def test_smithery_local_server_is_named_but_gets_no_install_command(self):
+        # Smithery's CLI stopped working with its API (smithery.ai/future).
         from directory import resources
         hint = resources.code_install_hint({"source": "smithery", "package_name": "acme/tool",
                                             "endpoint_url": None})
-        self.assertEqual((hint["package_registry"], hint["command"]),
-                         ("smithery", "npx -y @smithery/cli install acme/tool"))
+        self.assertEqual((hint["package_registry"], hint["command"], hint["command_kind"]),
+                         ("smithery", None, None))
 
 
 class ScopeTests(_TempDB):

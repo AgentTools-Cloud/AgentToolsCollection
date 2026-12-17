@@ -3725,6 +3725,9 @@ def fetch_mcp_keepalive(max_pages: int = 20, per_page: int = 100,
 MCP_CRAWLERS = {
     # PulseMCP removed 2026-10-19: v0beta answers 410 API_SUNSET and v0.1 needs a
     # partner-issued key; imported rows keep their health checks.
+    # Smithery removed 2026-12-17: it retired its API and hosted gateway (announced for
+    # 2026-10-31, https://smithery.ai/future) and registry.smithery.ai lost its DNS record
+    # that day; imported rows keep their health checks.
     "mcp-registry": fetch_mcp_registry,
     # mcp-keepalive (holyai.me) is dead: host unreachable (connection timeout),
     # 0 contributions for weeks. Disabled 2026-06-23; re-enable if it returns.
@@ -3842,12 +3845,6 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
             "protocol_version": None}
     if not endpoint:
         return base
-    # Smithery-hosted endpoints require the caller's own Smithery api_key.
-    if ("server.smithery.ai" in endpoint or ".run.tools" in endpoint):
-        _sk = (os.environ.get("SMITHERY_API_KEY") or "").strip()
-        if _sk and "api_key=" not in endpoint:
-            sep = "&" if "?" in endpoint else "?"
-            endpoint = f"{endpoint}{sep}api_key={_sk}"
     headers = {
         "User-Agent": UA,
         "Content-Type": "application/json",
@@ -3970,110 +3967,6 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
     except Exception:
         return {**base, "status": "down"}
 
-
-# ---------------------------------------------------------------------------
-# Additional MCP directory sources (added 2026-06-04).
-#   - Smithery: public registry (no auth), ~6k servers, deployed ones expose a
-#     callable streamable-http endpoint at server.smithery.ai/{name}/mcp.
-# It appends itself to MCP_CRAWLERS at import time (see bottom).
-# ---------------------------------------------------------------------------
-
-_SMITHERY_API = "https://registry.smithery.ai/servers"
-_SMITHERY_SEED = 1325  # stable seed -> deterministic deep pagination past the 500 rerank cap
-_SMITHERY_REMOTE = "https://server.smithery.ai/{name}/mcp"
-
-
-def fetch_smithery(max_pages: int = 80, per_page: int = 100,
-                   remote_only: bool = False) -> list:
-    """Import MCP servers from the Smithery registry.
-
-    Smithery hosts ~5.9k servers. With a ``SMITHERY_API_KEY`` in the env the
-    full registry is paginated (``seed`` gives stable deep pagination past the
-    500 rerank cap). Remote/deployed servers are callable over streamable-http
-    at ``server.smithery.ai/{qualifiedName}/mcp`` (clients bring their own
-    ``api_key``) and stored with an endpoint; the rest (local/stdio configs)
-    are kept as catalog entries. With ``remote_only`` we keep just the callable
-    ones.
-    """
-    out: list[dict] = []
-    seen: set[str] = set()
-    headers = {"User-Agent": UA, "Accept": "application/json"}
-    api_key = (os.environ.get("SMITHERY_API_KEY") or "").strip()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    with httpx.Client(timeout=TIMEOUT, follow_redirects=True,
-                      headers=headers) as c:
-        page = 1
-        total_pages = None
-        for _ in range(max_pages):
-            try:
-                params = {"seed": _SMITHERY_SEED,
-                          "page": page, "pageSize": per_page}
-                if remote_only:
-                    params["remote"] = "1"
-                r = c.get(_SMITHERY_API, params=params)
-                r.raise_for_status()
-                data = r.json()
-            except (httpx.HTTPError, ValueError) as e:
-                log.warning("smithery page %d failed: %r", page, e)
-                break
-            servers = data.get("servers") or []
-            if not servers:
-                break
-            for s in servers:
-                qn = (s.get("qualifiedName") or "").strip()
-                if not qn or qn in seen:
-                    continue
-                remote = bool(s.get("remote")) and bool(s.get("isDeployed"))
-                endpoint = _SMITHERY_REMOTE.format(name=qn) if remote else None
-                if remote_only and not endpoint:
-                    continue
-                seen.add(qn)
-                name = (s.get("displayName") or qn).strip()
-                desc = (s.get("description") or "").strip() or None
-                homepage = (s.get("homepage") or "").strip() or None
-                use = s.get("useCount")
-                conf = 0.55
-                if s.get("verified"):
-                    conf += 0.15
-                if isinstance(use, int) and use >= 100:
-                    conf += 0.1
-                slug = _slugify(qn)
-                if endpoint:
-                    slug = f"{slug}-smithery"[:80]
-                out.append({
-                    "slug": slug,
-                    "name": name,
-                    "description": desc,
-                    "homepage_url": homepage,
-                    "endpoint_url": endpoint,
-                    "kind": "callable" if endpoint else "catalog",
-                    "transport": "streamable-http" if endpoint else None,
-                    "auth_method": "smithery_api_key" if endpoint else None,
-                    "cost_hint": None,
-                    "source_code_url": None,
-                    "package_registry": None,
-                    "package_name": qn,
-                    "github_stars": None,
-                    "tags": None,
-                    "x402_supported": _mcp_x402(desc, name),
-                    "source": "smithery",
-                    "source_id": qn,
-                    "source_url": homepage,
-                    "confidence": round(min(1.0, conf), 3),
-                })
-            pg = data.get("pagination") or {}
-            total_pages = pg.get("totalPages")
-            page += 1
-            if isinstance(total_pages, int) and page > total_pages:
-                break
-    log.info("smithery: collected %d MCP servers", len(out))
-    return out
-
-
-
-
-MCP_CRAWLERS["smithery"] = fetch_smithery
 
 # ---------------------------------------------------------------------------
 # chiark.ai - "Agent Quality Index". Crawls 9 MCP/A2A registries, dedupes by

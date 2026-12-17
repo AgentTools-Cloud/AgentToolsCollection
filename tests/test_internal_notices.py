@@ -238,14 +238,16 @@ class InternalNoticeTests(TemporaryDatabaseTestCase):
         with db.writer() as conn:
             for source, status in (('agenstry:crawl', 'partial'),
                                    ('mcp:mcp-catalog', 'error'), ('mcp:pulsemcp', 'partial'),
-                                   ('a2a:wellknown', 'partial'), ('mcp:smithery', 'error')):
+                                   ('a2a:wellknown', 'partial'), ('mcp:smithery', 'error'),
+                                   ('mcp:apify', 'error')):
                 run = db.record_crawl_start(conn, source)
                 db.record_crawl_finish(conn, run, 0, 0, ['gone'], status)
         before = self.query('SELECT * FROM crawl_runs')
         titles = [row['title'] for row in self.feed()['notices'] if row['category'] == 'crawl']
         self.assertFalse(any(name in title for title in titles
-                             for name in ('agenstry:crawl', 'mcp-catalog', 'pulsemcp', 'a2a:wellknown')))
-        self.assertTrue(any('mcp:smithery' in title for title in titles))
+                             for name in ('agenstry:crawl', 'mcp-catalog', 'pulsemcp', 'a2a:wellknown',
+                                          'mcp:smithery')))
+        self.assertTrue(any('mcp:apify' in title for title in titles))
         self.assertEqual(self.query('SELECT * FROM crawl_runs'), before)
 
     def test_history_retention_does_not_hide_old_active_ingestion(self):

@@ -1,11 +1,7 @@
 """Explicit MCP catalog ingestion, with no network or production DB access."""
 
-from copy import deepcopy
-from unittest.mock import patch
-
 from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row
-from directory import crawlers, db
-import httpx
+from directory import db
 
 
 class CatalogIngestionTests(TemporaryDatabaseTestCase):
@@ -73,18 +69,3 @@ class CatalogIngestionTests(TemporaryDatabaseTestCase):
             db.retire_listing(conn, "mcp", row["slug"], "fixture", "test", reason_code="other")
         self.assert_result(self.ingest("mcp", [row], source="smithery"), rejected=1)
         self.assertEqual(self.issues(), [])
-
-    def test_smithery_producer_explicitly_marks_catalog_and_callable(self):
-        payload = {"servers": [
-            {"qualifiedName": "example/local", "remote": False, "isDeployed": True},
-            {"qualifiedName": "example/remote", "remote": True, "isDeployed": True},
-            {"qualifiedName": "example/pending", "remote": True, "isDeployed": False},
-        ], "pagination": {"totalPages": 1}}
-        client_factory = httpx.Client
-        def factory(**kwargs):
-            return client_factory(transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json=deepcopy(payload))), **kwargs)
-        with patch.object(crawlers.httpx, "Client", side_effect=factory):
-            rows = crawlers.fetch_smithery(max_pages=1)
-        self.assertEqual([r["kind"] for r in rows], ["catalog", "callable", "catalog"])
-        self.assert_result(self.ingest("mcp", rows, source="smithery"), added=3)

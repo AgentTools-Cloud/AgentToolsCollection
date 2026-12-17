@@ -170,11 +170,10 @@ _INSTALL_COMMANDS = {
     "go": "go run {pkg}@latest",
     "nuget": "dnx {pkg} --yes",
     "rubygems": "gem install {pkg}",
-    "smithery": "npx -y @smithery/cli install {pkg}",
 }
 # These commands only install the package (the binary / client config is
 # then run separately); the others start the server directly.
-_INSTALL_ONLY = {"cargo", "rubygems", "smithery"}
+_INSTALL_ONLY = {"cargo", "rubygems"}
 
 
 def code_install_hint(row: dict) -> dict:
@@ -183,7 +182,8 @@ def code_install_hint(row: dict) -> dict:
     registry = (row.get("package_registry") or "").strip().lower() or None
     package = (row.get("package_name") or "").strip() or None
     if not registry and package and row.get("source") == "smithery":
-        # Smithery local (stdio) servers: package_name is the qualified name.
+        # Smithery local (stdio) servers: package_name is the qualified name. No command is
+        # given: Smithery lists its CLI among what stopped working (https://smithery.ai/future).
         registry = "smithery"
     repo = row.get("source_code_url") or (
         row.get("homepage_url") if "github.com/" in (row.get("homepage_url") or "") else None)
