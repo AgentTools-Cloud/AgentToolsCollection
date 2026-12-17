@@ -11,7 +11,9 @@ where every proposed address keeps one row and its outcome. This job decides the
 - otherwise two model reviewers judge one thing only, whether the address is an endpoint of its kind:
   yes -> written; both say no -> "rejected", not written; a crawl proposing the address again is skipped,
   a submission of it is reviewed again; nothing answered -> "unreachable", looked at again when proposed
-  after a week; anything else -> "manual", counted in Notice and decided with `jobs intake-resolve`.
+  after a week; anything else -> "manual", counted in Notice and decided with `jobs intake-resolve`,
+  except (2026-12-17) when nothing answers at the address and the second reviewer did not find the service
+  there either: "unreachable" too, unless it was submitted.
 - an "unreachable" one looked at again (2026-12-10): when the probe still gets no answer for a service
   (no connection, the address gone, a server error) it stays "unreachable" without a model call; the
   reviewers are asked only when something answers. New proposals are reviewed before these.
@@ -208,18 +210,21 @@ def full_review(cand, row, rec, payload):
 def decide(kind, first, second, problem, quiet=None):
     """`quiet`: what silent() saw at the address, None when something answered there."""
     v2, v1 = (second or {}).get("verdict"), (first or {}).get("verdict")
-    if (second or {}).get("confidence") not in ("high", "medium") or problem:
-        return "manual"
-    if v2 == kind:
+    sure = (second or {}).get("confidence") in ("high", "medium") and not problem
+    if sure and v2 == kind:
         # An MCP address is listed because it answers as one or is gated; one that is gone or does not connect
         # does neither, whatever another path on its host does (12-10: a root address answering 404 was written
         # because /mcp beside it worked). x402 differs: VERDICTS lets a documented endpoint be failing for now.
         return "manual" if quiet and kind == "mcp" else "write"
-    if v2 == "unreachable":
+    if sure and v2 == "unreachable":
         return "unreachable"
-    if v2 == v1 == "not_" + kind:
+    if sure and v2 == v1 == "not_" + kind:
         return "refuse"
-    return "manual"
+    # The reviewers did not settle it. When nothing answers at the address and the second reviewer did not find
+    # the service there either, a person has nothing more to go on: it waits as unreachable and is looked at
+    # again in a week (12-17: 19 of the day's 31 unsettled proposals on a public address, all set aside by hand,
+    # as on the days before). One the reviewer did find stays for a person, who may know the right address.
+    return "unreachable" if quiet and v2 != kind else "manual"
 
 
 # ---------------------------------------------------------------- nothing answers
@@ -227,6 +232,7 @@ def decide(kind, first, second, problem, quiet=None):
 PARKED = ("unreachable", "discontinued")  # the verdict a candidate keeps while it waits in state "unreachable"
 GONE = (404, 410)
 STILL_SILENT = "一周后重查，地址上仍然没有服务应答（%s）；不交模型审，继续按连不上保留"
+NOTHING_THERE = "地址上没有服务应答（%s），审查也没有认定它是这类端点，按连不上保留。审查意见：%s"
 _X402_NOTHING = re.compile(r"host did not resolve|no x402 evidence; network errors during probe$|"
                            r"no /\.well-known/x402 and no 402 challenge from endpoint$|"
                            r"endpoint \S+ answers GET with \d+ and an unpaid empty POST with \d+$")
@@ -550,9 +556,16 @@ def run(limit=300, workers=4):
             return
         tokens(result["usage"])
         decision = decide(cand["kind"], result["first"], result["second"], result["problem"], quiet)
-        apply(cand, decision, result["second"], {"evidence": payload, "first": result["first"],
-                                                 "second": result["second"], "trace": result["trace"],
-                                                 "problem": result["problem"]}, result["usage"])
+        verdict_obj = result["second"]
+        if decision == "unreachable" and (verdict_obj or {}).get("verdict") != "unreachable":
+            if _submitted(cand):
+                decision = "manual"  # someone asked for this listing: a person looks before it is set aside
+            else:  # kept under the verdict the weekly look without the model goes by (_parked)
+                verdict_obj = {"verdict": "unreachable",
+                               "reason": NOTHING_THERE % (quiet, (verdict_obj or {}).get("reason") or "无")}
+        apply(cand, decision, verdict_obj, {"evidence": payload, "first": result["first"],
+                                            "second": result["second"], "trace": result["trace"],
+                                            "problem": result["problem"]}, result["usage"])
 
     taken = set()
     while True:

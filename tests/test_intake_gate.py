@@ -213,7 +213,8 @@ class RunTests(GateTestCase):
         def collect(cand):
             row = intake_gate._review_row(cand)
             name = row["name"]
-            init = {"ok": {"mcp_server": "x"}, "late": {"http": 401}}.get(name, {"err": "ConnectError"})
+            init = {"ok": {"mcp_server": "x"}, "late": {"http": 401}, "unsure": {"http": 200}}.get(
+                name, {"err": "ConnectError"})
             return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, name == "ok"
 
         verdicts = {"late": ({"verdict": "not_mcp"}, {"verdict": "mcp", "confidence": "high"}),
@@ -360,20 +361,21 @@ class RunTests(GateTestCase):
         self.assertEqual(self.listings("mcp"), [])
 
     def test_a_host_on_a_non_public_address_is_set_aside_without_the_model(self):
-        for label in ("nullrouted", "quiet"):
+        for label in ("nullrouted", "public"):
             with self.assertRaises(db.IntakeHeld):
                 self.propose("mcp", _row("mcp", label))
         ids = {c["address"].split("//")[1].split(".")[0]: c["id"] for c in self.candidates()}
 
         def collect(cand):
             row = intake_gate._review_row(cand)
-            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": {"err": "ConnectError"}}, False
+            init = {"http": 200} if row["name"] == "public" else {"err": "ConnectError"}
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, False
 
         reviewed = []
 
         def full_review(cand, row, rec, payload):
             reviewed.append(row["name"])
-            verdict = {"verdict": "unreachable", "confidence": "low"}  # 12-17: this left 88 of them for a person
+            verdict = {"verdict": "undecidable", "confidence": "low"}
             return {"first": verdict, "second": verdict, "trace": [], "turns": 1, "problem": None,
                     "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
 
@@ -384,14 +386,14 @@ class RunTests(GateTestCase):
               patch.object(intake_gate.crawlers, "_host_safety", host_safety),
               patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
             result = intake_gate.run(limit=10, workers=1)
-        self.assertEqual(reviewed, ["quiet"])
+        self.assertEqual(reviewed, ["public"])
         self.assertEqual((result["unroutable"], result["unreachable"], result["manual"], result["tokens_in"]),
                          (1, 1, 1, 50))
         cands = {c["id"]: c for c in self.candidates()}
         parked = cands[ids["nullrouted"]]
         self.assertEqual((parked["state"], parked["verdict"], parked["reason"], parked["tokens_in"]),
                          ("unreachable", "unreachable", intake_gate.UNROUTABLE, 0))
-        self.assertEqual(cands[ids["quiet"]]["state"], "manual")
+        self.assertEqual(cands[ids["public"]]["state"], "manual")
 
     def test_what_a_run_writes_gets_its_first_health_probe(self):
         for label in ("ok", "also", "dead"):
@@ -602,6 +604,48 @@ class RunTests(GateTestCase):
                          "manual")
         self.assertEqual(decide("a2a", {"verdict": "refused"}, {"verdict": "refused", "confidence": "high"}, None),
                          "manual")
+
+    def test_nothing_answering_and_no_reviewer_finding_the_service_waits_as_unreachable(self):
+        decide = intake_gate.decide
+        quiet = "initialize 没有连上（ConnectError）"
+        split = ({"verdict": "unreachable"}, {"verdict": "not_x402", "confidence": "medium"})  # 12-17: 17 site roots
+        unsure = ({"verdict": "mcp"}, {"verdict": "undecidable", "confidence": "low"})
+        found = ({"verdict": "not_mcp"}, {"verdict": "mcp", "confidence": "low"})
+        self.assertEqual(decide("x402", *split, None, "没有连上"), "unreachable")
+        self.assertEqual(decide("x402", *split, None, None), "manual")  # something answers: a person looks
+        self.assertEqual(decide("mcp", *unsure, None, quiet), "unreachable")
+        self.assertEqual(decide("mcp", *unsure, None, None), "manual")
+        self.assertEqual(decide("mcp", *unsure, "claim_not_in_trace", quiet), "unreachable")
+        self.assertEqual(decide("mcp", *found, None, quiet), "manual")  # a person may know the right address
+        for label, source in (("split", "fixture"), ("answers", "fixture"), ("asked", "submission")):
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label, source=source))
+        ids = {c["address"].split("//")[1].split(".")[0]: c["id"] for c in self.candidates()}
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            init = {"http": 200} if row["name"] == "answers" else {"err": "ConnectError"}
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, False
+
+        def full_review(cand, row, rec, payload):
+            return {"first": {"verdict": "unreachable"}, "trace": [], "turns": 1, "problem": None,
+                    "second": {"verdict": "not_mcp", "confidence": "medium", "reason": "its docs name another path"},
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        self.assertEqual((result["unreachable"], result["manual"]), (1, 2))
+        cands = {c["id"]: c for c in self.candidates()}
+        parked = cands[ids["split"]]
+        # kept as "unreachable", the verdict the weekly look without the model goes by; the reviewer's words stay
+        self.assertEqual((parked["state"], parked["verdict"]), ("unreachable", "unreachable"))
+        self.assertTrue(intake_gate._parked(parked))
+        self.assertEqual(parked["reason"], intake_gate.NOTHING_THERE % (quiet, "its docs name another path"))
+        self.assertEqual(json.loads(parked["review_json"])["second"]["verdict"], "not_mcp")
+        self.assertEqual((cands[ids["answers"]]["state"], cands[ids["answers"]]["verdict"]), ("manual", "not_mcp"))
+        self.assertEqual(cands[ids["asked"]]["state"], "manual")  # submitted: a person looks before it is set aside
 
     def test_an_mcp_address_that_is_gone_is_not_written_on_the_model_s_word(self):
         decide = intake_gate.decide
