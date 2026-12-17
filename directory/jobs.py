@@ -102,7 +102,25 @@ QUARANTINE_DAYS = int(os.environ.get("AGENT_TOOLS_QUARANTINE_DAYS", "14"))
 # A listing that stops answering is "degraded" at first and "down" after this many days
 # of consecutive failure (counted from down_since).
 DOWN_AFTER_DAYS = 14
+# Hosts their operator has shut down for good. The days of "degraded" are for an outage that may
+# pass; a listing on one of these hosts that fails its probe is shown "down" at once, and its
+# down_since still records when it really stopped answering (2026-12-17 user rule).
+SHUT_DOWN_HOSTS = frozenset({
+    # Smithery retired its hosted gateway (https://smithery.ai/future); the DNS record went on 2026-12-17.
+    "server.smithery.ai",
+})
+_ADDRESS_COLUMN = {"services": "url", "a2a_agents": "endpoint_url", "mcp_servers": "endpoint_url"}
 _RESOURCE_LIST_SOURCES = {"flows-litprotocol", "x402-fuchss"}
+
+
+def _on_shut_down_host(table: str) -> tuple[str, list[str]]:
+    """SQL condition, with its parameters, that is true for a row whose address is on a shut-down host."""
+    column = _ADDRESS_COLUMN[table]
+    patterns = [f"{scheme}://{host}{rest}" for host in sorted(SHUT_DOWN_HOSTS)
+                for scheme in ("https", "http") for rest in ("", "/%", ":%", "?%")]
+    if not patterns:
+        return "0", []
+    return "(" + " OR ".join(f"COALESCE({column}, '') LIKE ?" for _ in patterns) + ")", patterns
 
 
 def _resource_key(value) -> str:
@@ -164,9 +182,11 @@ def _filter_claimed_resource_items(items: list[dict], source: str) -> list[dict]
 
 def _record_failures(c, table: str, ids, now: int) -> None:
     """Right after a batch's probe verdicts are written: a failed probe starts (or keeps) down_since,
-    any other verdict clears it, and a failure younger than DOWN_AFTER_DAYS is shown as degraded."""
+    any other verdict clears it, and a failure younger than DOWN_AFTER_DAYS is shown as degraded
+    unless the listing is on a host in SHUT_DOWN_HOSTS."""
     ids = [int(i) for i in ids]
     cutoff = now - DOWN_AFTER_DAYS * 86400
+    gone, gone_args = _on_shut_down_host(table)
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
         only = "id IN (%s)" % ",".join("?" * len(chunk))
@@ -175,23 +195,28 @@ def _record_failures(c, table: str, ids, now: int) -> None:
         c.execute(f"UPDATE {table} SET down_since=? WHERE {only} "
                   f"AND health='down' AND down_since IS NULL", [now, *chunk])
         c.execute(f"UPDATE {table} SET health='degraded' WHERE {only} "
-                  f"AND health='down' AND down_since > ?", [*chunk, cutoff])
+                  f"AND health='down' AND down_since > ? AND NOT {gone}", [*chunk, cutoff, *gone_args])
 
 
 def _maintain_down_since(table: str) -> None:
     """Whole-table sweep after a health pass (2026-12-02 user rule): a listing that has failed for
     DOWN_AFTER_DAYS in a row becomes "down", a younger failure stays "degraded", and a row whose
-    down_since passed QUARANTINE_DAYS is probed by the daily quarantine pass only."""
+    down_since passed QUARANTINE_DAYS is probed by the daily quarantine pass only. A failure on a
+    host in SHUT_DOWN_HOSTS is "down" whatever its age."""
     _now = int(time.time())
     cutoff = _now - DOWN_AFTER_DAYS * 86400
+    gone, gone_args = _on_shut_down_host(table)
 
     def op():
         with db.writer() as c:
             c.execute(f"UPDATE {table} SET down_since=NULL WHERE health='ok' AND down_since IS NOT NULL")
             c.execute(f"UPDATE {table} SET down_since=? WHERE health='down' AND down_since IS NULL", (_now,))
-            c.execute(f"UPDATE {table} SET health='degraded' WHERE health='down' AND down_since > ?", (cutoff,))
+            c.execute(f"UPDATE {table} SET health='degraded' WHERE health='down' AND down_since > ? "
+                      f"AND NOT {gone}", (cutoff, *gone_args))
             c.execute(f"UPDATE {table} SET health='down' "
                       f"WHERE health='degraded' AND down_since IS NOT NULL AND down_since <= ?", (cutoff,))
+            c.execute(f"UPDATE {table} SET health='down' "
+                      f"WHERE health='degraded' AND down_since IS NOT NULL AND {gone}", gone_args)
     db.with_retry(op)
 
 

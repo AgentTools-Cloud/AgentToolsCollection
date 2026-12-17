@@ -656,7 +656,7 @@ def failures(conn):
     out["a2a"] = _rows([(label, int(counts.get(k, 0))) for k, label in (
         ("ok", "Agent Card fetched and valid; the JSON-RPC address it names, if any, answers"),
         ("degraded", "Card has errors, or the card or its endpoint has failed for under 14 days"),
-        ("down", "Card or its endpoint has not answered for 14 days or more"),
+        ("down", "Card or its endpoint has not answered for 14 days or more, or its host was shut down for good"),
         ("unknown", "Not probed yet"),
         ("none", "No card URL")) if k == "ok" or counts.get(k)])
     return out

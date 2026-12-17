@@ -54,6 +54,66 @@ class DownAfterDaysTests(TemporaryDatabaseTestCase):
         self.assertEqual(s["fresh"], ("degraded", now - 3 * DAY))
 
 
+class ShutDownHostTests(TemporaryDatabaseTestCase):
+    """On a host its operator shut down, a failing listing is down at once; the 14 days apply everywhere else."""
+
+    GONE = "https://server.smithery.ai/acme/tool/mcp"
+
+    def setUp(self):
+        super().setUp()
+        self.assertIn("server.smithery.ai", jobs.SHUT_DOWN_HOSTS)
+        with db.writer() as conn:
+            db.upsert_mcp_server(conn, _row("mcp", "gone", endpoint=self.GONE))
+            db.upsert_mcp_server(conn, _row("mcp", "lookalike", endpoint="https://server.smithery.ai.example/mcp"))
+            db.upsert_mcp_server(conn, _row("mcp", "elsewhere"))
+            db.upsert_a2a_agent(conn, _row("a2a", "cardonly"))
+            conn.execute("UPDATE a2a_agents SET endpoint_url=NULL, health='down' WHERE slug='cardonly'")
+        self.ids = {r["slug"]: r["id"] for r in self.query("SELECT slug, id FROM mcp_servers")}
+
+    def _set(self, slug, health, down_since=None):
+        with db.writer() as conn:
+            conn.execute("UPDATE mcp_servers SET health=?, down_since=? WHERE slug=?",
+                         (health, down_since, slug))
+
+    def _state(self):
+        return {r["slug"]: (r["health"], r["down_since"])
+                for r in self.query("SELECT slug, health, down_since FROM mcp_servers")}
+
+    def test_a_first_failure_on_a_shut_down_host_is_down_and_keeps_its_real_start(self):
+        now = int(time.time())
+        for slug in ("gone", "lookalike", "elsewhere"):
+            self._set(slug, "down")
+        with db.writer() as conn:
+            jobs._record_failures(conn, "mcp_servers", list(self.ids.values()), now)
+            agent = conn.execute("SELECT id FROM a2a_agents WHERE slug='cardonly'").fetchone()["id"]
+            jobs._record_failures(conn, "a2a_agents", [agent], now)
+        s = self._state()
+        self.assertEqual(s["gone"], ("down", now))
+        self.assertEqual(s["lookalike"], ("degraded", now))
+        self.assertEqual(s["elsewhere"], ("degraded", now))
+        self.assertEqual(self.query("SELECT health FROM a2a_agents WHERE slug='cardonly'")[0]["health"], "degraded")
+        jobs._maintain_down_since("mcp_servers")
+        self.assertEqual(self._state(), s)
+
+    def test_the_sweep_turns_a_failure_already_graded_degraded_down(self):
+        since = int(time.time()) - DAY
+        self._set("gone", "degraded", since)       # failed before the host was known to be shut down
+        self._set("elsewhere", "degraded", since)
+        self._set("lookalike", "degraded")         # answers in part: not a failure
+        jobs._maintain_down_since("mcp_servers")
+        s = self._state()
+        self.assertEqual(s["gone"], ("down", since))
+        self.assertEqual(s["elsewhere"], ("degraded", since))
+        self.assertEqual(s["lookalike"], ("degraded", None))
+
+    def test_an_answer_from_a_shut_down_host_clears_the_failure(self):
+        now = int(time.time())
+        self._set("gone", "ok", now - DAY)
+        with db.writer() as conn:
+            jobs._record_failures(conn, "mcp_servers", [self.ids["gone"]], now)
+        self.assertEqual(self._state()["gone"], ("ok", None))
+
+
 class ProbeVerdictTests(unittest.TestCase):
     """Scores and page text follow the probe itself, not the 14-day label."""
 
