@@ -98,8 +98,9 @@ HEALTH_DOC = (
     "`down` — it has not answered for 14 days or more in a row, or it stopped "
     "answering and its operator has shut the host down for good; "
     "`unknown` — not probed yet. "
-    "Omit to include every status. Results are always ranked "
-    "ok > degraded > unknown > down. The same value is returned per result as "
+    "Omit to include every status. With the default sort and no `q`, results "
+    "are ranked ok > degraded > unknown > down; with `q`, text relevance comes "
+    "first and health breaks ties. The same value is returned per result as "
     "`health_status`, alongside `http_status` and `latency_ms`."
 )
 
