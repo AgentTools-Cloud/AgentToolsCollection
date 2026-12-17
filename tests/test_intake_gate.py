@@ -18,10 +18,19 @@ def _gate_on(path=None):
         db.set_meta(conn, "intake_gate", "on")
 
 
+_probe_written = intake_gate.probe_written
+
+
 class GateTestCase(TemporaryDatabaseTestCase):
     def setUp(self):
         super().setUp()
         _gate_on()
+        # The first health probe of what a run writes goes to the network: the ids are recorded instead.
+        self.probed = []
+        self.enterContext(patch.object(
+            intake_gate, "probe_written",
+            side_effect=lambda written: self.probed.append({k: sorted(v) for k, v in written.items()})
+            or sum(len(v) for v in written.values())))
 
     def candidates(self):
         return [dict(r) for r in self.query("SELECT * FROM intake_candidates ORDER BY id")]
@@ -349,6 +358,72 @@ class RunTests(GateTestCase):
             self.assertEqual(list(json.loads(cand["review_json"])), ["evidence"])
         self.assertEqual({rows[ids[k]]["state"] for k in ("sseonly", "gated", "website", "firsttime")}, {"rejected"})
         self.assertEqual(self.listings("mcp"), [])
+
+    def test_a_host_on_a_non_public_address_is_set_aside_without_the_model(self):
+        for label in ("nullrouted", "quiet"):
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label))
+        ids = {c["address"].split("//")[1].split(".")[0]: c["id"] for c in self.candidates()}
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": {"err": "ConnectError"}}, False
+
+        reviewed = []
+
+        def full_review(cand, row, rec, payload):
+            reviewed.append(row["name"])
+            verdict = {"verdict": "unreachable", "confidence": "low"}  # 12-17: this left 88 of them for a person
+            return {"first": verdict, "second": verdict, "trace": [], "turns": 1, "problem": None,
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        def host_safety(host):
+            return "private" if host.startswith("nullrouted.") else "public"
+
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate.crawlers, "_host_safety", host_safety),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        self.assertEqual(reviewed, ["quiet"])
+        self.assertEqual((result["unroutable"], result["unreachable"], result["manual"], result["tokens_in"]),
+                         (1, 1, 1, 50))
+        cands = {c["id"]: c for c in self.candidates()}
+        parked = cands[ids["nullrouted"]]
+        self.assertEqual((parked["state"], parked["verdict"], parked["reason"], parked["tokens_in"]),
+                         ("unreachable", "unreachable", intake_gate.UNROUTABLE, 0))
+        self.assertEqual(cands[ids["quiet"]]["state"], "manual")
+
+    def test_what_a_run_writes_gets_its_first_health_probe(self):
+        for label in ("ok", "also", "dead"):
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label))
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            answers = row["name"] != "dead"
+            init = {"mcp_server": "x"} if answers else {"err": "ConnectError"}
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, answers
+
+        def full_review(cand, row, rec, payload):
+            verdict = {"verdict": "unreachable", "confidence": "high"}
+            return {"first": verdict, "second": verdict, "trace": [], "turns": 1, "problem": None,
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=2)
+        listed = sorted(r["id"] for r in self.listings("mcp"))
+        self.assertEqual(len(listed), 2)
+        self.assertEqual(self.probed, [{"x402": [], "mcp": listed, "a2a": []}])
+        self.assertEqual(result["probed"], 2)
+        # Each kind goes to its own health pass, by id; a pass that breaks does not fail the review.
+        with (patch.object(jobs, "cmd_health") as x402, patch.object(jobs, "cmd_health_a2a") as a2a,
+              patch.object(jobs, "cmd_health_mcp", side_effect=RuntimeError("pass broke")) as mcp):
+            self.assertEqual(_probe_written({"x402": [3, 1, 3], "mcp": [7], "a2a": []}), 2)
+        x402.assert_called_once_with(ids=[1, 3])
+        mcp.assert_called_once_with(ids=[7])
+        a2a.assert_not_called()
 
     def test_what_the_probe_saw_decides_whether_nothing_answers(self):
         silent = intake_gate.silent

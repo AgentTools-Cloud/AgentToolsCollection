@@ -15,6 +15,10 @@ where every proposed address keeps one row and its outcome. This job decides the
 - an "unreachable" one looked at again (2026-12-10): when the probe still gets no answer for a service
   (no connection, the address gone, a server error) it stays "unreachable" without a model call; the
   reviewers are asked only when something answers. New proposals are reviewed before these.
+- a host that resolves to a private, local or reserved address (2026-12-17): "unreachable" without a model
+  call, first time or not. The directory sends nothing there, so the reviewers would have nothing to read.
+
+What a run writes gets its first health probe when the run ends (probe_written, 2026-12-17).
 
 It runs when a crawl job ends (crawl, crawl-code, m8ven-leads, reverify) and as soon as a submission is queued
 (db.request_intake_review, agent-tools-intake-review.path); 2026-12-02, in place of the hourly timer.
@@ -121,6 +125,10 @@ PROMPT_VERSIONS = {k: "intake-" + hashlib.sha256("".join(v[0:2]).encode()).hexdi
 
 # ---------------------------------------------------------------- evidence
 
+DNS_FACT = {"public": "resolves to public addresses", "private": "resolves to a private or local address",
+            "unresolvable": "does not resolve"}
+
+
 def address_facts(url):
     try:
         host = (urlsplit(url or "").hostname or "").rstrip(".").lower()
@@ -131,8 +139,7 @@ def address_facts(url):
     if ip is not None:
         facts.update(ip_literal=True, ip_is_public=ip.is_global)
     elif host:
-        facts["dns"] = {"public": "resolves to public addresses", "private": "resolves to a private or local address",
-                        "unresolvable": "does not resolve"}[crawlers._host_safety(host)]
+        facts["dns"] = DNS_FACT[crawlers._host_safety(host)]
     blocked = public_http.static_block_reason(url or "")
     if blocked:
         facts["directory_probe_refused"] = blocked
@@ -266,6 +273,17 @@ def silent(kind, rec):
             return "域名不解析" if lines[0].startswith("host did not resolve") else "没有连上"
         return "GET " + _reply(asked.get("get")) + ("，空 POST " + _reply(asked["post"]) if "post" in asked else "")
     return None
+
+
+UNROUTABLE = "主机名解析到私有、本地或保留地址，公网上连不到；目录不向这类地址发请求，不交模型审，按连不上保留"
+
+
+def unroutable(payload):
+    """The host resolves, but to an address nobody reaches over the public internet (private, loopback,
+    link-local, reserved such as the discard prefix 100::). The probe and the reviewers' tools refuse to send
+    there, so a review has nothing to read. 2026-12-17: one source proposed 871 such addresses in a night
+    (workers.dev names answering AAAA 100:: only); each got both reviewers, 122 were left for a person."""
+    return (payload.get("ADDRESS") or {}).get("dns") == DNS_FACT["private"]
 
 
 # ---------------------------------------------------------------- Apify Actors
@@ -460,6 +478,7 @@ def run(limit=300, workers=4):
     after each crawl job and on each submission instead of hourly)."""
     model = ar.config()[2]
     counts = Counter()
+    written = {"x402": [], "mcp": [], "a2a": []}
     lock = threading.Lock()
 
     def count(key, n=1):
@@ -486,8 +505,11 @@ def run(limit=300, workers=4):
             return
         try:
             if decision == "write":
-                write_candidate(cand["id"], address=address, verdict=verdict, reason=reason, review=review,
-                                usage=usage, model=model if usage else None)
+                listing_id = write_candidate(cand["id"], address=address, verdict=verdict, reason=reason,
+                                             review=review, usage=usage, model=model if usage else None)
+                if listing_id is not None:  # None: an x402 submission, probed by its own approval
+                    with lock:
+                        written[cand["kind"]].append(listing_id)
             elif decision == "refuse":
                 refuse_candidate(cand["id"], verdict, reason, review, usage)
             else:
@@ -515,6 +537,10 @@ def run(limit=300, workers=4):
             count("silent")
             apply(cand, "unreachable", {"verdict": cand["verdict"], "reason": STILL_SILENT % quiet},
                   {"evidence": payload}, {})
+            return
+        if unroutable(payload):
+            count("unroutable")
+            apply(cand, "unreachable", {"verdict": "unreachable", "reason": UNROUTABLE}, {"evidence": payload}, {})
             return
         try:
             result = full_review(cand, row, rec, payload)
@@ -546,9 +572,29 @@ def run(limit=300, workers=4):
         with ThreadPoolExecutor(max(1, workers)) as pool:
             list(pool.map(review, [p for p in pool.map(probe, kept) if p]))
     summary = dict(counts, selected=len(taken))
+    if any(written.values()):
+        summary["probed"] = probe_written(written)
     if taken:
         _publish_day()
     return summary
+
+
+def probe_written(written):
+    """First health probe, by id, for the listings a run wrote. Without it they show no status until the
+    daily health job: up to a day for what is written after it (12-16 and 12-17: the afternoon's x402
+    proposals, 58 and 36 listings). A pass that fails is logged and left to that job."""
+    from . import jobs  # jobs imports this module for its CLI
+    probed = 0
+    for kind, check in (("x402", jobs.cmd_health), ("mcp", jobs.cmd_health_mcp), ("a2a", jobs.cmd_health_a2a)):
+        ids = sorted(set(written.get(kind) or []))
+        if not ids:
+            continue
+        try:
+            check(ids=ids)
+            probed += len(ids)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("first health probe failed for %d %s listing(s): %s", len(ids), kind, type(exc).__name__)
+    return probed
 
 
 def _publish_day():

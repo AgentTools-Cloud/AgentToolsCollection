@@ -35,8 +35,8 @@ RECEIPT_MAX_AGE = 3600
 # A new address for a listed entry waits for the intake review (db.intake_hold) and its receipt waits with it.
 # 2026-12-16: the review wrote an approved move from the stored JSON, where the receipt had become text, so
 # from 12-01 no move left a transition and a source that still named the old address was held for a person
-# (6 to 24 a day) instead of being recorded as stale. Reviews end a median 2.1 h after the crawl (p99 10.4 h);
-# a proposal that is still waiting gets a new receipt from the next daily crawl.
+# (132 from 12-02 to 12-15, up to 24 a day) instead of being recorded as stale. Reviews end a median 2.1 h
+# after the crawl (p99 10.4 h); a proposal that is still waiting gets a new receipt from the next daily crawl.
 HELD_RECEIPT_MAX_AGE = 26 * 3600
 _RECEIPT_FIELDS = tuple(EndpointObservation.__dataclass_fields__)
 
