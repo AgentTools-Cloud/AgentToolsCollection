@@ -19,8 +19,14 @@ where every proposed address keeps one row and its outcome. This job decides the
   reviewers are asked only when something answers. New proposals are reviewed before these.
 - a host that resolves to a private, local or reserved address (2026-12-17): "unreachable" without a model
   call, first time or not. The directory sends nothing there, so the reviewers would have nothing to read.
+- an "unreachable" one looked at again where something does answer (2026-12-18): when the probe sees what
+  it saw at the last look, it stays "unreachable" without a model call; when it sees something else the
+  reviewers are asked, and unless the second one finds the service it stays "unreachable" as well, not
+  "manual". A person had put every such row back by hand on 12-10 and again on 12-18.
 
-What a run writes gets its first health probe when the run ends (probe_written, 2026-12-17).
+What a run writes gets its first health probe when the run ends (probe_written, 2026-12-17). The day's
+token figure in Notice is what the day's runs spent (2026-12-18), not what the rows reviewed that day
+have cost since they were first proposed.
 
 It runs when a crawl job ends (crawl, crawl-code, m8ven-leads, reverify) and as soon as a submission is queued
 (db.request_intake_review, agent-tools-intake-review.path); 2026-12-02, in place of the hourly timer.
@@ -207,8 +213,9 @@ def full_review(cand, row, rec, payload):
                       "completion_tokens": u1["completion_tokens"] + u2["completion_tokens"]}}
 
 
-def decide(kind, first, second, problem, quiet=None):
-    """`quiet`: what silent() saw at the address, None when something answered there."""
+def decide(kind, first, second, problem, quiet=None, parked=False):
+    """`quiet`: what silent() saw at the address, None when something answered there. `parked`: the candidate
+    waited as not answering and is being looked at again (_parked)."""
     v2, v1 = (second or {}).get("verdict"), (first or {}).get("verdict")
     sure = (second or {}).get("confidence") in ("high", "medium") and not problem
     if sure and v2 == kind:
@@ -224,7 +231,11 @@ def decide(kind, first, second, problem, quiet=None):
     # the service there either, a person has nothing more to go on: it waits as unreachable and is looked at
     # again in a week (12-17: 19 of the day's 31 unsettled proposals on a public address, all set aside by hand,
     # as on the days before). One the reviewer did find stays for a person, who may know the right address.
-    return "unreachable" if quiet and v2 != kind else "manual"
+    # The same goes for one that waited as unreachable and is looked at again, whatever answers at the address
+    # now: a notice that the product was withdrawn beside a descriptor the site still serves, a parked domain,
+    # a hosting platform's "no such app" page (12-18: 121 such rows came back for a person in one night and all
+    # went back to unreachable, as 123 had on 12-10).
+    return "unreachable" if (quiet or parked) and v2 != kind else "manual"
 
 
 # ---------------------------------------------------------------- nothing answers
@@ -233,6 +244,8 @@ PARKED = ("unreachable", "discontinued")  # the verdict a candidate keeps while 
 GONE = (404, 410)
 STILL_SILENT = "一周后重查，地址上仍然没有服务应答（%s）；不交模型审，继续按连不上保留"
 NOTHING_THERE = "地址上没有服务应答（%s），审查也没有认定它是这类端点，按连不上保留。审查意见：%s"
+STILL_NOT_IT = "一周后重查，地址上有应答，但审查仍没有认定它是这类端点；继续按连不上保留。审查意见：%s"
+UNCHANGED = "一周后重查，探测看到的和上次一样；不交模型审，继续按连不上保留。上次的理由："
 _X402_NOTHING = re.compile(r"host did not resolve|no x402 evidence; network errors during probe$|"
                            r"no /\.well-known/x402 and no 402 challenge from endpoint$|"
                            r"endpoint \S+ answers GET with \d+ and an unpaid empty POST with \d+$")
@@ -279,6 +292,32 @@ def silent(kind, rec):
             return "域名不解析" if lines[0].startswith("host did not resolve") else "没有连上"
         return "GET " + _reply(asked.get("get")) + ("，空 POST " + _reply(asked["post"]) if "post" in asked else "")
     return None
+
+
+def glimpse(kind, rec):
+    """What the directory's own probe saw at the address, kept with a candidate that is left "unreachable" and
+    compared at its next look: statuses and the verifier's findings, which stay the same while nothing changes
+    there; no bodies, headers or timings. None for A2A, whose probes are not summarised here.
+
+    12-18: of the 96 x402 rows of that night's weekly batch whose 12-10 record survives, 94 showed the probe
+    exactly what they had shown a week before; each still got both reviewers (about 30,000 input tokens a row)."""
+    if kind == "mcp":
+        def reply(p):
+            return None if p is None else [p.get("http"), p.get("err"), p.get("ct"), p.get("code")]
+        return {"init": reply(rec.get("init") or {}), "sse": reply(rec.get("sse"))}
+    if kind == "x402":
+        verify = rec.get("verify") or {}
+        return {"status": verify.get("status"), "evidence": [str(e) for e in verify.get("evidence") or []],
+                "endpoint_http": verify.get("endpoint_http") or {}}
+    return None
+
+
+def _last_review(cand):
+    try:
+        review = json.loads(cand.get("review_json") or "{}")
+    except ValueError:
+        return {}
+    return review if isinstance(review, dict) else {}
 
 
 UNROUTABLE = "主机名解析到私有、本地或保留地址，公网上连不到；目录不向这类地址发请求，不交模型审，按连不上保留"
@@ -539,7 +578,8 @@ def run(limit=300, workers=4):
                   address=facts.get("mcp_address") if decision == "write" else None)
             return
         quiet = silent(cand["kind"], rec)
-        if quiet and _parked(cand):
+        parked = _parked(cand)
+        if quiet and parked:
             count("silent")
             apply(cand, "unreachable", {"verdict": cand["verdict"], "reason": STILL_SILENT % quiet},
                   {"evidence": payload}, {})
@@ -548,6 +588,15 @@ def run(limit=300, workers=4):
             count("unroutable")
             apply(cand, "unreachable", {"verdict": "unreachable", "reason": UNROUTABLE}, {"evidence": payload}, {})
             return
+        seen = glimpse(cand["kind"], rec)
+        last = _last_review(cand) if parked else {}
+        if seen is not None and seen == last.get("seen") and not _submitted(cand):
+            count("unchanged")  # the last look's record stays, with what the probe returned this time
+            reason = cand.get("reason") or "无"
+            if not reason.startswith(UNCHANGED):
+                reason = UNCHANGED + reason
+            apply(cand, "unreachable", {"verdict": cand["verdict"], "reason": reason}, dict(last, evidence=payload), {})
+            return
         try:
             result = full_review(cand, row, rec, payload)
         except Exception as exc:  # noqa: BLE001 - retried next run
@@ -555,35 +604,45 @@ def run(limit=300, workers=4):
             count("errors")
             return
         tokens(result["usage"])
-        decision = decide(cand["kind"], result["first"], result["second"], result["problem"], quiet)
+        decision = decide(cand["kind"], result["first"], result["second"], result["problem"], quiet, parked)
         verdict_obj = result["second"]
         if decision == "unreachable" and (verdict_obj or {}).get("verdict") != "unreachable":
+            said = (verdict_obj or {}).get("reason") or "无"
             if _submitted(cand):
                 decision = "manual"  # someone asked for this listing: a person looks before it is set aside
-            else:  # kept under the verdict the weekly look without the model goes by (_parked)
-                verdict_obj = {"verdict": "unreachable",
-                               "reason": NOTHING_THERE % (quiet, (verdict_obj or {}).get("reason") or "无")}
-        apply(cand, decision, verdict_obj, {"evidence": payload, "first": result["first"],
-                                            "second": result["second"], "trace": result["trace"],
-                                            "problem": result["problem"]}, result["usage"])
+            elif quiet:  # kept under the verdict the weekly look without the model goes by (_parked)
+                verdict_obj = {"verdict": "unreachable", "reason": NOTHING_THERE % (quiet, said)}
+            else:  # looked at again and not found: it keeps the verdict it waited under
+                verdict_obj = {"verdict": cand["verdict"], "reason": STILL_NOT_IT % said}
+        record = {"evidence": payload, "first": result["first"], "second": result["second"],
+                  "trace": result["trace"], "problem": result["problem"]}
+        if decision == "unreachable" and seen is not None:
+            record["seen"] = seen
+        apply(cand, decision, verdict_obj, record, result["usage"])
 
     taken = set()
-    while True:
-        cands = _next_batch(taken, limit)
-        if not cands:
-            break
-        taken.update(c["id"] for c in cands)  # one try per run: what stays pending waits for the next run
-        random.shuffle(cands)  # spreads one host's candidates over the batch
-        kept = []
-        for cand in cands:
-            rule = _breaks_rule(cand)
-            if rule:
-                drop_candidate(cand["id"], rule)
-                count("dropped")
-            else:
-                kept.append(cand)
-        with ThreadPoolExecutor(max(1, workers)) as pool:
-            list(pool.map(review, [p for p in pool.map(probe, kept) if p]))
+    try:
+        while True:
+            cands = _next_batch(taken, limit)
+            if not cands:
+                break
+            taken.update(c["id"] for c in cands)  # one try per run: what stays pending waits for the next run
+            random.shuffle(cands)  # spreads one host's candidates over the batch
+            kept = []
+            for cand in cands:
+                rule = _breaks_rule(cand)
+                if rule:
+                    drop_candidate(cand["id"], rule)
+                    count("dropped")
+                else:
+                    kept.append(cand)
+            with ThreadPoolExecutor(max(1, workers)) as pool:
+                list(pool.map(review, [p for p in pool.map(probe, kept) if p]))
+    finally:  # a run that stops early has spent its tokens all the same
+        try:
+            _add_day_tokens(counts["tokens_in"], counts["tokens_out"])
+        except Exception as exc:  # noqa: BLE001 - the figure is shown in Notice, nothing depends on it
+            log.warning("intake review tokens not counted: %s", type(exc).__name__)
     summary = dict(counts, selected=len(taken))
     if any(written.values()):
         summary["probed"] = probe_written(written)
@@ -610,15 +669,47 @@ def probe_written(written):
     return probed
 
 
+DAY_TOKENS = "intake_review:day_tokens"  # meta: {"day": start of the Beijing day, "in": n, "out": n}
+
+
+def _day_start():
+    return int(time.time() + 8 * 3600) // 86400 * 86400 - 8 * 3600  # Beijing day
+
+
+def _day_tokens(conn, day_start):
+    try:
+        kept = json.loads(db.get_meta(conn, DAY_TOKENS) or "{}")
+    except ValueError:
+        kept = {}
+    if not isinstance(kept, dict) or kept.get("day") != day_start:
+        return 0, 0
+    return int(kept.get("in") or 0), int(kept.get("out") or 0)
+
+
+def _add_day_tokens(tokens_in, tokens_out):
+    """What the runs of a day spent. A candidate's own tokens_in/tokens_out add up over every look at it, so
+    their sum over the rows reviewed today also holds what those rows cost in earlier weeks (12-18: Notice
+    showed 35.7 million input tokens for a day whose runs had used 4.4 million)."""
+    if not (tokens_in or tokens_out):
+        return
+    day = _day_start()
+
+    def op():
+        with db.writer() as conn:
+            had_in, had_out = _day_tokens(conn, day)
+            db.set_meta(conn, DAY_TOKENS,
+                        json.dumps({"day": day, "in": had_in + tokens_in, "out": had_out + tokens_out}))
+    db.with_retry(op)
+
+
 def _publish_day():
-    day_start = int(time.time() + 8 * 3600) // 86400 * 86400 - 8 * 3600  # Beijing day
+    day_start = _day_start()
     with closing(db.connect(read_only=True)) as conn:
         states = Counter(dict(conn.execute(
             "SELECT state, COUNT(*) FROM intake_candidates WHERE reviewed_at>=? GROUP BY state", (day_start,))))
         waiting = conn.execute("SELECT COUNT(*) FROM intake_candidates WHERE state='pending'").fetchone()[0]
         manual = conn.execute("SELECT COUNT(*) FROM intake_candidates WHERE state='manual'").fetchone()[0]
-        tin, tout = conn.execute("SELECT COALESCE(SUM(tokens_in),0), COALESCE(SUM(tokens_out),0) FROM "
-                                 "intake_candidates WHERE reviewed_at>=?", (day_start,)).fetchone()
+        tin, tout = _day_tokens(conn, day_start)
     written = states["approved"] + states["redirected"]
     notices.store("intake_review", "info", "收录前审查（模型）",
                   f"今天审了 {sum(states.values())} 条：写库 {written}，"

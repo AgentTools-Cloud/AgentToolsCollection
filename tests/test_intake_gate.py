@@ -284,17 +284,18 @@ class RunTests(GateTestCase):
         self.assertEqual((result["selected"], result["confirmed"], result["write"]), (4, 4, 4))
         self.assertEqual({c["state"] for c in self.candidates()}, {"approved"})
 
-    def _reopen(self, label, verdict="discontinued", days=8, kind="mcp"):
+    def _reopen(self, label, verdict="discontinued", days=8, kind="mcp", review=None, source="fixture"):
         """A candidate judged not answering `days` ago that a source has proposed again (db.intake_hold)."""
         with self.assertRaises(db.IntakeHeld):
-            self.propose(kind, _row(kind, label))
+            self.propose(kind, _row(kind, label, source=source))
         cand = [c for c in self.candidates() if "//%s." % label in c["address"]][0]
         then = int(time.time()) - days * 86400
         with db.writer() as conn:
             conn.execute("UPDATE intake_candidates SET state='unreachable',verdict=?,reason='old',reviewed_at=?,"
-                         "first_seen=?,tokens_in=7 WHERE id=?", (verdict, then, then - 86400, cand["id"]))
+                         "first_seen=?,tokens_in=7,review_json=COALESCE(?,review_json) WHERE id=?",
+                         (verdict, then, then - 86400, json.dumps(review) if review else None, cand["id"]))
         with self.assertRaises(db.IntakeHeld):
-            self.propose(kind, _row(kind, label))
+            self.propose(kind, _row(kind, label, source=source))
         return cand["id"]
 
     def test_new_proposals_are_reviewed_before_the_ones_looked_at_again(self):
@@ -359,6 +360,148 @@ class RunTests(GateTestCase):
             self.assertEqual(list(json.loads(cand["review_json"])), ["evidence"])
         self.assertEqual({rows[ids[k]]["state"] for k in ("sseonly", "gated", "website", "firsttime")}, {"rejected"})
         self.assertEqual(self.listings("mcp"), [])
+
+    def test_a_parked_one_where_something_answers_stays_unreachable_unless_the_reviewer_finds_it(self):
+        decide = intake_gate.decide
+        split = ({"verdict": "x402"}, {"verdict": "not_x402", "confidence": "high"})  # a descriptor is still served
+        found = ({"verdict": "not_mcp"}, {"verdict": "mcp", "confidence": "low"})
+        self.assertEqual(decide("x402", *split, None, None, True), "unreachable")
+        self.assertEqual(decide("x402", *split, None, None), "manual")  # never set aside: a person looks
+        self.assertEqual(decide("mcp", *found, None, None, True), "manual")
+        self.assertEqual(decide("x402", {"verdict": "not_x402"}, split[1], None, None, True), "refuse")
+        self.assertEqual(decide("x402", None, {"verdict": "x402", "confidence": "high"}, None, None, True), "write")
+        waited = (("withdrawn", "discontinued"), ("blocked", "unreachable"), ("found", "discontinued"))
+        ids = {label: self._reopen(label, verdict=verdict) for label, verdict in waited}
+        ids["asked"] = self._reopen("asked", source="submission")
+        with self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", _row("mcp", "firsttime"))
+        ids["firsttime"] = [c["id"] for c in self.candidates() if "//firsttime." in c["address"]][0]
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            init = {"http": 200, "ct": "text/html"}  # a page answers: not the "nothing answers" case
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, False
+
+        def full_review(cand, row, rec, payload):
+            second = ({"verdict": "mcp", "confidence": "low", "reason": "its docs name this address"}
+                      if row["name"] == "found" else
+                      {"verdict": "not_mcp", "confidence": "high", "reason": "a parked domain page"})
+            return {"first": {"verdict": "mcp"}, "second": second, "trace": [], "turns": 1, "problem": None,
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        before = int(time.time())
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        self.assertEqual((result["unreachable"], result["manual"], result["tokens_in"]), (2, 3, 250))
+        rows = {c["id"]: c for c in self.candidates()}
+        for label, verdict in waited[:2]:
+            cand = rows[ids[label]]
+            # under the verdict it waited with, so next week's look treats it as set aside again
+            self.assertEqual((cand["state"], cand["verdict"]), ("unreachable", verdict), label)
+            self.assertTrue(intake_gate._parked(cand))
+            self.assertEqual(cand["reason"], intake_gate.STILL_NOT_IT % "a parked domain page")
+            self.assertGreaterEqual(cand["reviewed_at"], before)
+            review = json.loads(cand["review_json"])
+            self.assertEqual(review["second"]["verdict"], "not_mcp")
+            self.assertEqual(review["seen"], {"init": [200, None, "text/html", None], "sse": None})
+        # found by the reviewer, asked for by someone, or never set aside before: a person looks
+        self.assertEqual({rows[ids[k]]["state"] for k in ("found", "asked", "firsttime")}, {"manual"})
+        self.assertEqual(self.listings("mcp"), [])
+
+    def test_a_parked_one_the_probe_sees_unchanged_is_not_reviewed_again(self):
+        same = {"init": [403, None, "text/html", None], "sse": None}
+        kept = {"first": {"verdict": "mcp"}, "second": {"verdict": "not_mcp", "reason": "a block page"}, "seen": same}
+        other = {"init": [404, None, None, None], "sse": [404, None, None, None]}
+        ids = {"same": self._reopen("same", review=kept),
+               "changed": self._reopen("changed", review=dict(kept, seen=other)),
+               "unrecorded": self._reopen("unrecorded"),
+               "asked": self._reopen("asked", review=kept, source="submission")}
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            init = {"http": 403, "ct": "text/html", "snippet": "request %d blocked" % time.time_ns()}
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, False
+
+        reviewed = []
+
+        def full_review(cand, row, rec, payload):
+            reviewed.append(row["name"])
+            return {"first": {"verdict": "undecidable"}, "trace": [], "turns": 1, "problem": None,
+                    "second": {"verdict": "not_mcp", "confidence": "high", "reason": "still a block page"},
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        def run():
+            with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+                  patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+                  patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+                return intake_gate.run(limit=10, workers=1)
+
+        before = int(time.time())
+        result = run()
+        self.assertEqual(sorted(reviewed), ["asked", "changed", "unrecorded"])
+        self.assertEqual((result["unchanged"], result["unreachable"], result["manual"], result["tokens_in"]),
+                         (1, 3, 1, 150))
+        rows = {c["id"]: c for c in self.candidates()}
+        cand = rows[ids["same"]]
+        self.assertEqual((cand["state"], cand["verdict"], cand["tokens_in"]), ("unreachable", "discontinued", 7))
+        self.assertEqual(cand["reason"], intake_gate.UNCHANGED + "old")
+        self.assertGreaterEqual(cand["reviewed_at"], before)  # another week before it is looked at again
+        review = json.loads(cand["review_json"])
+        self.assertEqual((review["second"]["reason"], review["seen"]), ("a block page", same))  # the last look's record
+        self.assertEqual(review["evidence"]["ADDRESS"], {"host": "x"})  # with what the probe returned this time
+        # what the reviewers were shown is kept for the next look
+        for label in ("changed", "unrecorded"):
+            self.assertEqual(json.loads(rows[ids[label]]["review_json"])["seen"], same, label)
+        self.assertEqual(rows[ids["asked"]]["state"], "manual")  # someone asked: never set aside unseen
+
+        # a week later nothing has changed for the three set aside: no reviewer is asked
+        with db.writer() as conn:
+            conn.execute("UPDATE intake_candidates SET reviewed_at=reviewed_at-8*86400 WHERE state='unreachable'")
+        for label in ("same", "changed", "unrecorded"):
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label))
+        del reviewed[:]
+        result = run()
+        self.assertEqual((reviewed, result["unchanged"], result.get("tokens_in")), ([], 3, None))
+        again = {c["id"]: c for c in self.candidates()}
+        self.assertEqual(again[ids["same"]]["reason"], intake_gate.UNCHANGED + "old")  # not prefixed twice
+        self.assertEqual(again[ids["changed"]]["reason"],
+                         intake_gate.UNCHANGED + intake_gate.STILL_NOT_IT % "still a block page")
+
+    def test_the_day_s_token_figure_in_notice_is_what_the_day_s_runs_spent(self):
+        # 12-18: 4,614 rows were set aside again without the model and kept the tokens of earlier weeks; Notice
+        # added those in and showed 35.7 million input tokens for a day whose runs had used 4.4 million.
+        self._reopen("gone")  # 7 input tokens last week; nothing answers now
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            init = {"err": "ConnectError", "dead": True} if row["name"] == "gone" else {"http": 200}
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, False
+
+        def full_review(cand, row, rec, payload):
+            verdict = {"verdict": "not_mcp", "confidence": "high"}
+            return {"first": verdict, "second": verdict, "trace": [], "turns": 1, "problem": None,
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        def run(label):
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label))
+            with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+                  patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+                  patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+                intake_gate.run(limit=10, workers=1)
+            row = self.query("SELECT * FROM internal_notices WHERE category='intake_review'")[0]
+            data = json.loads(row["data_json"])
+            self.assertIn("输入 %d，输出 %d" % (data["tokens_in"], data["tokens_out"]), row["summary"])
+            return data["tokens_in"], data["tokens_out"]
+
+        self.assertEqual(run("first"), (50, 5))  # not 57: the row set aside again spent nothing today
+        self.assertEqual(run("second"), (100, 10))  # the day's runs add up
+        tomorrow = intake_gate._day_start() + 86400
+        with patch.object(intake_gate, "_day_start", return_value=tomorrow):
+            self.assertEqual(run("third"), (50, 5))
 
     def test_a_host_on_a_non_public_address_is_set_aside_without_the_model(self):
         for label in ("nullrouted", "public"):

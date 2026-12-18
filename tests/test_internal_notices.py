@@ -239,14 +239,14 @@ class InternalNoticeTests(TemporaryDatabaseTestCase):
             for source, status in (('agenstry:crawl', 'partial'),
                                    ('mcp:mcp-catalog', 'error'), ('mcp:pulsemcp', 'partial'),
                                    ('a2a:wellknown', 'partial'), ('mcp:smithery', 'error'),
-                                   ('mcp:apify', 'error')):
+                                   ('agentgates', 'partial'), ('mcp:apify', 'error')):
                 run = db.record_crawl_start(conn, source)
                 db.record_crawl_finish(conn, run, 0, 0, ['gone'], status)
         before = self.query('SELECT * FROM crawl_runs')
         titles = [row['title'] for row in self.feed()['notices'] if row['category'] == 'crawl']
         self.assertFalse(any(name in title for title in titles
                              for name in ('agenstry:crawl', 'mcp-catalog', 'pulsemcp', 'a2a:wellknown',
-                                          'mcp:smithery')))
+                                          'mcp:smithery', 'agentgates')))
         self.assertTrue(any('mcp:apify' in title for title in titles))
         self.assertEqual(self.query('SELECT * FROM crawl_runs'), before)
 
