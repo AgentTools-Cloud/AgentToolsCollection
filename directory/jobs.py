@@ -2671,7 +2671,8 @@ def _approve(sub_id: int, note: str | None = None,
     # endpoints; take the full list from its x402 descriptor.
     try:
         res_info = crawlers.fetch_wellknown_resources(
-            url, p.get("well_known") or p.get("well_known_url"))
+            url, p.get("well_known") or p.get("well_known_url"),
+            live_quotes=(verdict or {}).get("live_quotes"))
     except Exception as e:  # noqa: BLE001 - extras must never block a listing
         log.warning("approve #%d: resource discovery failed: %r", sub_id, e)
         res_info = {}

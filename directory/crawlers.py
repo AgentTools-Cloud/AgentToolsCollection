@@ -2623,10 +2623,12 @@ class memoised_quotes:
 
 
 def _live_quote(client, method: str, url: str, origin: str,
-                probe_body: Any = None) -> tuple[int, Any, dict | None]:
-    """(status, response or None, payment or None) for one advertised resource.
+                probe_body: Any = None) -> tuple[int, Any, dict | None, dict]:
+    """(status, response or None, payment or None, facts) for one advertised resource.
 
-    Unpaid GET, or POST with the descriptor's own probe_body. Raises like
+    Unpaid GET, or POST with the descriptor's own probe_body. `facts` is what a
+    valid quote states about the resource (challenge_facts), read once so the
+    listings of one origin share it within a pass. Raises like
     _request_same_origin (UnsafeURL, transport errors); those are not cached.
     """
     key = json.dumps([method, url, probe_body], sort_keys=True, default=str)
@@ -2635,13 +2637,20 @@ def _live_quote(client, method: str, url: str, origin: str,
         cache_on = _QUOTE_CACHE_ON > 0
         hit = _QUOTE_CACHE.get(key) if cache_on else None
         if hit is not None and now - hit[0] <= _QUOTE_CACHE_TTL:
-            return hit[1], hit[2], hit[3]
+            return hit[1:]
     if method == "GET":
         r = _request_same_origin(client, "GET", url, origin)
     else:
         r = _request_same_origin(client, "POST", url, origin, json_body=probe_body)
     pay = _challenge_payment(r, url, same_origin=True) if r.status_code == 402 else None
-    out = (r.status_code, r, pay if _valid_payment(pay) else None)
+    pay = pay if _valid_payment(pay) else None
+    facts: dict[str, Any] = {}
+    if pay:
+        try:
+            facts = challenge_facts(r)
+        except Exception:  # noqa: BLE001 - an extra on a quote, never a reason to lose it
+            facts = {}
+    out = (r.status_code, r, pay, facts)
     if not cache_on:
         return out
     with _QUOTE_CACHE_LOCK:
@@ -2655,13 +2664,59 @@ def _live_quote(client, method: str, url: str, origin: str,
     return out
 
 
-def fetch_wellknown_resources(url: str, well_known: str | None = None) -> dict[str, Any]:
+def _plain_words(text) -> str:
+    return " ".join(str(text or "").lower().split())
+
+
+def _quoted_descriptions(live_quotes) -> dict[tuple[str, str], str]:
+    """What each resource's own 402 says it is: (exact URL, method) -> description.
+
+    From verify_x402's live_quotes. A text that two or more addresses of the
+    origin answer with describes the seller, not the route ("NovaForge x402
+    data endpoint" on every route), so it is left out.
+    """
+    said: dict[tuple[str, str], str] = {}
+    where: dict[str, set[str]] = {}
+    for quote in live_quotes or []:
+        text = quote.get("description") if isinstance(quote, dict) else None
+        if not (isinstance(text, str) and text.strip()):
+            continue
+        key = (_bazaar_mod.key(quote.get("url")), str(quote.get("method") or "GET").upper())
+        if key[0] and key not in said:
+            said[key] = text.strip()
+            where.setdefault(_plain_words(text), set()).add(key[0])
+    return {key: text for key, text in said.items() if len(where[_plain_words(text)]) == 1}
+
+
+def _own_words(descriptor_text, quoted_text):
+    """The description to show for a paid resource, and whether it is the 402's.
+
+    The 402 is what the resource states when it asks for payment, read today;
+    the descriptor is the seller's catalogue and can lag behind it (HumanMirror,
+    2026-12-18: the descriptor still promised general JSON repair, the route's
+    402 said trailing commas only). So the 402's words win, unless the
+    descriptor already says them: then its fuller text stays.
+    """
+    if not quoted_text:
+        return descriptor_text, False
+    said = _plain_words(quoted_text).rstrip(" .")
+    if not said or (descriptor_text and said in _plain_words(descriptor_text)):
+        return descriptor_text, False
+    return quoted_text, True
+
+
+def fetch_wellknown_resources(url: str, well_known: str | None = None,
+                              live_quotes: list | None = None) -> dict[str, Any]:
     """Read an origin's x402 descriptor and list every paid resource it advertises.
 
     Submitters register one URL, but a manifest routinely advertises several paid
     endpoints. Handles the shapes seen in the wild: `resources` as bare URL
     strings, as objects (`url`/`resource` + optional `method`/`accepts`), and
     manifests with no resource list at all (falls back to the submitted URL).
+
+    `live_quotes` (verify_x402) carries what the resources' own 402s say today;
+    a resource quoted there is described in those words (see _own_words) and
+    its sample says so with "description_source": "402".
 
     Returns {"well_known_url", "resource_count", "resource_samples"}.
     """
@@ -2705,6 +2760,7 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None) -> dict[s
         doc_base = origin
     advertised = _advertised_entries(doc)
     advertised_total = 0
+    said = _quoted_descriptions(live_quotes)
     for res in advertised:
         if isinstance(res, str):
             res_url, method, accepts, desc = res.strip(), None, None, None
@@ -2744,6 +2800,8 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None) -> dict[s
             continue
         seen_urls[res_url] = len(samples) if len(samples) < 50 else None
         advertised_total += 1
+        desc, from_402 = _own_words(desc, said.get(
+            (_bazaar_mod.key(res_url), str(method or "GET").upper())) if said else None)
         text_entries.append({"url": res_url, "description": desc})
         # Cap what we store, not what we count.
         if len(samples) >= 50:
@@ -2752,7 +2810,9 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None) -> dict[s
         if method:
             sample["method"] = str(method).upper()
         if desc:
-            sample["description"] = str(desc)[:300]
+            sample["description"] = str(desc)[:600 if from_402 else 300]
+        if from_402:
+            sample["description_source"] = "402"
         if accepts:
             sample["accepts"] = accepts[:5]
         samples.append(sample)
@@ -2948,7 +3008,7 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 # empty one: unpaid and without input, it only reaches the 402.
                 undeclared = res_method == "POST" and probe_body is None
                 try:
-                    status, r, challenge = _live_quote(
+                    status, r, challenge, facts = _live_quote(
                         c, res_method, res_url, origin, {} if undeclared else probe_body)
                 except public_http.UnsafeURL as exc:
                     return unsafe(exc)
@@ -2964,17 +3024,24 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                         f"it checks its input before asking for payment")
                 if status != 402 or challenge is None:
                     continue
-                live_quotes.append({
+                quote = {
                     "url": res_url, "method": res_method,
                     "amount_usdc": challenge.get("max_amount_usdc"),
                     "pay_to": challenge.get("pay_to"),
                     "network": challenge.get("network"),
-                })
+                }
+                # What the resource says about itself while asking for payment: its
+                # description and how to call it. Kept for every resource that quotes,
+                # not only the one that becomes the verified address.
+                if facts.get("description"):
+                    quote["description"] = facts["description"]
+                if facts.get("bazaar"):
+                    declared[_bazaar_mod.key(res_url)] = facts["bazaar"]
+                live_quotes.append(quote)
                 is_template = is_url_template(res_url)
                 if probed_402 and not (template_pick and not is_template):
                     continue
                 payment = challenge
-                note_declared(r, res_url)
                 evidence.append(
                     f"advertised resource {res_url} returns HTTP 402 "
                     f"with payment requirements")

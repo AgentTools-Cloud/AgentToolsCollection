@@ -13,13 +13,14 @@ listing with it every night. Now:
 
 import base64
 import json
+import time
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from unittest.mock import patch
 
 import httpx
 
-from directory import crawlers, db, public_http
+from directory import bazaar, crawlers, db, public_http
 from test_ingestion_pipeline import TemporaryDatabaseTestCase
 
 ORIGIN = "https://seller.example"
@@ -68,7 +69,8 @@ def _handler(resource_host=ORIGIN, seen=None):
     return handle
 
 
-def _verify(handler):
+@contextmanager
+def _online(handler):
     def client_factory(**kwargs):
         kwargs["transport"] = public_http.PublicTransport(
             resolver=lambda host, port: ["93.184.216.34"],
@@ -78,7 +80,40 @@ def _verify(handler):
     crawlers._WK_CACHE.clear()
     with patch("directory.crawlers.public_http.client", side_effect=client_factory), \
          patch("directory.crawlers._host_safety", return_value="public"):
+        yield
+
+
+def _verify(handler):
+    with _online(handler):
         return crawlers.verify_x402(ORIGIN + "/task")
+
+
+# A seller whose listing sits at a free address (/a2a) and whose paid POST routes say, in
+# their own 402, what they are and how to call them. Its catalogue promises more than
+# /clean does and says more than /count's 402 does (HumanMirror Clean JSON, 2026-12-18).
+OWN = {"/clean": "Repairs trailing commas in JSON; rejects other malformed syntax.",
+       "/count": "Counts the words of a text."}
+CATALOGUE = {"/clean": "Fix invalid JSON and malformed agent responses.",
+             "/count": "Counts the words of a text. Returns the number and the ten most frequent words."}
+
+
+def _describing_site(own=OWN, catalogue=CATALOGUE):
+    descriptor = {"x402Version": 2, "resources": [
+        {"url": ORIGIN + path, "method": "POST", "description": catalogue.get(path)} for path in own]}
+
+    def handle(request):
+        path = request.url.path
+        if path in ("/.well-known/x402", "/.well-known/x402.json"):
+            return httpx.Response(200, json=descriptor)
+        if request.method != "POST" or path not in own:
+            return httpx.Response(200, json={"name": "free"})
+        return httpx.Response(402, json={
+            "x402Version": 2, "resource": {"url": ORIGIN + path, "description": own[path]},
+            "accepts": [{"scheme": "exact", "network": "eip155:8453", "amount": "10000",
+                         "asset": ASSET, "payTo": PAY_TO, "maxTimeoutSeconds": 60}],
+            "extensions": {"bazaar": {"info": {"input": {
+                "type": "http", "method": "POST", "bodyType": "json", "body": {"input": path}}}}}})
+    return handle
 
 
 class VerifyLiveQuotesTests(unittest.TestCase):
@@ -220,6 +255,106 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         before = len(seen)
         _verify(_handler(seen=seen))
         self.assertTrue([x for x in seen[before:] if x[0] == "POST"])
+
+
+class OwnWordsTests(unittest.TestCase):
+    def _read(self, handler):
+        with _online(handler):
+            verdict = crawlers.verify_x402(ORIGIN + "/a2a")
+            return verdict, crawlers.fetch_wellknown_resources(
+                ORIGIN + "/a2a", live_quotes=verdict.get("live_quotes"))
+
+    def test_every_quoted_resource_says_what_it_is_and_how_to_call_it(self):
+        verdict, _ = self._read(_describing_site())
+        self.assertEqual((verdict["status"], verdict["verified_url"]), ("verified", ORIGIN + "/clean"))
+        self.assertEqual({q["url"]: q["description"] for q in verdict["live_quotes"]},
+                         {ORIGIN + path: text for path, text in OWN.items()})
+        # Not only the resource that became the verified address.
+        self.assertEqual({key: decl["body"] for key, decl in verdict["declared"].items()},
+                         {bazaar.key(ORIGIN + path): {"input": path} for path in OWN})
+
+    def test_a_resource_is_described_in_the_words_of_its_own_402(self):
+        _, res = self._read(_describing_site())
+        clean, count = res["resource_samples"]
+        # The catalogue promises more than the route does: the route's words are shown.
+        self.assertEqual((clean["description"], clean.get("description_source")), (OWN["/clean"], "402"))
+        # The catalogue says what the 402 says, and more: it stays.
+        self.assertEqual((count["description"], count.get("description_source")), (CATALOGUE["/count"], None))
+        text = res["resources_text"].lower()
+        self.assertIn("repairs trailing commas", text)
+        self.assertNotIn("malformed agent responses", text)
+
+    def test_a_resource_the_descriptor_does_not_describe_gets_its_402_words(self):
+        _, res = self._read(_describing_site(catalogue={}))
+        self.assertEqual([(s["description"], s["description_source"]) for s in res["resource_samples"]],
+                         [(text, "402") for text in OWN.values()])
+
+    def test_the_descriptor_stays_when_the_402_words_are_not_the_route_s_own(self):
+        catalogue = list(CATALOGUE.values())
+        described = lambda res: [s.get("description") for s in res["resource_samples"]]  # noqa: E731
+        # One text on every route describes the seller, not the route.
+        _, res = self._read(_describing_site(own=dict.fromkeys(OWN, "Seller x402 data endpoint")))
+        self.assertEqual(described(res), catalogue)
+        self.assertFalse(any("description_source" in s for s in res["resource_samples"]))
+        with _online(_describing_site()):
+            # No quotes at hand (a fold, an owner's descriptor): the descriptor alone, as before.
+            self.assertEqual(described(crawlers.fetch_wellknown_resources(ORIGIN + "/a2a")), catalogue)
+            # The same address asked by another method is another resource.
+            self.assertEqual(described(crawlers.fetch_wellknown_resources(ORIGIN + "/a2a", live_quotes=[
+                {"url": ORIGIN + "/clean", "method": "GET", "description": "Lists earlier cleanings."}])),
+                catalogue)
+
+
+class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
+    COPY = {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/a2a",
+            "source": "x402scan", "source_id": "o1", "resource_count": 2, "resources_text": "gone | an old copy",
+            "resource_samples": [{"url": ORIGIN + "/clean", "description": "an old copy"},
+                                 {"url": ORIGIN + "/gone"}]}
+
+    def _row(self):
+        with closing(db.connect()) as c:
+            return dict(c.execute("SELECT * FROM services WHERE slug='seller-scan'").fetchone())
+
+    def test_a_listing_at_a_free_address_follows_its_origin_and_keeps_what_was_read(self):
+        from directory import reverify_x402
+        clean, count = bazaar.key(ORIGIN + "/clean"), bazaar.key(ORIGIN + "/count")
+        with db.writer() as c:
+            db.upsert_service(c, json.loads(json.dumps(self.COPY)))
+            listing = c.execute("SELECT id FROM services WHERE slug='seller-scan'").fetchone()[0]
+            c.execute("UPDATE services SET health='ok' WHERE id=?", (listing,))
+            db.merge_service_declarations(c, listing, {clean: {
+                "type": "http", "method": "POST", "body_type": "json",
+                "body": {"example": "replace with task input"}}}, "cdp-bazaar")
+        with _online(_describing_site()):
+            reverify_x402.reverify(targets=("services",), workers=1)
+        row = self._row()
+        # Verified through /clean, not at its own address: the list is refreshed all the same.
+        self.assertEqual([(s["url"], s["description"]) for s in json.loads(row["resource_samples"])],
+                         [(ORIGIN + "/clean", OWN["/clean"]), (ORIGIN + "/count", CATALOGUE["/count"])])
+        self.assertIn("repairs trailing commas", row["resources_text"].lower())
+        # Each route's own example replaces the feed's copy of it.
+        self.assertEqual({key: (entry["source"], entry["decl"]["body"])
+                          for key, entry in json.loads(row["declared"]).items()},
+                         {clean: ("challenge", {"input": "/clean"}), count: ("challenge", {"input": "/count"})})
+        # The directory's nightly copy does not put its own list back.
+        with db.writer() as c:
+            db.upsert_service(c, json.loads(json.dumps(self.COPY)))
+        after = self._row()
+        self.assertEqual((after["resource_samples"], after["resources_text"]),
+                         (row["resource_samples"], row["resources_text"]))
+
+
+    def test_a_listing_read_when_yesterday_s_pass_ended_is_read_again_today(self):
+        from directory import reverify_x402
+        with db.writer() as c:
+            db.upsert_service(c, {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/task",
+                                  "source": "x402scan", "source_id": "o1",
+                                  "payment": {"pay_to": PAY_TO, "max_amount_usdc": 0.005}})
+            c.execute("UPDATE services SET health='ok', x402_ok=1, descriptor_checked_at=? "
+                      "WHERE slug='seller-scan'", (int(time.time()) - 21 * 3600,))
+        with closing(db.connect()) as c:
+            self.assertEqual([t["slug"] for t in reverify_x402._gather(c, ("services",), None, False)],
+                             ["seller-scan"])
 
 
 class LiveSpanTests(unittest.TestCase):

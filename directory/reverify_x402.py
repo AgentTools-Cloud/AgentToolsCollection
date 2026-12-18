@@ -52,7 +52,11 @@ _NETWORKS = {
 # descriptor fetch is cached per run; a longer window mostly bought the
 # thundering herd that follows any full backfill, since one run leaves every
 # row with the same timestamp and they all expire on the same night.
-_DESCRIPTOR_TTL = int(os.environ.get("AGENT_TOOLS_DESCRIPTOR_TTL", 86400))
+# Less than a day: the pass stamps a row when its probes end, two to three hours
+# after the timer fired, so with a whole day the next pass found the row "read
+# 21 hours ago" and skipped it. Verified listings were read every second day
+# (lists refreshed 12-15..12-18: 1,601 / 5,902 / 1,729 / 5,985).
+_DESCRIPTOR_TTL = int(os.environ.get("AGENT_TOOLS_DESCRIPTOR_TTL", 20 * 3600))
 
 
 def _live_span(quotes, pay_to):
@@ -683,7 +687,8 @@ def _probe(task):
     if task["table"] == "services":
         try:
             task["resources"] = crawlers.fetch_wellknown_resources(
-                task["endpoint"], task.get("well_known")) or {}
+                task["endpoint"], task.get("well_known"),
+                live_quotes=verdict.get("live_quotes")) or {}
         except Exception:
             task["resources"] = {}
     return task
@@ -835,6 +840,7 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
     service_ok_rows = []  # (id, probed endpoint) proven this pass
     service_payments = []  # payment/chains/resource metadata for native rows
     service_resources = []  # descriptor metadata regardless of payment
+    service_declared = []   # how to call each resource, as its own 402 declares it
     service_texts = []      # descriptor name/description for the listing it pays
     done = 0
     n_ver = 0
@@ -844,18 +850,18 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
             t = fut.result()
             done += 1
             is_ver = t["verdict"]["status"] == "verified"
+            # Taken out of the verdict and kept as text: every task stays in memory until
+            # the pass ends, and one origin's declarations come back once per listing on it.
+            found = t["verdict"].pop("declared", None)
             if t["table"] == "services":
                 same_endpoint = _endpoint_key(t["verdict"].get("verified_url")) == _endpoint_key(
                     t["endpoint"]
                 )
-                if is_ver and not same_endpoint and t["verdict"].get("verified_url"):
-                    verified.append({**t, "delivery": "x402"})
-                    n_ver += 1
-                    continue
-                # sticky badge: only ever set x402_ok, never revoke
-                if is_ver and same_endpoint:
-                    service_ok_rows.append((t["id"], t["endpoint"]))
-                    n_ver += 1
+                # The resource list and what the resources' 402s declare are read from the
+                # origin, whichever of its addresses quoted. A listing at a free address
+                # (an A2A or MCP endpoint, a home page) is verified through a paid resource
+                # and left this loop before the refresh: 2,411 of the 9,303 listings probed
+                # on 2026-12-18 kept the list of the day they were first crawled.
                 _res = t.get("resources") or {}
                 if (_res.get("descriptor_observed")
                     and _res.get("resource_count") is not None):
@@ -865,6 +871,17 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                         if _res.get("resource_samples") else None,
                         _res.get("resources_text"),
                         int(time.time()), t["id"], t["endpoint"]))
+                if found:
+                    service_declared.append((t["id"], t["endpoint"],
+                                             json.dumps(found, ensure_ascii=False)))
+                if is_ver and not same_endpoint and t["verdict"].get("verified_url"):
+                    verified.append({**t, "delivery": "x402"})
+                    n_ver += 1
+                    continue
+                # sticky badge: only ever set x402_ok, never revoke
+                if is_ver and same_endpoint:
+                    service_ok_rows.append((t["id"], t["endpoint"]))
+                    n_ver += 1
                 pay = (t["verdict"].get("payment") or None) if same_endpoint else None
                 if pay and pay.get("pay_to"):
                     res = t.get("resources") or {}
@@ -959,14 +976,22 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                      probed_endpoint) in chunk:
                     if _owner_interface_current(c, service_id, probed_endpoint):
                         continue
-                    c.execute(
+                    written = c.execute(
                         "UPDATE services SET resource_count=?, "
                         "resource_samples=COALESCE(?, resource_samples), "
                         "resources_text=COALESCE(?, resources_text), "
                         "updated_at=? WHERE id=? AND url=?",
                         (resource_count, samples, rtext, updated_at, service_id,
-                         probed_endpoint))
-                    db.mark_official(c, "services", service_id, ("resource_count",))
+                         probed_endpoint)).rowcount
+                    official = ["resource_count"]
+                    if written and resource_count:
+                        # The list read from the seller is not replaced by a directory's
+                        # copy of it. The count alone was kept: x402scan and the CDP feed
+                        # put their own list back every night on some 900 listings, until
+                        # the next pass here (2026-12-18).
+                        official += [field for field, value in (
+                            ("resource_samples", samples), ("resources_text", rtext)) if value]
+                    db.mark_official(c, "services", service_id, official)
         db.with_retry(op)
     probed_services = [(int(time.time()), t["id"], t["endpoint"]) for t in tasks
                        if t["table"] == "services"]
@@ -1028,6 +1053,31 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
     if service_payments:
         print(f"[reverify] payment metadata recorded: "
               f"{len(service_payments)}", flush=True)
+
+    # 1c2. how to call each resource, as its own 402 declares it today. Only the
+    # listing's own address was kept (by the health job), so a resource's example
+    # on the page stayed whatever a directory's feed had copied earlier.
+    declared_changed = 0
+    for chunk in db.write_batches(service_declared, 200):
+
+        def op(chunk=chunk):
+            changed = 0
+            with db.writer() as c:
+                db.set_change_source(c, "official:x402-probe")
+                for service_id, probed_endpoint, found in chunk:
+                    if _owner_interface_current(c, service_id, probed_endpoint):
+                        continue
+                    if c.execute("SELECT 1 FROM services WHERE id=? AND url=?",
+                                 (service_id, probed_endpoint)).fetchone() is None:
+                        continue
+                    if db.merge_service_declarations(c, service_id, json.loads(found),
+                                                     "challenge"):
+                        changed += 1
+            return changed
+        declared_changed += db.with_retry(op)
+    if service_declared:
+        print(f"[reverify] declared interfaces read from 402s: listings={len(service_declared)} "
+              f"changed={declared_changed}", flush=True)
 
     # 1d. the descriptor's own name and description, for a listing whose
     # payTo is the descriptor's. A gateway descriptor names the gateway, not
