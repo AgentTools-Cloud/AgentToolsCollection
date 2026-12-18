@@ -116,6 +116,30 @@ class FoldOnApprove(_TempDB):
         self.approve("/v1/a", origin="https://other.example")
         self.assertEqual(len(self.q("SELECT id FROM services")), 2)
 
+    def test_on_an_origin_with_several_mcp_servers_a_submission_joins_the_seller_s_list_not_a_mirror(self):
+        # 12-18: radarbg.com, one seller with 16 MCP servers, got a new listing for every path it submitted.
+        with db.writer() as c:
+            for i in range(db.GATEWAY_MIN_LISTINGS):
+                db.upsert_mcp_server(c, {"slug": "seller-mcp%d" % i, "name": "tool %d" % i, "source": "fixture",
+                                         "source_id": "mcp-%d" % i, "endpoint_url": "%s/mcp/%d" % (ORIGIN, i)})
+            db.upsert_service(c, {"slug": "seller-mirror", "name": "tool 0", "url": ORIGIN + "/mcp/0/paid",
+                                  "source": "mcp", "source_id": "fixture:mcp-0", "payment": payment(),
+                                  "category": "data"})
+            self.assertTrue(db.is_gateway_origin(c, ORIGIN))
+        first = self.approve("/v1/a")  # only the mirror of one server is paid to this address: a listing of its own
+        second = self.approve("/v1/b")
+        self.assertTrue(first["created"])
+        self.assertEqual((second["created"], second["slug"]), (False, first["slug"]))
+        self.assertEqual({r["slug"] for r in self.q("SELECT slug FROM services")}, {"seller-mirror", first["slug"]})
+        self.assertIn("folded into", self.q("SELECT note FROM submissions ORDER BY id")[1]["note"])
+        # a host reviewed as shared by several operators: nothing is joined there
+        with db.writer() as c:
+            c.execute("INSERT INTO shared_hosts(host, path_count, listing_count, updated_at, verdict) "
+                      "VALUES('pages.example', 5, 5, 0, 'shared')")
+        for path in ("/team/a", "/team/b"):
+            self.approve(path, origin="https://pages.example")
+        self.assertEqual(len(self.q("SELECT id FROM services WHERE url LIKE 'https://pages.example/%'")), 2)
+
     def test_submission_checked_through_another_path_is_explained(self):
         self.approve("/v1/a")
         with db.writer() as c:

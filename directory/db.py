@@ -2604,6 +2604,14 @@ def _attach_popularity(conn, kind: str, out: dict) -> None:
 GATEWAY_MIN_LISTINGS = 3
 
 
+def _reviewed_shared(conn, origin: str) -> bool:
+    """The host was reviewed as shared by several operators (github.com, npm)."""
+    host = origin.split("://", 1)[1].split(":", 1)[0].lower()
+    row = conn.execute("SELECT verdict FROM shared_hosts WHERE host=?",
+                       (host,)).fetchone()
+    return bool(row) and row["verdict"] == "shared"
+
+
 def is_gateway_origin(conn, origin: str) -> bool:
     """An origin fronting many independent services, not one seller's API.
 
@@ -2615,10 +2623,7 @@ def is_gateway_origin(conn, origin: str) -> bool:
     origin = _endpoint_authority(origin or "")
     if not origin:
         return False
-    host = origin.split("://", 1)[1].split(":", 1)[0].lower()
-    row = conn.execute("SELECT verdict FROM shared_hosts WHERE host=?",
-                       (host,)).fetchone()
-    if row and row["verdict"] == "shared":
+    if _reviewed_shared(conn, origin):
         return True
     like = origin + "/%"
     for sql in ("SELECT endpoint_url FROM mcp_servers WHERE endpoint_url = ? "
@@ -2653,17 +2658,29 @@ def find_same_origin_service(conn, url: str, pay_to: str | None,
     that origin, paid to the same address, belongs to that row rather than a
     new one. Without a payTo match the origin may be a shared host, so no row
     is returned.
+
+    An origin that also hosts several MCP servers or A2A agents
+    (is_gateway_origin) keeps one x402 row for each server it mirrors, and a
+    submission never joins one of those. It does join a row that a crawl or an
+    earlier submission brought and that is paid to the same address: that row
+    is the seller's own list of paid paths. Until 2026-12-18 nothing was
+    joined on such an origin, and radarbg.com, one seller with 16 MCP servers
+    and 1,166 paid paths, got a new listing for every path it submitted. A
+    host reviewed as shared by several operators is still left alone.
     """
     pay_to = str(pay_to or "").strip().lower()
     origin = _endpoint_authority(url or "")
-    if not pay_to or not origin or is_gateway_origin(conn, origin):
+    if not pay_to or not origin or _reviewed_shared(conn, origin):
         return None
+    mirrors_apart = is_gateway_origin(conn, origin)
     for row in conn.execute(
             "SELECT * FROM services WHERE (url = ? COLLATE NOCASE OR url LIKE ? "
             "COLLATE NOCASE) ORDER BY id", (origin, origin + "/%")):
         if exclude_id is not None and int(row["id"]) == int(exclude_id):
             continue
         if _endpoint_authority(row["url"] or "") != origin:
+            continue
+        if mirrors_apart and row["source"] in ("mcp", "a2a"):
             continue
         try:
             pay = json.loads(row["payment"] or "null") or {}
