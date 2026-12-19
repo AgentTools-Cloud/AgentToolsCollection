@@ -309,7 +309,7 @@ def _canonical_seller_for_resource(conn, service: dict):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _same_origin_seller(conn, service: dict):
+def _same_origin_seller(conn, service: dict, found_through: int | None = None):
     """The one listing on this origin that is the same seller as the mirror.
 
     Same origin and the same payTo on the same chain (2026-11-27), with the
@@ -317,6 +317,17 @@ def _same_origin_seller(conn, service: dict):
     one listing qualifies, when another tenant's path is listed on an
     unreviewed host, or when the listing is the owner's and does not declare
     this paid URL.
+
+    `found_through`: the x402 listing the daily pass was reading when it found
+    this paid address (2026-12-20). A listing registered at a free address of
+    its site (the root, a documentation page) is verified through a paid
+    resource of that site, so the paid address is that listing's. It was told
+    only by the payTo stored with the listing, and every source but one names
+    none: such a listing was not recognised and its paid address was proposed
+    as a new listing, a second one on the site (171 such pairs on 12-19, 12 to
+    20 new ones a day). A listing that names no payTo is now the same seller
+    as the paid address found through it. One that names another payTo is
+    left as before.
     """
     paid_url = db._exact_endpoint(service.get("url") or "")
     origin = db._endpoint_authority(paid_url or "")
@@ -333,7 +344,9 @@ def _same_origin_seller(conn, service: dict):
         row = dict(row)
         if db._endpoint_authority(row.get("url") or "") != origin:
             continue
-        if not incoming <= _current_payment_identities(row):
+        named = _current_payment_identities(row)
+        if not incoming <= named and not (
+                found_through is not None and int(row["id"]) == int(found_through) and not named):
             continue
         if row.get("owner_verified"):
             samples = row.get("resource_samples")
@@ -447,7 +460,9 @@ def _mirror_service_in_tx(conn, service: dict, protect_owner=None,
         # "<slug>-x402" row per path. Without this, every directory that lists
         # a site's root grew a twin row the night reverify found the paid path
         # (436 such pairs by 2026-11-27, 370 of them since the 11-03 fold).
-        same = _same_origin_seller(conn, service)
+        found_through = (int(source_guard["id"]) if source_guard
+                         and source_guard.get("table") == "services" else None)
+        same = _same_origin_seller(conn, service, found_through)
         if same is not None:
             recorded = db._record_source(conn, "x402", int(same["id"]), (
                 service.get("source"), service.get("source_id"),
@@ -457,6 +472,13 @@ def _mirror_service_in_tx(conn, service: dict, protect_owner=None,
                 return {"identity_conflict": True, "created": False}
             conn.execute("UPDATE services SET x402_ok=1 WHERE id=?",
                          (int(same["id"]),))
+            if service.get("payment") and not _current_payment_identities(same):
+                # The listing the address was found through named no payTo: it
+                # keeps the one its site asks for, read from the 402 just now, so
+                # the next pass and the intake review tell the seller by it.
+                conn.execute("UPDATE services SET payment=? WHERE id=?", (
+                    db._to_json(service["payment"]), int(same["id"])))
+                db.mark_official(conn, "services", int(same["id"]), ("payment",))
             return {"duplicate": True, "same_origin": True, "created": False,
                     "listing_id": int(same["id"]), "slug": same["slug"]}
     if (by_source is not None and existing is not None

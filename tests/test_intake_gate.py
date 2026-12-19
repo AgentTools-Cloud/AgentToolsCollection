@@ -816,8 +816,8 @@ class RecordedResourceTests(GateTestCase):
                 "evidence": ["endpoint %s returns HTTP 402 with payment requirements" % url],
                 "payment": {"pay_to": pay_to, "network": "base", "max_amount_usdc": 0.01}}
 
-    def site(self, label, samples, root=None, **extra):
-        row = _row("x402", label, root or "https://%s.example/" % label, source="cdp-bazaar",
+    def site(self, label, samples, root=None, source="cdp-bazaar", **extra):
+        row = _row("x402", label, root or "https://%s.example/" % label, source=source,
                    resource_samples=[{"url": u, "kind": "http"} for u in samples], **extra)
         with self.assertRaises(db.IntakeHeld) as caught:
             self.propose("x402", row)
@@ -1026,6 +1026,62 @@ class RecordedResourceTests(GateTestCase):
             "mute": [[None, "this address states no description in its 402"]],
             "shown": [[hidden, "same words, a front page that cannot be read"]]})
 
+    def test_words_that_name_nothing_and_another_offer_do_not_show_the_same_business(self):
+        # 12-20: two search services of one seller at /batch, 0.01 and 0.003 USDC a call, both describe
+        # themselves as "Protected resource"; one chat service on two hosts, one taking payment on Solana only.
+        batch, chat, tool = "https://%s.example/batch", "https://%s.example/v1/chat", "https://%s.example/v1/tool"
+
+        def listed(label, url, **terms):
+            listing_id = self.listed(label, url, pay_to=self.PAY_TO)
+            with db.writer() as conn:
+                conn.execute("UPDATE services SET payment=? WHERE id=?",
+                             (json.dumps(dict({"pay_to": self.PAY_TO}, **terms)), listing_id))
+            return listing_id
+
+        search = listed("search", batch % "search", network="base", max_amount_usdc=0.01)
+        base = listed("on-base", chat % "on-base", network="eip155:8453", max_amount_usdc=0.02,
+                      accepts=[{"network": "eip155:8453"}, {"network": "solana"}])
+        cheap = listed("priced", tool % "priced", network="base", max_amount_usdc=0.001)
+        same = listed("mirrored", "https://mirrored.example/v1/same", network="eip155:8453", max_amount_usdc=0.01)
+        self.site("cheap-search", [batch % "cheap-search"])
+        self.site("on-solana", [chat % "on-solana"])
+        self.site("dearer", [tool % "dearer"])
+        self.site("mirror", ["https://mirror.example/v1/same"])
+        answers = {batch % "cheap-search": self.paid(batch % "cheap-search"),
+                   chat % "on-solana": dict(self.paid(chat % "on-solana"), payment={
+                       "pay_to": self.PAY_TO, "network": "solana", "max_amount_usdc": 0.02}),
+                   tool % "dearer": dict(self.paid(tool % "dearer"), payment={
+                       "pay_to": self.PAY_TO, "network": "base", "max_amount_usdc": 0.003}),
+                   "https://mirror.example/v1/same": self.paid("https://mirror.example/v1/same")}
+        words = {batch % "search": "Protected resource", batch % "cheap-search": "Protected resource",
+                 chat % "on-base": "Chat completions.", chat % "on-solana": "Chat completions.",
+                 tool % "priced": "Remaps a key.", tool % "dearer": "Remaps a key.",
+                 "https://mirrored.example/v1/same": "The same thing.", "https://mirror.example/v1/same": "The same thing."}
+        result, _asked, reviewed = self.review(answers, words)
+        self.assertEqual((result["write"], result["same_business"], reviewed), (3, 1, []))
+        compared = {label: json.loads(self.candidate(label)["review_json"])["evidence"]["BUSINESS"]["compared"]
+                    for label in ("cheap-search", "on-solana", "dearer", "mirror")}
+        self.assertEqual(compared, {
+            "cheap-search": [[None, "this address's 402 says only that payment is asked"]],
+            "on-solana": [[base, "another price or another payment network"]],
+            "dearer": [[cheap, "another price or another payment network"]],
+            "mirror": [[same, "same words, same front page"]]})
+        # The twin of another offer is not asked for its words at all.
+        self.assertNotIn(chat % "on-base", self.words_asked)
+        self.assertNotIn(tool % "priced", self.words_asked)
+        self.assertEqual(search, min(r["id"] for r in self.listings("x402")))
+        for stock in ("You must pay", "Payment required", "Payment of 0.010000 USDC on Base to 0x" + "ab" * 20,
+                      "Paid API call", "x402 payment required for this resource"):
+            self.assertTrue(intake_gate._names_nothing(intake_gate._words(stock)), stock)
+        for names in ("Receipted URL extract", "pro_wallet_report: $0.005 per call", "Sees.", "天气查询"):
+            self.assertFalse(intake_gate._names_nothing(intake_gate._words(names)), names)
+        # What either side leaves out is not compared: a listing whose stored terms name no network or amount.
+        self.assertFalse(intake_gate._another_offer({"network": "base", "max_amount_usdc": 0.01}, '{"pay_to": "0x1"}'))
+        self.assertFalse(intake_gate._another_offer({"network": "base", "max_amount_usdc": 0.01},
+                                                    {"networks": ["eip155:8453"], "max_amount_usdc": 0.01}))
+        self.assertTrue(intake_gate._another_offer({"network": "base"}, {"network": "solana"}))
+        self.assertTrue(intake_gate._another_offer({"max_amount_usdc": 0.01}, {"max_amount_usdc": 0.003}))
+
     def test_a_proposal_registered_at_its_paid_address_is_compared_too_a_submission_and_a_move_are_not(self):
         paid = "https://%s.example/v1/pay"
         first = self.listed("first-host", paid % "first-host", pay_to=self.PAY_TO)
@@ -1105,6 +1161,149 @@ class RecordedResourceTests(GateTestCase):
         self.assertEqual((page["state"], page["reason"]), ("approved", "目录自己的探测已确认"))
         self.assertNotIn("PLACED", json.loads(page["review_json"])["evidence"])
 
+    def test_another_address_of_a_listed_site_is_recorded_on_its_listing_not_listed_twice(self):
+        # 12-20: a source registers another address of a site whose seller is listed. It was written as a second
+        # listing of the site; a person's submission and the daily pass's own find already joined the first.
+        listed, other = "https://shop.example/v1/pay", "https://shop.example/v1/other"
+        first = self.listed("shop-listed", listed, pay_to=self.PAY_TO)
+        cid, row = self.site("shop-other", [], root=other, description="Other things the shop sells")
+        result, asked, reviewed = self.review({other: self.paid(other)}, {listed: "Pays.", other: "Pays."})
+        self.assertEqual((asked, reviewed, self.words_asked), ([other], [], []))  # not compared with other hosts
+        self.assertEqual((result["confirmed"], result["same_site"], result["join"], result.get("write", 0)), (1, 1, 1, 0))
+        (listing,) = self.listings("x402")
+        self.assertEqual((listing["id"], listing["url"], listing["x402_ok"]), (first, listed, 1))
+        # The address is one of the listing's resources now, and what the proposal says of it is in the
+        # listing's search text.
+        self.assertEqual(json.loads(listing["resource_samples"]),
+                         [{"url": listed, "kind": "x402-resource"}, {"url": other, "kind": "x402-resource"}])
+        self.assertEqual(listing["resource_count"], 2)
+        self.assertEqual(listing["resources_text"], "v1 other | shop-other Other things the shop sells")
+        day = self.query("SELECT * FROM internal_notices WHERE category='intake_review'")[0]
+        self.assertIn("写库 0，并入同站已有条目 1，", day["summary"])
+        self.assertEqual([json.loads(day["data_json"])[key] for key in ("written", "joined")], [0, 1])
+        cand = next(c for c in self.candidates() if c["id"] == cid)
+        self.assertEqual((cand["state"], cand["listing_id"], cand["verdict"]), ("redirected", first, "x402"))
+        self.assertEqual(cand["reason"], intake_gate.SAME_SITE % (first, listed))
+        self.assertEqual(json.loads(cand["review_json"])["evidence"]["SITE"], {
+            "listing": first, "listed_at": listed, "address": other,
+            "payment": {"pay_to": self.PAY_TO, "network": "base", "max_amount_usdc": 0.01}})
+        self.assertEqual(self.probed, [])                                     # nothing was written to probe
+        sources = {r["source"] for r in self.query("SELECT source FROM listing_sources WHERE kind='x402' AND listing_id=%d" % first)}
+        self.assertIn("cdp-bazaar", sources)                                  # its source vouches for the listing
+        # The source names the address again every night: it lands on the listing, nothing is queued or written.
+        self.assertEqual(self.propose("x402", dict(row)), (False, first))
+        self.assertEqual((len(self.listings("x402")), len(self.candidates())), (1, 1))
+
+    def test_a_listing_that_went_away_while_the_proposal_was_placed_leaves_it_for_the_next_run(self):
+        listed, other = "https://shop.example/v1/pay", "https://shop.example/v1/other"
+        self.listed("shop-listed", listed, pay_to=self.PAY_TO)
+        cid, _row = self.site("shop-other", [], root=other)
+        found = intake_gate.site_listing
+
+        def taken_off_meanwhile(cand, place):
+            site = found(cand, place)
+            with db.writer() as conn:
+                conn.execute("DELETE FROM services WHERE id=?", (site["id"],))
+            return site
+
+        with patch.object(intake_gate, "site_listing", taken_off_meanwhile):
+            result, _asked, _reviewed = self.review({other: self.paid(other)})
+        self.assertEqual((result["same_site"], result["errors"], result.get("join", 0), result.get("write", 0)), (1, 1, 0, 0))
+        cand = next(c for c in self.candidates() if c["id"] == cid)
+        self.assertEqual((cand["state"], cand["listing_id"], self.listings("x402")), ("pending", None, []))
+        # The next run finds no listing on the site and writes the proposal as one.
+        result, _asked, _reviewed = self.review({other: self.paid(other)})
+        self.assertEqual((result["write"], [r["url"] for r in self.listings("x402")]), (1, [other]))
+
+    def test_addresses_of_one_new_site_proposed_in_one_run_become_one_listing(self):
+        urls = ["https://fresh.example/v1/%s" % name for name in ("a", "b", "c")]
+        for n, url in enumerate(urls):
+            self.site("fresh-%d" % n, [], root=url)
+        result, _asked, reviewed = self.review({url: self.paid(url) for url in urls}, workers=3)
+        self.assertEqual((result["write"], result["same_site"], reviewed), (1, 2, []))
+        (listing,) = self.listings("x402")
+        self.assertEqual({c["listing_id"] for c in self.candidates()}, {listing["id"]})
+        self.assertEqual(sorted(c["state"] for c in self.candidates()), ["approved", "redirected", "redirected"])
+
+    def test_what_is_still_listed_on_its_own_on_a_site_that_has_a_listing(self):
+        other_payee, paid = "0x" + "77" * 20, "https://%s.example/v1/new"
+        # Paid to another address than the site's listing; a site whose listing names no payee: the seller is
+        # not shown to be the same.
+        self.listed("split-listed", "https://split.example/v1/pay", pay_to=self.PAY_TO)
+        self.site("split-new", [], root=paid % "split")
+        self.listed("silent-listed", "https://silent.example/v1/pay")
+        self.site("silent-new", [], root=paid % "silent")
+        # An owner-verified listing takes only an address it declares among its resources.
+        owned = self.listed("owned-listed", "https://owned.example/v1/pay", pay_to=self.PAY_TO)
+        declared = self.listed("declaring-listed", "https://declaring.example/v1/pay", pay_to=self.PAY_TO)
+        with db.writer() as conn:
+            conn.execute("UPDATE services SET owner_verified=1, resources_text='the owner''s words' WHERE id IN (?,?)", (owned, declared))
+            conn.execute("UPDATE services SET resource_samples=? WHERE id=?",
+                         (json.dumps([{"url": paid % "declaring"}]), declared))
+        self.site("owned-new", [], root=paid % "owned")
+        self.site("declaring-new", [], root=paid % "declaring")
+        # A host found to hold many paths and not reviewed yet may be several operators'.
+        self.listed("tenants-listed", "https://tenants.example/v1/pay", pay_to=self.PAY_TO)
+        with db.writer() as conn:
+            conn.execute("INSERT INTO shared_hosts(host,path_count,listing_count,verdict,updated_at) "
+                         "VALUES('tenants.example',9,9,'unreviewed',1)")
+        self.site("tenants-new", [], root=paid % "tenants")
+        # A listing whose own address stopped answering: a working address is not put behind it.
+        gone = self.listed("gone-listed", "https://gone.example/v1/pay", pay_to=self.PAY_TO)
+        slow = self.listed("slow-listed", "https://slow.example/v1/pay", pay_to=self.PAY_TO)
+        with db.writer() as conn:
+            conn.execute("UPDATE services SET health='down' WHERE id=?", (gone,))
+            conn.execute("UPDATE services SET health='degraded' WHERE id=?", (slow,))
+        self.site("gone-new", [], root=paid % "gone")
+        self.site("slow-new", [], root=paid % "slow")
+        answers = {paid % n: self.paid(paid % n) for n in ("silent", "owned", "declaring", "tenants", "gone", "slow")}
+        answers[paid % "split"] = self.paid(paid % "split", pay_to=other_payee)
+        result, _asked, reviewed = self.review(answers)
+        self.assertEqual((result["write"], result["same_site"], reviewed), (5, 2, []))
+        urls = sorted(r["url"] for r in self.listings("x402"))
+        self.assertEqual([u for u in urls if u.endswith("/v1/new")],
+                         [paid % n for n in ("gone", "owned", "silent", "split", "tenants")])
+        self.assertEqual(next(c for c in self.candidates() if c["address"] == paid % "slow")["listing_id"], slow)
+        joined = next(c for c in self.candidates() if c["address"] == paid % "declaring")
+        self.assertEqual((joined["state"], joined["listing_id"]), ("redirected", declared))
+        # What the owner states for its listing is not added to.
+        kept = next(r for r in self.listings("x402") if r["id"] == declared)
+        self.assertEqual((kept["resources_text"], json.loads(kept["resource_samples"])),
+                         ("the owner's words", [{"url": paid % "declaring"}]))
+
+    def test_a_resource_list_read_from_the_site_s_descriptor_is_not_added_to(self):
+        listed, other = "https://described.example/v1/pay", "https://described.example/v1/other"
+        first = self.listed("described-listed", listed, pay_to=self.PAY_TO)
+        stated = [{"url": listed, "description": "from the descriptor"}]
+        with db.writer() as conn:
+            conn.execute("UPDATE services SET resource_samples=?, resource_count=1, resources_text='from the descriptor' "
+                         "WHERE id=?", (json.dumps(stated), first))
+            db.mark_official(conn, "services", first, ("resource_count", "resource_samples", "resources_text"))
+        self.site("described-other", [], root=other)
+        result, _asked, _reviewed = self.review({other: self.paid(other)})
+        self.assertEqual((result["same_site"], result.get("write", 0)), (1, 0))
+        (listing,) = self.listings("x402")
+        self.assertEqual((json.loads(listing["resource_samples"]), listing["resource_count"], listing["resources_text"]),
+                         (stated, 1, "from the descriptor"))
+        self.assertEqual(self.candidate("described")["listing_id"], first)
+
+    def test_on_a_gateway_a_copy_of_a_server_keeps_its_own_listing_a_source_s_row_joins_the_seller_s(self):
+        host = "https://gateway.example"
+        with db.writer() as conn:
+            db.set_meta(conn, "intake_gate", "off")
+        for n in range(3):  # three MCP servers on one origin: a gateway (db.is_gateway_origin)
+            self.propose("mcp", _row("mcp", "server-%d" % n, "%s/mcp/%d" % (host, n)))
+        _gate_on()
+        seller = self.listed("gateway-listed", host + "/v1/pay", pay_to=self.PAY_TO)
+        copy, crawled = host + "/mcp/0/paid", host + "/v1/more"
+        self.site("server-copy", [], root=copy, source="mcp")       # the daily pass's copy of an MCP server
+        self.site("crawled-row", [], root=crawled)                  # another address a source brought
+        result, _asked, reviewed = self.review({copy: self.paid(copy), crawled: self.paid(crawled)})
+        self.assertEqual((result["write"], result["same_site"], reviewed), (1, 1, []))
+        self.assertEqual(sorted(r["url"] for r in self.listings("x402")), [copy, host + "/v1/pay"])
+        joined = next(c for c in self.candidates() if c["address"] == crawled)
+        self.assertEqual((joined["state"], joined["listing_id"]), ("redirected", seller))
+
     def test_what_an_address_says_of_itself_and_what_its_site_shows(self):
         url = "https://shop.example/v1/pay"
         challenge = {"x402Version": 2, "resource": {"url": url, "description": " Pays out. "}, "accepts": [{
@@ -1138,9 +1337,18 @@ class RecordedResourceTests(GateTestCase):
                 "https://a.example/": httpx.Response(200, html="<html><head><TITLE> Money  Reactor </TITLE></head>12:01 on a.example"),
                 "https://b.example/": httpx.Response(200, html="<html><head><title>Money Reactor</title></head>12:02 on b.example"),
                 "https://c.example/": httpx.Response(200, json={"name": "NetIntel", "uptime": 5}),
-                "https://d.example/": httpx.Response(404, json={"endpoints": {"/mint": "POST https://d.example/mint"}}),
-                "https://www.e.example/": httpx.Response(404, json={"endpoints": {"/mint": "POST https://www.e.example/mint"}}),
-                "https://f.example/": httpx.Response(302, headers={"location": "https://brand.example/"})})
+                "https://d.example/": httpx.Response(200, json={"endpoints": {"/mint": "POST https://d.example/mint"}}),
+                "https://www.e.example/": httpx.Response(200, json={"endpoints": {"/mint": "POST https://www.e.example/mint"}}),
+                "https://f.example/": httpx.Response(302, headers={"location": "https://brand.example/"}),
+                "https://g.example/": httpx.Response(404, html="<html><head><title>404: This page could not be found.</title></head>"),
+                "https://h.example/": httpx.Response(402, json=challenge),
+                "https://i.example/": httpx.Response(302, headers={"location": "/login"}),
+                "https://i.example/login": httpx.Response(200, html="<html><head><title>Sign in to Reactor</title></head>"),
+                "https://j.example/": httpx.Response(301, headers={"location": "https://www.j.example/"}),
+                "https://www.j.example/": httpx.Response(200, json={"name": "J Data"}),
+                "https://k.example/": httpx.Response(307, headers={"location": "/app"}),
+                "https://k.example/app": httpx.Response(404, json={"error": "not found"}),
+                "https://l.example/": httpx.Response(302, headers={"location": "https://l.example/"})})
             # The title, the name, where it leads, else the page itself: not the parts that change by the minute,
             # and not the host's own name.
             self.assertEqual(intake_gate._front("https://a.example/v1/pay"), "200 title money reactor")
@@ -1150,6 +1358,14 @@ class RecordedResourceTests(GateTestCase):
             self.assertIn("{host}/mint", intake_gate._front("https://d.example/x"))
             self.assertEqual(intake_gate._front("https://f.example/x"), "302 to https://brand.example/")
             self.assertIsNone(intake_gate._front("https://unread.example/x"))
+            # An error page shows no site: every host that serves only an API answers its root alike.
+            self.assertIsNone(intake_gate._front("https://g.example/x"))
+            self.assertIsNone(intake_gate._front("https://h.example/x"))
+            # Nor does "to /login" or "to the www host", which any site may answer: the page it leads to is read.
+            self.assertEqual(intake_gate._front("https://i.example/x"), "200 title sign in to reactor")
+            self.assertEqual(intake_gate._front("https://j.example/x"), "200 name j data")
+            self.assertIsNone(intake_gate._front("https://k.example/x"))
+            self.assertEqual(intake_gate._front("https://l.example/x"), "302 to https://{host}/")  # to itself: not asked again
 
     def test_a_site_that_was_taken_down_is_not_written_again(self):
         paid = "https://back.example/v1/pay"

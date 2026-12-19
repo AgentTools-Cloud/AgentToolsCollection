@@ -52,7 +52,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from . import agent_review as ar
 from . import crawlers, db, ingestion, notices, popularity, public_http, source_lifecycle
@@ -377,6 +377,109 @@ def _place(cand, row, rec, confirmed):
     return True
 
 
+# ---------------------------------------------------------------- one site, one listing
+
+SAME_SITE = "同一个站点上同一个卖家已有条目 #%d（%s），收款地址相同；这个地址记在那条条目上，不另收一条"
+
+
+def site_listing(cand, place):
+    """The listing a verified x402 proposal belongs to: the same seller's, on the proposal's own site
+    (2026-12-20). None when the site has none, and the proposal is listed as before.
+
+    A site is one listing and its paid addresses are that listing's resources. A person's submission of
+    another address joins the site's listing (jobs.approve, 12-18) and so does a paid address the daily pass
+    finds (reverify_x402._same_origin_seller). A proposal a source brought was written as a listing of its
+    own: another source registering another address of a listed site made a second listing of it (in the week
+    to 12-19, 8 to 62 a day; on 12-20, 1,029 sites held 2,304 listings and were folded by hand, for the third
+    time). The seller is told as there: the same origin and the payee the verifier read just now
+    (db.find_same_origin_service).
+
+    Listed on its own, as before: an address paid to another payee, or on a site whose listing names none; an
+    address on a host that several operators share or may share (reviewed as shared, or found to hold many
+    paths and not reviewed yet); a copy of an MCP server or an A2A agent on a gateway, which keeps one x402
+    listing for each server it hosts; an address an owner-verified listing does not declare among its
+    resources (its owner decides what it lists); an address of a site whose listing the health check reads as
+    down (the listing's own address stopped answering: a working address is not put behind it)."""
+    paid = place["paid"]
+    with closing(db.connect(read_only=True)) as conn:
+        if db.is_shared_host(conn, (urlsplit(paid).hostname or "").lower()):
+            return None
+        if cand.get("source") in ("mcp", "a2a") and db.is_gateway_origin(conn, db._endpoint_authority(paid)):
+            return None
+        for payee in _payees(place.get("payment")):
+            found = db.find_same_origin_service(conn, paid, payee)
+            if found is None:
+                continue
+            if found.get("health") == "down" or (found.get("owner_verified") and paid not in _declared(found)):
+                return None
+            return found
+    return None
+
+
+def _samples(listing):
+    samples = listing["resource_samples"]
+    if isinstance(samples, str):
+        try:
+            samples = json.loads(samples)
+        except ValueError:
+            samples = None
+    return [sample for sample in samples or [] if isinstance(sample, dict)]
+
+
+def _declared(listing):
+    """The addresses a listing names as its resources."""
+    return {db._exact_endpoint(sample.get("url") or "") for sample in _samples(listing)}
+
+
+def join_candidate(cand_id, listing_id, verdict, reason, review=None, usage=None, address=None):
+    """A verified address of a site whose seller is listed: no second listing is written. The candidate points
+    at that listing ("redirected": a source naming the address again vouches for the listing), its sources are
+    recorded there and the listing is confirmed (its seller asked for an x402 payment just now).
+
+    The address becomes one of the listing's resources and what the proposal says of it stays in the listing's
+    search text, as when listings of one site are folded (fold_origin). Not where the list is someone else's
+    to state: an owner-verified listing, and one whose list the daily pass read from the site's own descriptor
+    (the next pass reads it again).
+
+    Returns False, with nothing changed, when the listing is gone by now (taken off or folded into another
+    since it was looked up): the candidate stays pending and the next run places it anew."""
+    usage = usage or {}
+
+    def op():
+        with db.writer() as conn:
+            cand = dict(conn.execute("SELECT * FROM intake_candidates WHERE id=?", (cand_id,)).fetchone())
+            listing = conn.execute("SELECT * FROM services WHERE id=?", (listing_id,)).fetchone()
+            if listing is None:
+                return False
+            db.set_change_source(conn, ACTOR)
+            for src in json.loads(cand["sources_json"] or "[]"):
+                if isinstance(src, list) and src and src[0]:
+                    db._record_source(conn, "x402", int(listing_id), tuple((src + [None, None])[:3]))
+            values = {"x402_ok": 1}
+            try:
+                official = set(json.loads(listing["official_fields"] or "[]"))
+            except ValueError:
+                official = set()
+            paid = address or cand["address"]
+            if not listing["owner_verified"] and "resource_samples" not in official:
+                row = json.loads(cand["row_json"])
+                values["resources_text"] = db.resources_text(
+                    (listing["resources_text"] or "").splitlines()
+                    + [{"url": paid, "description": " ".join(
+                        x for x in (row.get("name"), row.get("description")) if x)}])
+                # Without a list of its own the listing's address is its one resource; this is the next.
+                samples = _samples(listing) or [{"url": listing["url"], "kind": "x402-resource"}]
+                if paid not in {db._exact_endpoint(sample.get("url") or "") for sample in samples}:
+                    samples.append({"url": paid, "kind": "x402-resource"})
+                    values["resource_samples"] = json.dumps(samples, ensure_ascii=False)
+                    values["resource_count"] = max(int(listing["resource_count"] or 0), len(samples))
+            conn.execute("UPDATE services SET %s WHERE id=?" % ", ".join(k + "=?" for k in values),
+                         [*values.values(), int(listing_id)])
+            _mark(conn, cand_id, "redirected", verdict, reason, review, usage, int(listing_id))
+            return True
+    return db.with_retry(op)
+
+
 # ---------------------------------------------------------------- one business, one listing
 
 TWINS_MAX = 3  # how many listings that could be the same business are asked for their words
@@ -386,6 +489,46 @@ SAME_BUSINESS = ("不重复收录：同一个业务已按 #%d 收录（%s）。�
                  "在 402 里对自己的说明相同，站点首页也相同")
 _FRONT_TEXT = 2000  # how much of a front page without a title or a name is compared
 _PLACING = threading.Lock()
+# What a payment requirement says about the payment itself. A description of nothing else ("Protected resource",
+# "Payment required", "You must pay", "Payment of 0.01 USDC on Base to 0x...") names nothing that is sold.
+_STOCK = frozenset("""a an and access api base by call calls content cost endpoint ethereum fee for in is mainnet
+micropayment must network of on one or paid pay payment payments pays per premium price protected request requests
+required requires resource resources service solana the this to usd usdc via with x402 you your""".split())
+
+
+def _names_nothing(words):
+    """Whether a 402's description says only that payment is asked: stock words, amounts, addresses."""
+    return not [word for word in re.findall(r"\w+", words.lower())
+                if word not in _STOCK and not word.isdigit() and not re.fullmatch(r"0x[0-9a-f]{6,}", word)]
+
+
+def _offer(payment):
+    """What a payment requirement asks: (the networks it takes payment on, the amount in USDC)."""
+    if isinstance(payment, str):
+        try:
+            payment = json.loads(payment)
+        except ValueError:
+            payment = None
+    if not isinstance(payment, dict):
+        return frozenset(), None
+    accepts = payment.get("accepts")
+    networks = set()
+    for entry in [payment] + [a for a in (accepts if isinstance(accepts, list) else []) if isinstance(a, dict)]:
+        listed = entry.get("networks")
+        for network in [entry.get("network"), entry.get("chain")] + (listed if isinstance(listed, list) else []):
+            family = crawlers._mainnet_family(db.network_id(network)) if network else None
+            if family:
+                networks.add(family)
+    amount = payment.get("max_amount_usdc")
+    return frozenset(networks), round(float(amount), 6) if isinstance(amount, (int, float)) else None
+
+
+def _another_offer(mine, theirs):
+    """Whether two payment requirements are seen to differ: both name networks and not the same ones, or both
+    name an amount and not the same one. What either leaves out is not compared."""
+    (my_networks, my_amount), (their_networks, their_amount) = _offer(mine), _offer(theirs)
+    return bool(my_networks and their_networks and my_networks != their_networks) or (
+        my_amount is not None and their_amount is not None and my_amount != their_amount)
 
 
 def _payees(payment):
@@ -464,16 +607,26 @@ def _said(url):
 
 def _front(url):
     """What the site of `url` shows on its free front page, to tell two sites apart: the status, then the page
-    title; for a JSON page its name; for a redirect where it leads; else the start of the page. Case and
-    spacing aside, the site's own host name left out (a canonical link, an example call). None when the page
-    cannot be read."""
+    title; for a JSON page its name; for a redirect to another site where it leads; else the start of the
+    page. Case and spacing aside, the site's own host name left out (a canonical link, an example call).
+
+    None when the page cannot be read, and where what the root answers is the same on unrelated sites
+    (12-20): an error, since hosts that serve only an API answer "404 not found" alike whatever each sells;
+    a redirect that stays on the site (to /login, to /docs, to the www host) is followed once, and the page
+    it leads to is the front page."""
     parts = urlsplit(url)
     origin = "%s://%s" % (parts.scheme, parts.netloc)
     try:
         with public_http.client(timeout=crawlers._VERIFY_TIMEOUT, follow_redirects=False,
                                 headers={"User-Agent": crawlers.UA, "Accept": "application/json"}) as client:
             response = crawlers._bounded_stream_request(client, "GET", origin + "/")
+            if 300 <= response.status_code < 400:
+                landed = urljoin(origin + "/", str(response.headers.get("location") or ""))
+                if _site(landed) == _site(url) and landed.rstrip("/") != origin:
+                    response = crawlers._bounded_stream_request(client, "GET", landed)
         status, text = response.status_code, response.content.decode("utf-8", "replace")
+        if status >= 400:
+            return None
         if 300 <= status < 400:
             shown = "to " + str(response.headers.get("location") or "")
         else:
@@ -515,14 +668,18 @@ def same_business(address, twins):
     address says the same words about itself while asking for payment, and the two sites show the same front
     page (_front). Words alone are not enough: a listing stands for its site, and three sites of one seller,
     a lookup, a document tool and an extractor, sell the same prepaid credits at the same path in the same
-    words. Where either cannot be seen (no description in the 402, a twin that asks for no payment now, a
-    front page that cannot be read) nothing shows it is the same business, and it is listed.
+    words. Where either cannot be seen (no description in the 402, or one that says only that payment is
+    asked; a twin that asks for no payment now; a front page that cannot be read or is an error page) nothing
+    shows it is the same business, and it is listed. 12-20: two search services of one seller, 0.01 and 0.003
+    USDC a call, both say "Protected resource" at /batch; a test deployment and the service it tests both
+    answer their root with the framework's 404 page.
 
     Returns {"same": listing id or None, "url", "how", "compared": [[listing id, what was seen], ...]}."""
     out = {"same": None, "compared": []}
     mine = _words(_said(address))
-    if not mine:
-        out["compared"].append([None, "this address states no description in its 402"])
+    if not mine or _names_nothing(mine):
+        out["compared"].append([None, "this address states no description in its 402" if not mine else
+                                "this address's 402 says only that payment is asked"])
         return out
     front = None
     # Asked first: those whose words, as the daily pass last read them, are these words.
@@ -549,10 +706,22 @@ def same_business(address, twins):
 
 def business_hold(cand, place):
     """same_business() for a proposal about to be written at place["paid"]; None when no listing on another
-    host is by the same seller at the same path."""
+    host is by the same seller at the same path.
+
+    A twin that asks another price, or takes payment on other networks, is another offer and is not compared
+    (12-20: one chat service on two hosts, one of them taking payment on Solana only; one tool at 0.001 and
+    at 0.003 USDC). The proposal's terms are the ones the verifier read just now, the twin's the ones the
+    daily pass stored with its listing."""
     with closing(db.connect(read_only=True)) as conn:
         twins = _twins(conn, place["paid"], place.get("payment"), _site(cand["address"]))
-    return same_business(place["paid"], twins) if twins else None
+        other = [twin for twin in twins if _another_offer(place.get("payment"), conn.execute(
+            "SELECT payment FROM services WHERE id=?", (twin[0],)).fetchone()[0])]
+    if not twins:
+        return None
+    alike = [twin for twin in twins if twin not in other]
+    held = same_business(place["paid"], alike) if alike else {"same": None, "compared": []}
+    held["compared"] += [[twin[0], "another price or another payment network"] for twin in other]
+    return held
 
 
 # ---------------------------------------------------------------- model steps
@@ -911,13 +1080,17 @@ def run(limit=300, workers=4):
             count("errors")
             return None
 
-    def apply(cand, decision, verdict_obj, review, usage, address=None, payment=None):
+    def apply(cand, decision, verdict_obj, review, usage, address=None, payment=None, listing=None):
         verdict = (verdict_obj or {}).get("verdict")
         reason = (verdict_obj or {}).get("reason")
         if not _still_pending(cand["id"]):
             return
         try:
-            if decision == "write":
+            if decision == "join":
+                if not join_candidate(cand["id"], listing, verdict, reason, review, usage, address=address):
+                    count("errors")  # the listing went away meanwhile: asked again next run
+                    return
+            elif decision == "write":
                 listing_id = write_candidate(cand["id"], address=address, verdict=verdict, reason=reason,
                                              review=review, usage=usage, model=model if usage else None,
                                              payment=payment)
@@ -945,10 +1118,18 @@ def run(limit=300, workers=4):
             seen = {"RECORDED": recorded} if recorded else {}
             with _PLACING:  # one x402 listing at a time: the next proposal is compared with what this one wrote
                 try:
-                    held = business_hold(cand, place)
+                    site = site_listing(cand, place)
+                    held = None if site else business_hold(cand, place)
                 except Exception as exc:  # noqa: BLE001 - retried next run
                     log.warning("intake business check failed for #%s: %s", cand["id"], type(exc).__name__)
                     count("errors")
+                    return
+                if site:  # another address of a site whose seller is listed: recorded there, not listed twice
+                    count("same_site")
+                    seen["SITE"] = {"listing": int(site["id"]), "listed_at": site["url"], "address": place["paid"],
+                                    "payment": _terms(place["payment"])}
+                    apply(cand, "join", {"verdict": cand["kind"], "reason": SAME_SITE % (int(site["id"]), site["url"])},
+                          {"evidence": dict(payload, **seen)}, {}, address=place["paid"], listing=int(site["id"]))
                     return
                 if held:
                     seen["BUSINESS"] = dict(held, address=place["paid"], payment=_terms(place["payment"]))
@@ -1109,14 +1290,19 @@ def _publish_day():
         waiting = conn.execute("SELECT COUNT(*) FROM intake_candidates WHERE state='pending'").fetchone()[0]
         manual = conn.execute("SELECT COUNT(*) FROM intake_candidates WHERE state='manual'").fetchone()[0]
         tin, tout = _day_tokens(conn, day_start)
-    written = states["approved"] + states["redirected"]
+        # Another address of a listed site is recorded on that listing ("redirected" too): not a listing written.
+        joined = conn.execute("SELECT COUNT(*) FROM intake_candidates WHERE reviewed_at>=? AND state='redirected' "
+                              "AND reason LIKE ?", (day_start, SAME_SITE.split("%d")[0] + "%")).fetchone()[0]
+    written = states["approved"] + states["redirected"] - joined
     notices.store("intake_review", "info", "收录前审查（模型）",
                   f"今天审了 {sum(states.values())} 条：写库 {written}，"
+                  + (f"并入同站已有条目 {joined}，" if joined else "") +
                   f"不收录 {states['rejected']}（记在队列里，再报跳过），连不上暂不写 {states['unreachable']}，"
                   f"判不准进 Notice {states['manual']}，出错 {states['error']}。"
                   f"现待审 {waiting}，待人工 {manual}。今天模型 token：输入 {tin}，输出 {tout}。",
                   event_key=notices.routine_day_key("intake_review"),
-                  data={"written": written, "rejected": states["rejected"], "unreachable": states["unreachable"],
+                  data={"written": written, "joined": int(joined), "rejected": states["rejected"],
+                        "unreachable": states["unreachable"],
                         "manual": states["manual"], "errors": states["error"], "waiting": waiting,
                         "tokens_in": int(tin), "tokens_out": int(tout)})
 
