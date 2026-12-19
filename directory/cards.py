@@ -216,6 +216,19 @@ def seller_form(row: dict[str, Any], url: str) -> dict[str, Any] | None:
     return found
 
 
+def _own_price(row: dict[str, Any], url: str) -> float | None:
+    """The price the listing's resource list gives for `url` itself; None when it gives none."""
+    info = row.get('call_info') if isinstance(row.get('call_info'), dict) else {}
+    samples = row.get('resource_samples') or info.get('resource_samples') or []
+    for sample in samples if isinstance(samples, list) else []:
+        if not isinstance(sample, dict) or _address(str(sample.get('url') or '')) != _address(url):
+            continue
+        price = sample.get('price_usd')
+        if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
+            return price
+    return None
+
+
 def _route_example(row: dict[str, Any], route: dict[str, Any], price_hint: str) -> tuple:
     """Example, command, shown declaration and comment for a paid route the seller lists."""
     declared = route['declared']
@@ -333,9 +346,16 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
         price_min = row.get("price_min")
         payment = row.get("payment") if isinstance(row.get("payment"), dict) else {}
         currency = row.get("currency") or payment.get("currency")
+        # The call shown is the listing address. Where the origin sells at several prices its
+        # cheapest may be another resource's (Hidden Price, 2026-12-19: "about 0.008" on a route
+        # that quotes 0.009), so the address's own price is named when the listing knows it.
+        about = price_min
+        if price_min is not None and price_min != row.get("price_max"):
+            own = _own_price(row, url)
+            about = price_min if own is None else own
         price_hint = (
-            (f"(about {price_min} {currency}/call)" if currency
-             else f"(about ${price_min}/call)") if price_min is not None
+            (f"(about {about} {currency}/call)" if currency
+             else f"(about ${about}/call)") if about is not None
             else "(price advertised in the 402 response)"
         )
         header = x402_payment_header(row)

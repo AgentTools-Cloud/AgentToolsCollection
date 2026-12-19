@@ -116,6 +116,40 @@ def _describing_site(own=OWN, catalogue=CATALOGUE):
     return handle
 
 
+# A seller whose descriptor lists bare addresses, without methods (Hidden Price, 2026-12-19). /report
+# takes GET; /plan takes only POST and says so in its 405; /strict checks its input before it quotes;
+# /gone answers nothing; /put-only allows another method.
+BARE_PRICES = {"/report": "9000", "/plan": "3000000"}
+BARE_WORDS = {"/report": "One filing report.", "/plan": "Plans orders across suppliers."}
+
+
+def _bare_site(paths=("/report", "/plan", "/strict", "/gone", "/put-only"), seen=None, entries=None):
+    descriptor = {"version": 1, "resources": entries if entries is not None else [ORIGIN + p for p in paths]}
+
+    def quote(path):
+        return httpx.Response(402, json={
+            "x402Version": 2, "resource": {"url": ORIGIN + path, "description": BARE_WORDS[path]},
+            "accepts": [{"scheme": "exact", "network": "eip155:8453", "amount": BARE_PRICES[path],
+                         "asset": ASSET, "payTo": PAY_TO, "maxTimeoutSeconds": 60}]})
+
+    def handle(request):
+        path, method = request.url.path, request.method
+        if seen is not None:
+            seen.append((method, path, request.content))
+        if path in ("/.well-known/x402", "/.well-known/x402.json"):
+            return httpx.Response(200, json=descriptor) if path.endswith("x402") else httpx.Response(404)
+        if path == "/report":
+            return quote(path) if method == "GET" else httpx.Response(405, headers={"Allow": "GET"})
+        if path == "/plan":
+            return quote(path) if method == "POST" else httpx.Response(405, headers={"Allow": "POST, HEAD"})
+        if path == "/strict":
+            return httpx.Response(400, json={"error": "lines is required"}) if method == "POST" else httpx.Response(404)
+        if path == "/put-only":
+            return httpx.Response(405, headers={"Allow": "PUT"})
+        return httpx.Response(404)
+    return handle
+
+
 class VerifyLiveQuotesTests(unittest.TestCase):
     def test_every_advertised_post_is_quoted(self):
         seen = []
@@ -160,6 +194,39 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         out = _verify(site(True, seen))  # the GETs quote: nothing more is asked, as before
         self.assertEqual((out["status"], out["verified_url"]), ("verified", ORIGIN + "/tool/0"))
         self.assertEqual(asked(seen), ["GET"] * crawlers.LIVE_QUOTE_MAX)
+
+    def test_a_bare_address_that_refuses_get_is_asked_once_by_post(self):
+        def read(handler):
+            with _online(handler):
+                return crawlers.verify_x402(ORIGIN + "/report")
+
+        seen = []
+        out = read(_bare_site(seen=seen))
+        self.assertEqual((out["status"], out["verified_url"]), ("verified", ORIGIN + "/report"))
+        self.assertEqual([(q["url"], q["method"], q["amount_usdc"]) for q in out["live_quotes"]],
+                         [(ORIGIN + "/report", "GET", 0.009), (ORIGIN + "/plan", "POST", 3.0)])
+        self.assertEqual(out["live_quotes"][1]["description"], BARE_WORDS["/plan"])
+        self.assertEqual([a["amount"] for a in out["live_quotes"][1]["accepts"]], ["3000000"])
+        # One empty POST each for the addresses that refused GET with 404/405; none where GET quoted,
+        # none where the 405 allows only another method.
+        self.assertEqual(sorted((p, b) for m, p, b in seen if m == "POST"),
+                         [("/gone", b"{}"), ("/plan", b"{}"), ("/strict", b"{}")])
+        # /strict exists and wants input first: its price is not known, so the span may only widen.
+        self.assertFalse(out["live_quotes_complete"])
+        self.assertIn(f"advertised resource {ORIGIN}/strict answers an unpaid POST with 400: "
+                      f"it checks its input before asking for payment", out["evidence"])
+        # Without it every advertised resource that answers was quoted: /gone and /put-only change nothing.
+        out = read(_bare_site(paths=("/report", "/plan", "/gone", "/put-only")))
+        self.assertTrue(out["live_quotes_complete"])
+        self.assertEqual(sorted(q["amount_usdc"] for q in out["live_quotes"]), [0.009, 3.0])
+
+    def test_a_bare_address_also_listed_with_its_method_is_not_asked_twice(self):
+        seen = []
+        entries = [ORIGIN + "/plan", {"url": ORIGIN + "/plan", "method": "POST"}]
+        with _online(_bare_site(seen=seen, entries=entries)):
+            out = crawlers.verify_x402(ORIGIN + "/plan")
+        self.assertEqual([(q["url"], q["method"]) for q in out["live_quotes"]], [(ORIGIN + "/plan", "POST")])
+        self.assertEqual(len([1 for m, p, _ in seen if (m, p) == ("POST", "/plan")]), 1)
 
     def test_a_route_template_is_the_verified_address_only_when_nothing_else_quotes(self):
         template, plain = "/score/{address}", "/trending"
@@ -305,6 +372,33 @@ class OwnWordsTests(unittest.TestCase):
                 catalogue)
 
 
+    def test_a_bare_address_quoted_by_post_shows_its_method_its_words_and_its_price(self):
+        priced = {"scheme": "exact", "network": "eip155:8453", "amount": "7000", "asset": ASSET, "payTo": PAY_TO}
+        entries = [ORIGIN + "/report", ORIGIN + "/plan", ORIGIN + "/gone",
+                   {"url": ORIGIN + "/report?depth=full", "accepts": [priced]}]
+        with _online(_bare_site(entries=entries)):
+            verdict = crawlers.verify_x402(ORIGIN + "/report")
+            res = crawlers.fetch_wellknown_resources(ORIGIN + "/report", live_quotes=verdict["live_quotes"])
+            unread = crawlers.fetch_wellknown_resources(ORIGIN + "/report")
+        report, plan, gone, full = res["resource_samples"]
+        self.assertEqual((plan["method"], plan["description"], plan["description_source"]),
+                         ("POST", BARE_WORDS["/plan"], "402"))
+        self.assertEqual(([a["amount"] for a in plan["accepts"]], plan["accepts_source"]), (["3000000"], "402"))
+        # GET was the guess and it quoted: no method is claimed for it, its terms are its 402's.
+        self.assertNotIn("method", report)
+        self.assertEqual(([a["amount"] for a in report["accepts"]], report["accepts_source"]), (["9000"], "402"))
+        # Nothing quoted: nothing is added. Terms the descriptor states itself stay as they are.
+        self.assertEqual(gone, {"url": ORIGIN + "/gone", "kind": "x402-resource"})
+        self.assertEqual((full["accepts"], full.get("accepts_source")), ([priced], None))
+        # Without quotes at hand (a fold, an owner's descriptor) the list is the descriptor alone, as before.
+        self.assertEqual(unread["resource_samples"][:3],
+                         [{"url": ORIGIN + path, "kind": "x402-resource"} for path in ("/report", "/plan", "/gone")])
+        from directory.db import _apply_resource_prices
+        listing = {"resource_samples": res["resource_samples"], "price_min": 0.009, "price_max": 0.009}
+        _apply_resource_prices(listing)
+        self.assertEqual([s.get("price_usd") for s in listing["resource_samples"]], [0.009, 3.0, None, 0.007])
+
+
 class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
     COPY = {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/a2a",
             "source": "x402scan", "source_id": "o1", "resource_count": 2, "resources_text": "gone | an old copy",
@@ -343,6 +437,21 @@ class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
         self.assertEqual((after["resource_samples"], after["resources_text"]),
                          (row["resource_samples"], row["resources_text"]))
 
+
+    def test_the_span_and_the_list_include_a_bare_address_that_only_takes_post(self):
+        from directory import reverify_x402
+        with db.writer() as c:
+            db.upsert_service(c, {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/report",
+                                  "source": "x402scan", "source_id": "o1", "price_min": 0.009, "price_max": 0.009,
+                                  "payment": {"pay_to": PAY_TO, "max_amount_usdc": 0.009}})
+            c.execute("UPDATE services SET health='ok' WHERE slug='seller-scan'")
+        with _online(_bare_site(paths=("/report", "/plan", "/gone"))):
+            reverify_x402.reverify(targets=("services",), workers=1)
+        row = self._row()
+        self.assertEqual((row["price_min"], row["price_max"]), (0.009, 3.0))
+        self.assertEqual([(s["url"], s.get("method"), s.get("description")) for s in json.loads(row["resource_samples"])],
+                         [(ORIGIN + "/report", None, BARE_WORDS["/report"]), (ORIGIN + "/plan", "POST", BARE_WORDS["/plan"]),
+                          (ORIGIN + "/gone", None, None)])
 
     def test_a_listing_read_when_yesterday_s_pass_ended_is_read_again_today(self):
         from directory import reverify_x402

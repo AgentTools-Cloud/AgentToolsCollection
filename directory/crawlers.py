@@ -2688,6 +2688,31 @@ def _quoted_descriptions(live_quotes) -> dict[tuple[str, str], str]:
     return {key: text for key, text in said.items() if len(where[_plain_words(text)]) == 1}
 
 
+def _quoted_terms(live_quotes) -> dict[tuple[str, str], list]:
+    """The payment terms each resource's own 402 asked for: (exact URL, method) -> accepts.
+
+    From verify_x402's live_quotes; every resource that quoted has an entry, an
+    empty list when its terms were not kept.
+    """
+    terms: dict[tuple[str, str], list] = {}
+    for quote in live_quotes or []:
+        if not isinstance(quote, dict):
+            continue
+        key = (_bazaar_mod.key(quote.get("url")), str(quote.get("method") or "GET").upper())
+        if key[0] and key not in terms:
+            accepts = quote.get("accepts")
+            terms[key] = [a for a in accepts if isinstance(a, dict)] if isinstance(accepts, list) else []
+    return terms
+
+
+def _may_take_post(response) -> bool:
+    """False only when a 405 names the methods it allows and POST is not one of them."""
+    if response.status_code != 405:
+        return True
+    allowed = [m.strip().upper() for m in str(response.headers.get("allow") or "").split(",") if m.strip()]
+    return not allowed or "POST" in allowed
+
+
 def _own_words(descriptor_text, quoted_text):
     """The description to show for a paid resource, and whether it is the 402's.
 
@@ -2716,7 +2741,10 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
 
     `live_quotes` (verify_x402) carries what the resources' own 402s say today;
     a resource quoted there is described in those words (see _own_words) and
-    its sample says so with "description_source": "402".
+    its sample says so with "description_source": "402". A resource whose
+    descriptor entry gives no payment terms shows the ones its 402 asked for
+    ("accepts_source": "402"), and an entry that names no method shows POST
+    when only its POST quoted.
 
     Returns {"well_known_url", "resource_count", "resource_samples"}.
     """
@@ -2761,6 +2789,7 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
     advertised = _advertised_entries(doc)
     advertised_total = 0
     said = _quoted_descriptions(live_quotes)
+    quoted = _quoted_terms(live_quotes)
     for res in advertised:
         if isinstance(res, str):
             res_url, method, accepts, desc = res.strip(), None, None, None
@@ -2800,8 +2829,12 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
             continue
         seen_urls[res_url] = len(samples) if len(samples) < 50 else None
         advertised_total += 1
-        desc, from_402 = _own_words(desc, said.get(
-            (_bazaar_mod.key(res_url), str(method or "GET").upper())) if said else None)
+        res_key = _bazaar_mod.key(res_url)
+        if not method and (res_key, "GET") not in quoted and (res_key, "POST") in quoted:
+            # The entry names no method: GET was asked first, a guess, and only the POST quoted.
+            method = "POST"
+        asked = (res_key, str(method or "GET").upper())
+        desc, from_402 = _own_words(desc, said.get(asked) if said else None)
         text_entries.append({"url": res_url, "description": desc})
         # Cap what we store, not what we count.
         if len(samples) >= 50:
@@ -2815,6 +2848,9 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
             sample["description_source"] = "402"
         if accepts:
             sample["accepts"] = accepts[:5]
+        elif quoted.get(asked):
+            sample["accepts"] = quoted[asked][:5]
+            sample["accepts_source"] = "402"
         samples.append(sample)
 
     if not samples:
@@ -3016,6 +3052,28 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     net_error = True
                     quotes_complete = False
                     continue
+                if (res_method == "GET" and status in (404, 405, 501)
+                        and (res_url, res_method, probe_body) not in method_named_targets
+                        and _may_take_post(r)
+                        and not any(t[0] == res_url and t[1] == "POST" for t in advertised_targets)):
+                    # The entry named no method, so GET was a guess. A paid resource that takes
+                    # only POST answers it like this (Hidden Price, 2026-12-19: five of its ten
+                    # bare addresses said "405, Allow: POST, HEAD"; their prices, 0.004 to 3
+                    # USDC, were missing from a span shown as 0.008 to 0.1). It gets the one
+                    # unpaid empty POST the registered address gets below. The answer counts
+                    # when it is a quote or an input error; otherwise the GET answer stands.
+                    try:
+                        again = _live_quote(c, "POST", res_url, origin,
+                                            {} if probe_body is None else probe_body)
+                    except public_http.UnsafeURL as exc:
+                        return unsafe(exc)
+                    except Exception:
+                        net_error = True
+                        quotes_complete = False
+                        continue
+                    if (again[0] == 402 and again[2] is not None) or _input_error(again[1]):
+                        status, r, challenge, facts = again
+                        res_method, undeclared = "POST", probe_body is None
                 if undeclared and (status != 402 or challenge is None):
                     quotes_complete = False
                 if res_method == "POST" and _input_error(r):
@@ -3037,6 +3095,10 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     quote["description"] = facts["description"]
                 if facts.get("bazaar"):
                     declared[_bazaar_mod.key(res_url)] = facts["bazaar"]
+                # Its payment terms as asked for: a descriptor of bare addresses carries none,
+                # and the listing page prices each resource from its own terms.
+                if isinstance(challenge.get("accepts"), list) and challenge["accepts"]:
+                    quote["accepts"] = challenge["accepts"][:5]
                 live_quotes.append(quote)
                 is_template = is_url_template(res_url)
                 if probed_402 and not (template_pick and not is_template):

@@ -284,6 +284,16 @@ class CallExampleEvidenceTests(unittest.TestCase):
         row["resource_samples"][0]["price_usd"] = 0.02
         self.assertIn("(about $0.02/call)", cards.build_call_template(row)["http_x402"]["curl_probe"])
 
+    def test_the_listing_address_is_priced_by_itself_when_the_origin_sells_at_several_prices(self):
+        row = _discovery_listing(http_status=402, price_min=0.004, price_max=3.0, declared=None, resource_samples=[
+            {"url": "https://agent.example.test/plan", "method": "POST", "price_usd": 0.004},
+            {"url": LISTING.rstrip("/"), "price_usd": 0.009}])
+        probe = lambda: cards.build_call_template(row)["http_x402"]["curl_probe"]  # noqa: E731
+        self.assertIn(shlex.quote(LISTING) + "  # expect HTTP 402 Payment Required (about 0.009 USDC/call)", probe())
+        # The list gives the address no price of its own: the cheapest of the origin is named, as before.
+        del row["resource_samples"][1]["price_usd"]
+        self.assertIn("(about 0.004 USDC/call)", probe())
+
     def test_address_without_a_usable_route_says_what_the_check_saw(self):
         for samples in ([], [{"url": ROUTE}], [{"url": "https://other.example.test/pay", "method": "POST"}]):
             with self.subTest(samples=samples):
