@@ -28,6 +28,10 @@ where every proposed address keeps one row and its outcome. This job decides the
   source recorded on that site are asked as well, and when one verifies the listing is written at that
   address, no model call (recorded_resource). Sources that name single resources are kept one row per site,
   registered at the site root; a free root without a descriptor was refused although the site sells.
+- a verified x402 proposal is listed once per business (2026-12-19; the owner's rule the same day: different
+  businesses are listed separately). It is refused, without a model call, only when a listing on another host
+  is seen to be the same business: the same seller, the same path, the same words about itself in its 402
+  and the same front page of the site (same_business). Anything less is another business and is written.
 
 What a run writes gets its first health probe when the run ends (probe_written, 2026-12-17). The day's
 token figure in Notice is what the day's runs spent (2026-12-18), not what the rows reviewed that day
@@ -185,11 +189,8 @@ def collect(cand):
         else:
             rec = ar.COLLECT[kind](row)
             confirmed = ar.CONFIRMED[kind](rec)
-            if kind == "x402" and not confirmed:
-                recorded = recorded_resource(cand, row, rec)
-                if recorded:
-                    rec["recorded"] = recorded
-                    confirmed = bool(recorded["address"])
+            if kind == "x402":
+                confirmed = _place(cand, row, rec, confirmed)
     return row, rec, bool(confirmed)
 
 
@@ -208,6 +209,7 @@ def evidence(cand, row, rec):
 
 RECORDED_MAX = 3  # how many of the resources a source recorded are asked for one candidate
 RECORDED_WRITE = "登记的地址没有确认是 x402；来源记录的付费资源回了合规的 402，按这个地址收录：%s"
+DESCRIPTOR_WRITE = "登记的地址自己不通（GET 回 %s）；站点描述文件里的付费资源回了合规的 402，按这个地址收录：%s"
 _NOT_REACHED = ("host did not resolve", "no x402 evidence; network errors during probe")
 
 
@@ -261,43 +263,6 @@ def _listed_on(conn, site):
     return False
 
 
-def _same_product(conn, address, payment, site):
-    """A listing on another host that is the same product as `address`, which is then not listed again
-    (2026-12-19). Either it is paid to the same address at the same path: six regional hosts of one service,
-    a vanity domain beside the host the listing uses, a redeployed app. Or it has the same path under the same
-    registrable domain: one Cloudflare account held 45 hosts named world-clock-*, each answering /now and each
-    paid to an address of its own. Returns that listing's id."""
-    path = urlsplit(address).path.rstrip("/")
-    if not path:
-        return None
-
-    def twin(rows, same):
-        for listing_id, url, stored in rows:
-            if _site(url) != site and urlsplit(url or "").path.rstrip("/") == path and same(url, stored):
-                return int(listing_id)
-        return None
-
-    pay_to = str((payment or {}).get("pay_to") or "").strip()
-    if pay_to:
-        fold = (lambda v: v.lower()) if pay_to.startswith("0x") else (lambda v: v)
-
-        def paid_alike(url, stored):
-            try:
-                return fold(str((json.loads(stored) or {}).get("pay_to") or "")) == fold(pay_to)
-            except (ValueError, AttributeError):
-                return False
-
-        found = twin(conn.execute("SELECT id, url, payment FROM services WHERE payment LIKE ?",
-                                  ("%" + pay_to + "%",)), paid_alike)
-        if found:
-            return found
-    owner = popularity.site(address)
-    if not owner:
-        return None
-    return twin(conn.execute("SELECT id, url, payment FROM services WHERE url LIKE ?", ("%" + owner + "%",)),
-                lambda url, stored: popularity.site(url) == owner)
-
-
 def recorded_resource(cand, row, rec):
     """An x402 site whose registered address did not verify, asked at the paid resources its source recorded.
 
@@ -312,9 +277,8 @@ def recorded_resource(cand, row, rec):
     listed entry, a submission (its own approval lists it and writes to the submitter), a host the first probe
     did not reach, a site that already has an x402 listing.
 
-    Returns None when there is nothing to ask, else {"asked": [...], "address": the verified address or None}
-    with "same_product": a listing id when the resource verified but that listing is the same product on
-    another host (_same_product); such a candidate goes to the reviewers as before."""
+    Returns None when there is nothing to ask, else {"asked": [...], "address": the verified address or None}.
+    The verifier's result for that address is left in rec["recorded_verify"]; rec itself is not kept."""
     if (cand["kind"] != "x402" or cand.get("listing_id") or _submitted(cand)
             or _not_reached(rec.get("verify"))):
         return None
@@ -333,25 +297,262 @@ def recorded_resource(cand, row, rec):
         if _not_reached(verify):
             break  # the host stopped answering: the other resources would wait for the same timeouts
         address = verify.get("verified_url") if verify.get("status") == "verified" else None
-        if not address or _site(address) != site:
+        if not address or _site(address) != site or not _writable(row, address):
             continue
-        try:
-            ingestion.validate_endpoint(address)
-        except ValueError:
-            continue
-        with closing(db.connect(read_only=True)) as conn:
-            try:
-                db.assert_listing_not_retired(conn, "x402", dict(row, url=address))
-            except db.RetiredListingError:
-                continue  # taken down: the write would be refused
-            twin = _same_product(conn, address, verify.get("payment"), site)
-        if twin:
-            out["same_product"] = twin
-            break
-        out["address"] = address
-        out["payment"] = ar._verify_view(verify)["payment"]
+        out["address"] = db._exact_endpoint(address)
+        out["payment"] = _terms(verify.get("payment"))
+        rec["recorded_verify"] = verify
         break
     return out
+
+
+def _terms(payment):
+    """The payment terms kept with a review record: who is paid, on which network, how much."""
+    payment = payment if isinstance(payment, dict) else {}
+    return {key: payment.get(key) for key in ("pay_to", "network", "max_amount_usdc")}
+
+
+def _writable(row, address):
+    """Whether a listing may be written at `address`: no address rule refuses it (a template, a tunnel, a
+    private host ...) and it was not taken down."""
+    try:
+        ingestion.validate_endpoint(address)
+    except ValueError:
+        return False
+    with closing(db.connect(read_only=True)) as conn:
+        try:
+            db.assert_listing_not_retired(conn, "x402", dict(row, url=address))
+        except db.RetiredListingError:
+            return False
+    return True
+
+
+# What an address in service answers to an unpaid request without input: it wants input, a login, payment, or
+# fewer requests. The health check reads these as reachable.
+_IN_SERVICE = (400, 401, 402, 403, 422, 429)
+
+
+def _broken(http):
+    """Whether the registered address answered the verifier the way the health check reads as failing: an
+    error to GET, and, where the verifier then asked by an empty POST (404, 405, 501), an error to that too."""
+    get, post = (http or {}).get("get"), (http or {}).get("post")
+    if not isinstance(get, int) or get < 400 or get in _IN_SERVICE:
+        return False
+    if get in (404, 405, 501):
+        return isinstance(post, int) and post >= 400 and post not in _IN_SERVICE
+    return True
+
+
+def _place(cand, row, rec, confirmed):
+    """Where a verified x402 proposal is to be written. Returns whether it is verified, at its registered
+    address or at a paid resource its source recorded, and leaves in rec["place"]:
+      paid            the address that asked for payment;
+      address         where the listing goes when that is not the registered address: a recorded resource, or
+                      the paid resource the verifier found through the site's descriptor when the registered
+                      address itself answers with an error (_broken; the health check asks the listing's own
+                      address: 12-19, two listings written at a root answering 404 and 406 read as failing
+                      from their first probe);
+      payment         the payment terms the verifier read there;
+      registered_get  what the registered address answered to GET.
+    A submission and a proposal that moves a listed entry get no place: they are written as before."""
+    if cand.get("listing_id") or _submitted(cand):
+        return confirmed
+    verify, registered = rec.get("verify") or {}, cand["address"]
+    status = (verify.get("endpoint_http") or {}).get("get")
+    if confirmed:
+        paid = db._exact_endpoint(verify.get("verified_url") or "") or registered
+        elsewhere = (paid.rstrip("/") != registered.rstrip("/") and _site(paid) == _site(registered)
+                     and _broken(verify.get("endpoint_http")) and _writable(row, paid))
+        rec["place"] = {"paid": paid, "address": paid if elsewhere else None,
+                        "payment": verify.get("payment"), "registered_get": status}
+        return True
+    recorded = recorded_resource(cand, row, rec)
+    if not recorded:
+        return False
+    rec["recorded"] = recorded
+    if not recorded["address"]:
+        return False
+    rec["place"] = {"paid": recorded["address"], "address": recorded["address"],
+                    "payment": (rec.get("recorded_verify") or {}).get("payment"), "registered_get": status}
+    return True
+
+
+# ---------------------------------------------------------------- one business, one listing
+
+TWINS_MAX = 3  # how many listings that could be the same business are asked for their words
+SAME_BUSINESS_VERDICT = "same_business"  # it is an x402 endpoint; "not_x402" would say otherwise
+PAID_ALIKE, SAME_DOMAIN = "收款地址相同", "在同一个可注册域名下"
+SAME_BUSINESS = ("不重复收录：同一个业务已按 #%d 收录（%s）。两个地址%s，路径相同，"
+                 "在 402 里对自己的说明相同，站点首页也相同")
+_FRONT_TEXT = 2000  # how much of a front page without a title or a name is compared
+_PLACING = threading.Lock()
+
+
+def _payees(payment):
+    """The addresses a stored or a verified payment names as payee."""
+    if isinstance(payment, str):
+        try:
+            payment = json.loads(payment)
+        except ValueError:
+            return []
+    if not isinstance(payment, dict):
+        return []
+    accepts = payment.get("accepts")
+    out = []
+    for entry in [payment] + [a for a in (accepts if isinstance(accepts, list) else []) if isinstance(a, dict)]:
+        payee = str(entry.get("pay_to") or entry.get("payTo") or "").strip()
+        if payee and payee not in out:
+            out.append(payee)
+    return out
+
+
+def _twins(conn, address, payment, site):
+    """Listings on other hosts that could be the business at `address`, listed already: at the same path, and
+    by the same seller, which is one paid to the same address or one under the same registrable domain (one
+    hosting account: 78 hosts of one Cloudflare account, each paid to an address of its own).
+    [(listing id, url, PAID_ALIKE or SAME_DOMAIN, the words the daily pass last read in its 402)]: first those
+    the daily pass confirmed and the health check reads as up, which are the ones that can be asked."""
+    path = urlsplit(address).path.rstrip("/")
+    if not path:
+        return []
+    found = {}
+
+    def add(rows, how, same):
+        for listing_id, url, stored, confirmed, health, words in rows:
+            if (listing_id not in found and _site(url) != site
+                    and urlsplit(url or "").path.rstrip("/") == path and same(url, stored)):
+                found[listing_id] = ((not confirmed, health != "ok", how != PAID_ALIKE, int(listing_id)),
+                                     (int(listing_id), url, how, words or ""))
+
+    def fold(payee):
+        return payee.lower() if payee.startswith("0x") else payee
+
+    columns = "SELECT id, url, payment, x402_ok, health, challenge_description FROM services WHERE "
+    for payee in _payees(payment):
+        if len(payee) < 20 or "%" in payee or "_" in payee:
+            continue
+        add(conn.execute(columns + "payment LIKE ?", ("%" + payee + "%",)), PAID_ALIKE,
+            lambda url, stored, payee=payee: fold(payee) in {fold(p) for p in _payees(stored)})
+    owner = popularity.site(address)
+    # A platform that hosts anyone under its own domain is not one seller: unrelated apps under railway.app
+    # and IP hosts under sslip.io had been taken for one owner.
+    if owner and owner not in popularity.DENY_SITES:
+        add(conn.execute(columns + "url LIKE ?", ("%" + owner + "%",)), SAME_DOMAIN,
+            lambda url, stored: popularity.site(url) == owner)
+    return [twin for _order, twin in sorted(found.values())]
+
+
+def _said(url):
+    """What a paid address says about itself in its 402, asked unpaid the way the verifier asks a registered
+    address: GET, then an empty POST when GET answers 404, 405 or 501. None when it does not ask for an x402
+    payment now, "" when it does and describes nothing."""
+    parts = urlsplit(url)
+    origin = "%s://%s" % (parts.scheme, parts.netloc)
+    try:
+        with public_http.client(timeout=crawlers._VERIFY_TIMEOUT, follow_redirects=False,
+                                headers={"User-Agent": crawlers.UA, "Accept": "application/json"}) as client:
+            response = crawlers._request_same_origin(client, "GET", url, origin)
+            if response.status_code in (404, 405, 501):
+                response = crawlers._request_same_origin(client, "POST", url, origin, json_body={})
+            if response.status_code != 402 or not crawlers._valid_payment(
+                    crawlers._challenge_payment(response, url, same_origin=True)):
+                return None
+            return crawlers.challenge_facts(response).get("description") or ""
+    except Exception:  # noqa: BLE001 - an address that cannot be asked says nothing
+        return None
+
+
+def _front(url):
+    """What the site of `url` shows on its free front page, to tell two sites apart: the status, then the page
+    title; for a JSON page its name; for a redirect where it leads; else the start of the page. Case and
+    spacing aside, the site's own host name left out (a canonical link, an example call). None when the page
+    cannot be read."""
+    parts = urlsplit(url)
+    origin = "%s://%s" % (parts.scheme, parts.netloc)
+    try:
+        with public_http.client(timeout=crawlers._VERIFY_TIMEOUT, follow_redirects=False,
+                                headers={"User-Agent": crawlers.UA, "Accept": "application/json"}) as client:
+            response = crawlers._bounded_stream_request(client, "GET", origin + "/")
+        status, text = response.status_code, response.content.decode("utf-8", "replace")
+        if 300 <= status < 400:
+            shown = "to " + str(response.headers.get("location") or "")
+        else:
+            title = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+            try:
+                page = json.loads(text) if not title else None
+            except ValueError:
+                page = None
+            page = page if isinstance(page, dict) else {}
+            name = next((page[key] for key in ("name", "service", "title")
+                         if isinstance(page.get(key), str) and page[key].strip()), None)
+            shown = ("title " + title.group(1) if title and title.group(1).strip() else
+                     "name " + name if name else text[:_FRONT_TEXT])
+    except Exception:  # noqa: BLE001 - a page that cannot be read shows nothing
+        return None
+    shown, site = _words(shown), _site(url)
+    for own in ("www." + site, site) if site else ():
+        shown = shown.replace(own, "{host}")
+    return "%d %s" % (status, shown)
+
+
+def _words(text):
+    """A text for comparing two addresses: case and spacing aside, nothing else. A host name in a 402's
+    description is part of what it says: six hosts of one seller said "One paid call on <host> ..." and
+    nothing else that differed, and each sells the market data of another country."""
+    return " ".join(str(text or "").lower().split())
+
+
+def same_business(address, twins):
+    """Whether the business at a verified `address` is listed already on another host (2026-12-19).
+
+    A listing is a business, not a host name. One Cloudflare account had a clock at /now on 78 hosts, each
+    paid to an address of its own; a service answers on its own domain and on the host it is deployed to: one
+    business each. Another seller has 306 hosts with one small API each, another answers /verify on three
+    hosts for three different checks, a third /api on six hosts for six countries, a fourth sells "all pages
+    of this site" on seven sites: those are different businesses and are listed separately, whoever is paid.
+
+    So a twin (_twins: the same seller, the same path) is the same business only when both show it: each
+    address says the same words about itself while asking for payment, and the two sites show the same front
+    page (_front). Words alone are not enough: a listing stands for its site, and three sites of one seller,
+    a lookup, a document tool and an extractor, sell the same prepaid credits at the same path in the same
+    words. Where either cannot be seen (no description in the 402, a twin that asks for no payment now, a
+    front page that cannot be read) nothing shows it is the same business, and it is listed.
+
+    Returns {"same": listing id or None, "url", "how", "compared": [[listing id, what was seen], ...]}."""
+    out = {"same": None, "compared": []}
+    mine = _words(_said(address))
+    if not mine:
+        out["compared"].append([None, "this address states no description in its 402"])
+        return out
+    front = None
+    # Asked first: those whose words, as the daily pass last read them, are these words.
+    for listing_id, url, how, stored in sorted(twins, key=lambda twin: _words(twin[3]) != mine)[:TWINS_MAX]:
+        theirs = _said(url)
+        if theirs is None:
+            seen = "asks for no payment now"
+        elif not theirs:
+            seen = "states no description in its 402"
+        elif _words(theirs) != mine:
+            seen = "other words in its 402"
+        else:
+            if front is None:
+                front = _front(address) or ""
+            other = _front(url)
+            if front and other == front:
+                out.update(same=listing_id, url=url, how=how)
+                out["compared"].append([listing_id, "same words, same front page"])
+                return out
+            seen = "same words, %s" % ("another front page" if front and other else "a front page that cannot be read")
+        out["compared"].append([listing_id, seen])
+    return out
+
+
+def business_hold(cand, place):
+    """same_business() for a proposal about to be written at place["paid"]; None when no listing on another
+    host is by the same seller at the same path."""
+    with closing(db.connect(read_only=True)) as conn:
+        twins = _twins(conn, place["paid"], place.get("payment"), _site(cand["address"]))
+    return same_business(place["paid"], twins) if twins else None
 
 
 # ---------------------------------------------------------------- model steps
@@ -555,9 +756,14 @@ def _mark(conn, cand_id, state, verdict, reason, review, usage, listing_id=None)
 
 
 def write_candidate(cand_id, *, address=None, verdict=None, reason=None, review=None, usage=None,
-                    actor=ACTOR, model=None):
+                    actor=ACTOR, model=None, payment=None):
     """Write an approved candidate, at `address` when the review found the service there.
-    Returns the listing id (None for an x402 submission, which its own approval finishes)."""
+    Returns the listing id (None for an x402 submission, which its own approval finishes).
+
+    `payment`: the terms the verifier read at the paid address. They are kept with a new x402 listing whose
+    source names no payee (only one source does): the daily pass tells the same seller on a site by the payee
+    stored with the listing, and until it has written one itself it took the paid address of a listing at a
+    site root for a new service and proposed it (427 such pairs by 12-19); same_business looks there too."""
     usage = usage or {}
     sub_id = None
 
@@ -580,6 +786,8 @@ def write_candidate(cand_id, *, address=None, verdict=None, reason=None, review=
                 row["_endpoint_observation"] = receipt
             if address:
                 row[db.INTAKE_ADDRESS[kind]] = address
+            if kind == "x402" and _payees(payment) and not _payees(row.get("payment")):
+                row["payment"] = payment
             row["_intake_approved"] = True
             _created, listing_id = UPSERT[kind](conn, row)
             for src in json.loads(cand["sources_json"] or "[]"):
@@ -703,7 +911,7 @@ def run(limit=300, workers=4):
             count("errors")
             return None
 
-    def apply(cand, decision, verdict_obj, review, usage, address=None):
+    def apply(cand, decision, verdict_obj, review, usage, address=None, payment=None):
         verdict = (verdict_obj or {}).get("verdict")
         reason = (verdict_obj or {}).get("reason")
         if not _still_pending(cand["id"]):
@@ -711,7 +919,8 @@ def run(limit=300, workers=4):
         try:
             if decision == "write":
                 listing_id = write_candidate(cand["id"], address=address, verdict=verdict, reason=reason,
-                                             review=review, usage=usage, model=model if usage else None)
+                                             review=review, usage=usage, model=model if usage else None,
+                                             payment=payment)
                 if listing_id is not None:  # None: an x402 submission, probed by its own approval
                     with lock:
                         written[cand["kind"]].append(listing_id)
@@ -728,13 +937,37 @@ def run(limit=300, workers=4):
         cand, row, rec, confirmed, payload = item
         if confirmed:
             count("confirmed")
-            recorded = rec.get("recorded") or {}
-            if recorded.get("address"):  # the registered address did not verify, a recorded resource did
-                count("recorded")
-                apply(cand, "write", {"verdict": cand["kind"], "reason": RECORDED_WRITE % recorded["address"]},
-                      {"evidence": dict(payload, RECORDED=recorded)}, {}, address=recorded["address"])
+            place = rec.get("place")
+            if place is None:  # MCP; an x402 submission or one that moves a listed entry
+                apply(cand, "write", {"verdict": cand["kind"], "reason": "目录自己的探测已确认"}, {"evidence": payload}, {})
                 return
-            apply(cand, "write", {"verdict": cand["kind"], "reason": "目录自己的探测已确认"}, {"evidence": payload}, {})
+            recorded = rec.get("recorded")
+            seen = {"RECORDED": recorded} if recorded else {}
+            with _PLACING:  # one x402 listing at a time: the next proposal is compared with what this one wrote
+                try:
+                    held = business_hold(cand, place)
+                except Exception as exc:  # noqa: BLE001 - retried next run
+                    log.warning("intake business check failed for #%s: %s", cand["id"], type(exc).__name__)
+                    count("errors")
+                    return
+                if held:
+                    seen["BUSINESS"] = dict(held, address=place["paid"], payment=_terms(place["payment"]))
+                if not (held or {}).get("same"):
+                    reason = "目录自己的探测已确认"
+                    if recorded:  # the registered address did not verify, a recorded resource did
+                        count("recorded")
+                        reason = RECORDED_WRITE % place["paid"]
+                    elif place["address"]:  # verified through the descriptor, and the registered address is broken
+                        count("descriptor")
+                        reason = DESCRIPTOR_WRITE % (place["registered_get"], place["paid"])
+                        seen["PLACED"] = {"address": place["paid"], "registered_get": place["registered_get"],
+                                          "payment": _terms(place["payment"])}
+                    apply(cand, "write", {"verdict": cand["kind"], "reason": reason},
+                          {"evidence": dict(payload, **seen)}, {}, address=place["address"], payment=place["payment"])
+                    return
+            count("same_business")  # the same business on another host: not listed a second time
+            apply(cand, "refuse", {"verdict": SAME_BUSINESS_VERDICT, "reason": SAME_BUSINESS % (
+                held["same"], held["url"], held["how"])}, {"evidence": dict(payload, **seen)}, {})
             return
         settled = apify_decision(cand)
         if settled:
