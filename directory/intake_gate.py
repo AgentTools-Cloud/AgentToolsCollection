@@ -380,6 +380,7 @@ def _place(cand, row, rec, confirmed):
 # ---------------------------------------------------------------- one site, one listing
 
 SAME_SITE = "同一个站点上同一个卖家已有条目 #%d（%s），收款地址相同；这个地址记在那条条目上，不另收一条"
+SAMPLES_MAX = 50  # how many resources a listing shows: the crawlers and a fold keep as many
 
 
 def site_listing(cand, place):
@@ -439,7 +440,8 @@ def join_candidate(cand_id, listing_id, verdict, reason, review=None, usage=None
     The address becomes one of the listing's resources and what the proposal says of it stays in the listing's
     search text, as when listings of one site are folded (fold_origin). Not where the list is someone else's
     to state: an owner-verified listing, and one whose list the daily pass read from the site's own descriptor
-    (the next pass reads it again).
+    (the next pass reads it again). A list that is full (SAMPLES_MAX) stays as it is and the address is kept
+    in the search text only.
 
     Returns False, with nothing changed, when the listing is gone by now (taken off or folded into another
     since it was looked up): the candidate stays pending and the next run places it anew."""
@@ -469,7 +471,8 @@ def join_candidate(cand_id, listing_id, verdict, reason, review=None, usage=None
                         x for x in (row.get("name"), row.get("description")) if x)}])
                 # Without a list of its own the listing's address is its one resource; this is the next.
                 samples = _samples(listing) or [{"url": listing["url"], "kind": "x402-resource"}]
-                if paid not in {db._exact_endpoint(sample.get("url") or "") for sample in samples}:
+                if (len(samples) < SAMPLES_MAX
+                        and paid not in {db._exact_endpoint(sample.get("url") or "") for sample in samples}):
                     samples.append({"url": paid, "kind": "x402-resource"})
                     values["resource_samples"] = json.dumps(samples, ensure_ascii=False)
                     values["resource_count"] = max(int(listing["resource_count"] or 0), len(samples))

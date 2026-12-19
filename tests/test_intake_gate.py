@@ -1287,6 +1287,20 @@ class RecordedResourceTests(GateTestCase):
                          (stated, 1, "from the descriptor"))
         self.assertEqual(self.candidate("described")["listing_id"], first)
 
+    def test_a_resource_list_that_is_full_is_not_made_longer(self):
+        listed, other = "https://many.example/v1/pay", "https://many.example/v1/other"
+        first = self.listed("many-listed", listed, pay_to=self.PAY_TO)
+        full = [{"url": "https://many.example/v1/r%d" % n, "kind": "x402-resource"} for n in range(intake_gate.SAMPLES_MAX)]
+        with db.writer() as conn:
+            conn.execute("UPDATE services SET resource_samples=?, resource_count=120 WHERE id=?", (json.dumps(full), first))
+        self.site("many-other", [], root=other, description="One more thing")
+        result, _asked, _reviewed = self.review({other: self.paid(other)})
+        self.assertEqual((result["same_site"], result["join"]), (1, 1))
+        (listing,) = self.listings("x402")
+        self.assertEqual((json.loads(listing["resource_samples"]), listing["resource_count"]), (full, 120))
+        self.assertIn("v1 other | many-other One more thing", listing["resources_text"])   # still found by search
+        self.assertEqual(self.candidate("many")["listing_id"], first)
+
     def test_on_a_gateway_a_copy_of_a_server_keeps_its_own_listing_a_source_s_row_joins_the_seller_s(self):
         host = "https://gateway.example"
         with db.writer() as conn:
