@@ -801,6 +801,155 @@ class RunTests(GateTestCase):
                                 "initialize 回 404，GET 回 404"), "refuse")
 
 
+class RecordedResourceTests(GateTestCase):
+    """2026-12-19: sources that name single paid resources are kept one row per site, registered at the site
+    root. The review asked the root only, so a site with a free root and no descriptor was refused."""
+    NO = {"status": "rejected", "evidence": ["no /.well-known/x402 and no 402 challenge from endpoint"],
+          "payment": None, "endpoint_http": {"get": 200}}
+    DOWN = {"status": "uncertain", "evidence": ["no x402 evidence; network errors during probe"], "payment": None}
+    PAY_TO = "0x" + "aB" * 20
+
+    def paid(self, url, pay_to=PAY_TO):
+        return {"status": "verified", "verified_url": url,
+                "evidence": ["endpoint %s returns HTTP 402 with payment requirements" % url],
+                "payment": {"pay_to": pay_to, "network": "base", "max_amount_usdc": 0.01}}
+
+    def site(self, label, samples, root=None, **extra):
+        row = _row("x402", label, root or "https://%s.example/" % label, source="cdp-bazaar",
+                   resource_samples=[{"url": u, "kind": "http"} for u in samples], **extra)
+        with self.assertRaises(db.IntakeHeld) as caught:
+            self.propose("x402", row)
+        return caught.exception.candidate_id, row
+
+    def listed(self, label, url, pay_to=None):
+        with db.writer() as conn:
+            db.set_meta(conn, "intake_gate", "off")
+        _created, listing_id = self.propose("x402", _row("x402", label, url, payment={"pay_to": pay_to}))
+        _gate_on()
+        return listing_id
+
+    def review(self, answers):
+        asked, reviewed = [], []
+
+        def verify(url, well_known=None):
+            asked.append(url)
+            return answers.get(url, self.NO)
+
+        def full_review(cand, row, rec, payload):
+            reviewed.append((cand["address"], rec.get("recorded"), "RECORDED" in payload))
+            no = {"verdict": "not_x402", "confidence": "high"}
+            return {"first": no, "second": no, "trace": [], "turns": 1, "problem": None,
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        with (patch.object(intake_gate.ar, "_verify", verify), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        return result, asked, reviewed
+
+    def test_a_site_registered_at_its_free_root_is_written_at_the_paid_resource_its_source_recorded(self):
+        first, paid = "https://shop.example/v1/first", "https://www.shop.example/v1/pay"
+        cid, row = self.site("shop", [
+            "https://shop.example", "https://shop.example/v1/score/{address}", "https://elsewhere.example/v1/pay",
+            "http://10.0.0.2/v1/pay", first, first, paid, "https://shop.example/v1/never-reached"])
+        result, asked, reviewed = self.review({paid: self.paid(paid)})
+        # The root once; then the site's own recorded resources in the source's order, up to the one that pays.
+        self.assertEqual(asked, ["https://shop.example/", first, paid])
+        self.assertEqual(reviewed, [])
+        self.assertEqual((result["confirmed"], result["recorded"], result["write"], result.get("tokens_in", 0)),
+                         (1, 1, 1, 0))
+        (listing,) = self.listings("x402")
+        self.assertEqual(listing["url"], paid)
+        (cand,) = self.candidates()
+        self.assertEqual((cand["state"], cand["listing_id"], cand["verdict"]), ("redirected", listing["id"], "x402"))
+        self.assertEqual(cand["reason"], intake_gate.RECORDED_WRITE % paid)
+        kept = json.loads(cand["review_json"])["evidence"]
+        self.assertEqual(kept["VERIFIER"]["status"], "rejected")  # what the registered address showed stays on record
+        self.assertEqual([a["url"] for a in kept["RECORDED"]["asked"]], [first, paid])
+        self.assertEqual(kept["RECORDED"]["address"], paid)
+        self.assertEqual(self.probed, [{"x402": [listing["id"]], "mcp": [], "a2a": []}])
+        # The source names the root again every night: no second candidate, no second listing, no move back.
+        created, landed = self.propose("x402", dict(row))
+        self.assertEqual((created, landed), (False, listing["id"]))
+        self.assertEqual([r["url"] for r in self.listings("x402")], [paid])
+        self.assertEqual(len(self.candidates()), 1)
+
+    def test_when_no_recorded_resource_pays_the_reviewers_decide_as_before(self):
+        urls = ["https://quiet.example/v1/%d" % n for n in range(5)]
+        self.site("quiet", urls)
+        self.site("gone", ["https://gone.example/v1/a", "https://gone.example/v1/b"])
+        result, asked, reviewed = self.review({"https://gone.example/v1/a": self.DOWN})
+        # At most three are asked; a resource whose host no longer answers ends the asking.
+        self.assertEqual(sorted(asked), sorted(["https://quiet.example/", "https://gone.example/",
+                                                "https://gone.example/v1/a"] + urls[:intake_gate.RECORDED_MAX]))
+        self.assertEqual(sorted(r[0] for r in reviewed), ["https://gone.example/", "https://quiet.example/"])
+        # The reviewers read what they read before: the resources asked are not added to their evidence.
+        self.assertEqual({r[2] for r in reviewed}, {False})
+        self.assertEqual({r[1]["address"] for r in reviewed}, {None})
+        self.assertEqual((result.get("recorded", 0), result["refuse"]), (0, 2))
+        self.assertEqual(self.listings("x402"), [])
+
+    def test_what_is_not_asked_at_its_recorded_resources(self):
+        paid = "https://%s.example/v1/pay"
+        self.listed("has-one-listed", "https://has-one.example/v1/other")
+        self.site("has-one", [paid % "has-one"])            # the site already has an x402 listing
+        self.site("no-answer", [paid % "no-answer"])        # the first probe did not reach the host
+        self.site("no-samples", [])
+        result, asked, reviewed = self.review({
+            "https://no-answer.example/": self.DOWN, **{paid % n: self.paid(paid % n) for n in ("has-one", "no-answer")}})
+        self.assertEqual(sorted(asked), ["https://has-one.example/", "https://no-answer.example/",
+                                         "https://no-samples.example/"])
+        self.assertEqual({r[1] for r in reviewed}, {None})
+        self.assertEqual(result.get("recorded", 0), 0)
+        # A candidate that moves a listed entry to another address is the reviewers' to judge, and a
+        # submission is listed by its own approval, which also writes to the submitter.
+        cand = next(c for c in self.candidates() if "no-answer" in c["address"])
+        row = intake_gate._review_row(cand)
+        with patch.object(intake_gate.ar, "_verify", return_value=self.paid(paid % "no-answer")) as verify:
+            self.assertIsNone(intake_gate.recorded_resource(dict(cand, listing_id=7), row, {"verify": self.NO}))
+            self.assertIsNone(intake_gate.recorded_resource(dict(cand, source="submission"), row, {"verify": self.NO}))
+            verify.assert_not_called()
+            found = intake_gate.recorded_resource(cand, row, {"verify": self.NO})
+        self.assertEqual(found["address"], paid % "no-answer")
+
+    def test_the_same_product_on_another_host_name_is_not_written_a_second_time(self):
+        paid = "https://%s.example/v1/pay"
+        first = self.listed("first-host", paid % "first-host", pay_to=self.PAY_TO.lower())
+        self.listed("other-product", "https://other-product.example/v1/else", pay_to=self.PAY_TO)
+        self.site("clone", [paid % "clone"])
+        self.site("own-path", ["https://own-path.example/v1/else-again"])
+        # One worker deployed under many names in one hosting account, each paid to an address of its own.
+        clock = "https://clock-%s.%s.workers.dev/now"
+        farm = self.listed("clock-a", clock % ("a", "acct"), pay_to="0x" + "11" * 20)
+        self.site("clock-b", [clock % ("b", "acct")], root="https://clock-b.acct.workers.dev/")
+        self.site("clock-c", [clock % ("c", "other")], root="https://clock-c.other.workers.dev/")
+        result, asked, reviewed = self.review({
+            paid % "clone": self.paid(paid % "clone"),
+            "https://own-path.example/v1/else-again": self.paid("https://own-path.example/v1/else-again"),
+            clock % ("b", "acct"): self.paid(clock % ("b", "acct"), pay_to="0x" + "22" * 20),
+            clock % ("c", "other"): self.paid(clock % ("c", "other"), pay_to="0x" + "33" * 20)})
+        # Paid to the same address at the same path as a listing on another site, or the same path under the
+        # same registrable domain: left to the reviewers, who are asked about the root as before.
+        self.assertEqual(sorted((r[0], r[1]["address"], r[1]["same_product"]) for r in reviewed),
+                         [("https://clock-b.acct.workers.dev/", None, farm), ("https://clone.example/", None, first)])
+        # The same seller at another path, and the same path in another account, are other products: written.
+        self.assertEqual(result["recorded"], 2)
+        self.assertEqual(sorted(r["url"] for r in self.listings("x402")),
+                         sorted([paid % "first-host", "https://other-product.example/v1/else", clock % ("a", "acct"),
+                                 "https://own-path.example/v1/else-again", clock % ("c", "other")]))
+
+    def test_a_site_that_was_taken_down_is_not_written_again(self):
+        paid = "https://back.example/v1/pay"
+        self.site("back", [paid])
+        gone = db.RetiredListingError({"kind": "x402", "slug": "back"})
+        with patch.object(db, "assert_listing_not_retired", side_effect=gone) as retired:
+            result, asked, reviewed = self.review({paid: self.paid(paid)})
+        retired.assert_called_once()
+        self.assertEqual((retired.call_args.args[1], retired.call_args.args[2]["url"]), ("x402", paid))
+        self.assertEqual((result.get("recorded", 0), [r[0] for r in reviewed]), (0, ["https://back.example/"]))
+        self.assertEqual(self.listings("x402"), [])
+
+
 class PromptTests(TemporaryDatabaseTestCase):
     def test_the_reviewers_judge_only_the_protocol(self):
         for kind, (first, second, tools) in intake_gate.PROMPTS.items():

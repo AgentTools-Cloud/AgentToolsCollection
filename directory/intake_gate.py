@@ -24,6 +24,11 @@ where every proposed address keeps one row and its outcome. This job decides the
   reviewers are asked, and unless the second one finds the service it stays "unreachable" as well, not
   "manual". A person had put every such row back by hand on 12-10 and again on 12-18.
 
+- an x402 site whose registered address the verifier does not confirm (2026-12-19): the paid resources its
+  source recorded on that site are asked as well, and when one verifies the listing is written at that
+  address, no model call (recorded_resource). Sources that name single resources are kept one row per site,
+  registered at the site root; a free root without a descriptor was refused although the site sells.
+
 What a run writes gets its first health probe when the run ends (probe_written, 2026-12-17). The day's
 token figure in Notice is what the day's runs spent (2026-12-18), not what the rows reviewed that day
 have cost since they were first proposed.
@@ -46,7 +51,7 @@ from contextlib import closing
 from urllib.parse import urlsplit
 
 from . import agent_review as ar
-from . import crawlers, db, ingestion, notices, public_http, source_lifecycle
+from . import crawlers, db, ingestion, notices, popularity, public_http, source_lifecycle
 
 log = logging.getLogger(__name__)
 ACTOR = "agent:intake"
@@ -180,6 +185,11 @@ def collect(cand):
         else:
             rec = ar.COLLECT[kind](row)
             confirmed = ar.CONFIRMED[kind](rec)
+            if kind == "x402" and not confirmed:
+                recorded = recorded_resource(cand, row, rec)
+                if recorded:
+                    rec["recorded"] = recorded
+                    confirmed = bool(recorded["address"])
     return row, rec, bool(confirmed)
 
 
@@ -192,6 +202,156 @@ def evidence(cand, row, rec):
     payload["PROPOSAL"] = {"proposed_by": _sources(cand), "times_seen": cand.get("seen"),
                            "moves_listed_entry": bool(cand.get("listing_id"))}
     return payload
+
+
+# ---------------------------------------------------------------- recorded resources
+
+RECORDED_MAX = 3  # how many of the resources a source recorded are asked for one candidate
+RECORDED_WRITE = "登记的地址没有确认是 x402；来源记录的付费资源回了合规的 402，按这个地址收录：%s"
+_NOT_REACHED = ("host did not resolve", "no x402 evidence; network errors during probe")
+
+
+def _site(url):
+    """The host without a leading "www.": a root that redirects to its www host is still one site."""
+    try:
+        host = (urlsplit(url or "").hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _not_reached(verify):
+    lines = [str(e) for e in (verify or {}).get("evidence") or []]
+    return bool(lines) and all(line.startswith(_NOT_REACHED) for line in lines)
+
+
+def _recorded_addresses(cand, row):
+    """The paid resources the proposing source recorded on the candidate's own site, in its order: not the
+    registered address, nothing an address rule refuses, at most RECORDED_MAX."""
+    site, registered, out = _site(cand["address"]), cand["address"].rstrip("/"), []
+    samples = row.get("resource_samples")
+    if isinstance(samples, str):  # the stored row keeps them the way the listing does, as JSON text
+        try:
+            samples = json.loads(samples)
+        except ValueError:
+            samples = None
+    for sample in samples if isinstance(samples, list) else []:
+        url = sample.get("url") if isinstance(sample, dict) else sample
+        if not isinstance(url, str) or not url.strip():
+            continue
+        try:
+            ingestion.validate_endpoint(url.strip())
+            key = db._exact_endpoint(url.strip())
+        except ValueError:  # MetadataValidationError is one: a template, a tunnel, a private host ...
+            continue
+        if not key or _site(key) != site or key.rstrip("/") == registered or key in out:
+            continue
+        out.append(key)
+        if len(out) == RECORDED_MAX:
+            break
+    return out
+
+
+def _listed_on(conn, site):
+    """Whether an x402 listing already sits on this site, under either host form."""
+    for origin in ("https://" + site, "https://www." + site, "http://" + site, "http://www." + site):
+        clause, params = db._authority_prefix("url", origin)
+        if any(_site(r[0]) == site for r in conn.execute("SELECT url FROM services WHERE " + clause, params)):
+            return True
+    return False
+
+
+def _same_product(conn, address, payment, site):
+    """A listing on another host that is the same product as `address`, which is then not listed again
+    (2026-12-19). Either it is paid to the same address at the same path: six regional hosts of one service,
+    a vanity domain beside the host the listing uses, a redeployed app. Or it has the same path under the same
+    registrable domain: one Cloudflare account held 45 hosts named world-clock-*, each answering /now and each
+    paid to an address of its own. Returns that listing's id."""
+    path = urlsplit(address).path.rstrip("/")
+    if not path:
+        return None
+
+    def twin(rows, same):
+        for listing_id, url, stored in rows:
+            if _site(url) != site and urlsplit(url or "").path.rstrip("/") == path and same(url, stored):
+                return int(listing_id)
+        return None
+
+    pay_to = str((payment or {}).get("pay_to") or "").strip()
+    if pay_to:
+        fold = (lambda v: v.lower()) if pay_to.startswith("0x") else (lambda v: v)
+
+        def paid_alike(url, stored):
+            try:
+                return fold(str((json.loads(stored) or {}).get("pay_to") or "")) == fold(pay_to)
+            except (ValueError, AttributeError):
+                return False
+
+        found = twin(conn.execute("SELECT id, url, payment FROM services WHERE payment LIKE ?",
+                                  ("%" + pay_to + "%",)), paid_alike)
+        if found:
+            return found
+    owner = popularity.site(address)
+    if not owner:
+        return None
+    return twin(conn.execute("SELECT id, url, payment FROM services WHERE url LIKE ?", ("%" + owner + "%",)),
+                lambda url, stored: popularity.site(url) == owner)
+
+
+def recorded_resource(cand, row, rec):
+    """An x402 site whose registered address did not verify, asked at the paid resources its source recorded.
+
+    cdp-bazaar and similar sources name each paid resource. The crawlers keep one row per site, registered at
+    the site root, with those resources as samples, and the review looked at the registered address only: a
+    free root without a descriptor failed the verifier and the reviewers, asked whether the root is an x402
+    endpoint, said no. 12-19: 227 sites refused or set aside had a recorded resource that answered with a
+    valid payment requirement and no x402 listing.
+
+    The resource is confirmed by the verifier that confirms a registered address and re-reads every listing
+    each day, so what is written here is what that daily pass confirms. Not asked: a candidate that moves a
+    listed entry, a submission (its own approval lists it and writes to the submitter), a host the first probe
+    did not reach, a site that already has an x402 listing.
+
+    Returns None when there is nothing to ask, else {"asked": [...], "address": the verified address or None}
+    with "same_product": a listing id when the resource verified but that listing is the same product on
+    another host (_same_product); such a candidate goes to the reviewers as before."""
+    if (cand["kind"] != "x402" or cand.get("listing_id") or _submitted(cand)
+            or _not_reached(rec.get("verify"))):
+        return None
+    urls = _recorded_addresses(cand, row)
+    if not urls:
+        return None
+    site = _site(cand["address"])
+    with closing(db.connect(read_only=True)) as conn:
+        if _listed_on(conn, site):
+            return None
+    out = {"asked": [], "address": None}
+    for url in urls:
+        verify = ar._verify(url)
+        out["asked"].append({"url": url, "status": verify.get("status"),
+                             "checked": [str(e)[:200] for e in (verify.get("evidence") or [])[:4]]})
+        if _not_reached(verify):
+            break  # the host stopped answering: the other resources would wait for the same timeouts
+        address = verify.get("verified_url") if verify.get("status") == "verified" else None
+        if not address or _site(address) != site:
+            continue
+        try:
+            ingestion.validate_endpoint(address)
+        except ValueError:
+            continue
+        with closing(db.connect(read_only=True)) as conn:
+            try:
+                db.assert_listing_not_retired(conn, "x402", dict(row, url=address))
+            except db.RetiredListingError:
+                continue  # taken down: the write would be refused
+            twin = _same_product(conn, address, verify.get("payment"), site)
+        if twin:
+            out["same_product"] = twin
+            break
+        out["address"] = address
+        out["payment"] = ar._verify_view(verify)["payment"]
+        break
+    return out
 
 
 # ---------------------------------------------------------------- model steps
@@ -568,6 +728,12 @@ def run(limit=300, workers=4):
         cand, row, rec, confirmed, payload = item
         if confirmed:
             count("confirmed")
+            recorded = rec.get("recorded") or {}
+            if recorded.get("address"):  # the registered address did not verify, a recorded resource did
+                count("recorded")
+                apply(cand, "write", {"verdict": cand["kind"], "reason": RECORDED_WRITE % recorded["address"]},
+                      {"evidence": dict(payload, RECORDED=recorded)}, {}, address=recorded["address"])
+                return
             apply(cand, "write", {"verdict": cand["kind"], "reason": "目录自己的探测已确认"}, {"evidence": payload}, {})
             return
         settled = apify_decision(cand)
