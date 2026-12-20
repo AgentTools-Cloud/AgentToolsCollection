@@ -16,6 +16,11 @@ _BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".home", ".lan")
 _CALLBACK_DOMAINS = ("oast.me", "oast.fun", "oast.pro", "oast.live", "oast.site", "oast.online",
                      "oastify.com", "interact.sh", "interactsh.com", "burpcollaborator.net",
                      "canarytokens.com", "requestcatcher.com", "webhook.site")
+# Names that answer DNS with another address on each lookup (rebinding tests of a fetcher: a public address
+# first, then loopback, a private network or the cloud metadata address). 2026-12-20: 7f000001.08080808.rbndr.us
+# and a9fea9fe.08080808.rbndr.us were proposed through two sources as "redirect-ssrf-test". The pinned
+# transport below never connects to such an answer; refusing the name keeps it out of the review as well.
+_REBINDING_DOMAINS = ("rbndr.us", "1u.ms", "rebind.it", "rebind.network")
 _EMBEDDED_IP = re.compile(r"(?:^|[.-])(\d{1,3})[.-](\d{1,3})[.-](\d{1,3})[.-](\d{1,3})\.(?:nip|sslip|xip)\.io$")
 
 
@@ -60,7 +65,8 @@ def static_block_reason(url: str) -> str | None:
     """Why a listing address is refused without a DNS lookup, or None.
 
     Catches loopback/private/link-local hosts however the IP is spelled
-    (dotted, decimal, hex, nip.io-style names) and known test-callback hosts.
+    (dotted, decimal, hex, nip.io-style names), known test-callback hosts and
+    DNS-rebinding test names.
     Public IP literals are left to the other rules.
     """
     try:
@@ -81,7 +87,7 @@ def static_block_reason(url: str) -> str | None:
                 return "non_public_endpoint"
         except ValueError:
             pass
-    if any(host == d or host.endswith("." + d) for d in _CALLBACK_DOMAINS):
+    if any(host == d or host.endswith("." + d) for d in _CALLBACK_DOMAINS + _REBINDING_DOMAINS):
         return "test_callback_endpoint"
     return None
 

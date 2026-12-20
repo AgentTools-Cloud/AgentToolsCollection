@@ -24,6 +24,9 @@ class StaticBlockReasonTests(unittest.TestCase):
             "http://db2me3tboleent.oast.me:1/": "test_callback_endpoint",
             "https://webhook.site/b1d9b39a": "test_callback_endpoint",
             "https://43435c09.webhook.site": "test_callback_endpoint",
+            "https://7f000001.08080808.rbndr.us:8787/": "test_callback_endpoint",
+            "https://a9fea9fe.08080808.rbndr.us/": "test_callback_endpoint",
+            "http://make-8.8.8.8-rebind-169.254.169.254-rr.1u.ms/mcp": "test_callback_endpoint",
         }
         for url, reason in cases.items():
             with self.subTest(url=url):
@@ -31,7 +34,7 @@ class StaticBlockReasonTests(unittest.TestCase):
 
     def test_public_hosts_pass(self):
         for url in ("https://example.com/a2a", "http://18-220-76-66.nip.io/mcp", "https://mcp.pipedream.net/v2",
-                    "http://8.8.8.8:8402/api", "https://notwebhook.site.example.com/x"):
+                    "http://8.8.8.8:8402/api", "https://notwebhook.site.example.com/x", "https://notrbndr.us/mcp"):
             with self.subTest(url=url):
                 self.assertIsNone(public_http.static_block_reason(url))
 
@@ -41,6 +44,9 @@ class StaticBlockReasonTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "non_public_endpoint")
         with self.assertRaises(db.MetadataValidationError) as caught:
             ingestion.validate_endpoint("https://x.oast.live/")
+        self.assertEqual(str(caught.exception), "test_callback_endpoint")
+        with self.assertRaises(db.MetadataValidationError) as caught:
+            ingestion.validate_endpoint("https://7f000001.01010101.rbndr.us:18549/mcp")
         self.assertEqual(str(caught.exception), "test_callback_endpoint")
         ingestion.validate_endpoint("https://example.com/a2a")
 
