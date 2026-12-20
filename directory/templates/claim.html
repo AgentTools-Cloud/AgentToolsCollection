@@ -33,11 +33,13 @@
     </table>
     <pre class="text-xs bg-slate-50 border border-slate-200 rounded p-3 mt-3 overflow-x-auto mono">{"agentToolsVerify":"&lt;TOKEN&gt;"}</pre>
     <p class="text-sm mt-2">Use public HTTPS on port 443. Private credentials, private addresses and redirects cannot supply proof.</p>
-    <p class="text-sm mt-2">Shared platforms require a service URL claim; they cannot be claimed as a whole host.</p>
+    <p class="text-sm mt-2">A hostname where unrelated publishers each have their own path, such as a gateway or a marketplace,
+      requires a service URL claim; it cannot be claimed as a whole host.</p>
   </div>
   <div id="whole-host">
     <h2 class="text-lg font-semibold text-slate-900 mb-2">Claim a whole host</h2>
-    <p class="text-sm">Use this only when you control the entire host. Verification covers its listings across x402, MCP and A2A.</p>
+    <p class="text-sm">Use this only when you control the entire host. Verification covers its listings across x402, MCP and A2A.
+      Your own subdomain on a hosting platform, such as <span class="mono">your-app.vercel.app</span>, counts as a whole host.</p>
     <table class="w-full text-sm mt-3">
       <thead><tr class="text-left"><th class="py-2 pr-4">Method</th><th class="py-2">Publish the proof</th></tr></thead>
       <tbody>

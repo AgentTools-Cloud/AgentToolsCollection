@@ -968,6 +968,14 @@ class ClaimMethodRecommendationTests(OwnershipFixture):
         self.assertIn('value="auto" selected', page)
         self.assertNotIn("(easiest)", page)
 
+    def test_pages_say_a_platform_subdomain_is_a_whole_host(self):
+        _, account = self.submit_claim("my-app.hosting.example", ["x402", "mcp", "a2a"], method="wellknown_file")
+        for page in (account, self.client.get("/docs/claim").text):
+            text = " ".join(page.split())
+            self.assertNotIn("Shared platforms", text)
+            self.assertIn("Your own subdomain on a hosting platform", text)
+            self.assertIn("A hostname where unrelated publishers each have their own path", text)
+
 
 class PendingClaimRecheckTests(OwnershipFixture):
     def setUp(self):
