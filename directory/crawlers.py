@@ -2705,6 +2705,38 @@ def _quoted_terms(live_quotes) -> dict[tuple[str, str], list]:
     return terms
 
 
+# A declared request body is kept with its route, and shown as the route's example, up to this size.
+EXAMPLE_BODY_MAX = 2048
+
+
+def _example_body(body):
+    """`body` as stored JSON when it is an object small enough to show, else None."""
+    if not isinstance(body, dict):
+        return None
+    try:
+        encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return json.loads(encoded) if len(encoded.encode("utf-8")) <= EXAMPLE_BODY_MAX else None
+
+
+def _quoted_bodies(live_quotes) -> dict[tuple[str, str], dict]:
+    """The declared body each POST resource quoted for: (exact URL, "POST") -> body.
+
+    From verify_x402's live_quotes: the descriptor's probe_body for the route, kept only where
+    the unpaid request that carried it was answered with the route's 402.
+    """
+    bodies: dict[tuple[str, str], dict] = {}
+    for quote in live_quotes or []:
+        if not isinstance(quote, dict) or str(quote.get("method") or "").upper() != "POST":
+            continue
+        body = _example_body(quote.get("probe_body"))
+        key = (_bazaar_mod.key(quote.get("url")), "POST")
+        if body is not None and key[0] and key not in bodies:
+            bodies[key] = body
+    return bodies
+
+
 def _may_take_post(response) -> bool:
     """False only when a 405 names the methods it allows and POST is not one of them."""
     if response.status_code != 405:
@@ -2790,6 +2822,7 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
     advertised_total = 0
     said = _quoted_descriptions(live_quotes)
     quoted = _quoted_terms(live_quotes)
+    bodies = _quoted_bodies(live_quotes)
     for res in advertised:
         if isinstance(res, str):
             res_url, method, accepts, desc = res.strip(), None, None, None
@@ -2871,6 +2904,11 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
             sample["accepts_source"] = "402"
         elif entry["copy_accepts"]:
             sample["accepts"] = entry["copy_accepts"][:5]
+        # A POST route that wants input before it quotes answers a bare request with an input
+        # error: the call shown for it needs the body its descriptor declares (Plutonus,
+        # 2026-12-21: /v1/douyin-scraper says 400 to an empty POST and 402 to its probe_body).
+        if asked in bodies:
+            sample["probe_body"] = bodies[asked]
         samples.append(sample)
 
     if not samples:
@@ -3128,6 +3166,12 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 # and the listing page prices each resource from its own terms.
                 if isinstance(challenge.get("accepts"), list) and challenge["accepts"]:
                     quote["accepts"] = challenge["accepts"][:5]
+                # The body the descriptor declares for an unpaid request, when this quote is
+                # the answer to it: the seller's own example of calling the route.
+                if res_method == "POST" and probe_body is not None:
+                    kept = _example_body(probe_body)
+                    if kept is not None:
+                        quote["probe_body"] = kept
                 live_quotes.append(quote)
                 is_template = is_url_template(res_url)
                 own = bool(own_key) and _endpoint_url_key(res_url) == own_key

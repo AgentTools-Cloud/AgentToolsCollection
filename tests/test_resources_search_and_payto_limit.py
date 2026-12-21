@@ -151,6 +151,257 @@ class ResourcesTextSearch(_TempDB):
         self.assertIn("endpoint number 599", t)
 
 
+SITE = "https://two.example"
+USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+VIDEOS, CHECK = SITE + "/v1/video-search", SITE + "/v1/redirect-check"
+VIDEO_BODY = {"keyword": "tea", "max_results": 1}
+CHECK_BODY = {"source_url": "https://example.com/"}
+
+
+def two_routes():
+    """A site that sells two unrelated APIs. Its listing sits at one of them."""
+    terms = lambda scheme, amount: [{"scheme": scheme, "network": "eip155:8453", "amount": amount,  # noqa: E731
+                                     "asset": USDC, "payTo": PAY}]
+    return [
+        {"url": VIDEOS, "kind": "x402-resource", "method": "POST", "accepts": terms("upto", "2500"),
+         "description": "Search public short videos and image posts by keyword.", "probe_body": dict(VIDEO_BODY)},
+        {"url": CHECK, "kind": "x402-resource", "method": "POST", "accepts": terms("exact", "3000"),
+         "description": "Check whether a URL redirects to the expected target."},
+    ]
+
+
+def listing(url=CHECK, routes=None, **more):
+    routes = two_routes() if routes is None else routes
+    row = {"url": url, "resource_samples": routes}
+    row.update(more)
+    db._apply_resource_prices(row)
+    return row
+
+
+class MatchedRoutes(unittest.TestCase):
+    """Which of a listing's paid routes the words of a query single out (db.matched_routes)."""
+
+    def names(self, row, query):
+        return [route["url"] for route in db.matched_routes(row, query)]
+
+    def test_the_words_of_another_route_name_that_route(self):
+        route, = db.matched_routes(listing(), "short videos")
+        self.assertEqual(route, {
+            "url": VIDEOS, "method": "POST",
+            "description": "Search public short videos and image posts by keyword.",
+            "price_usd": 0.0025, "price_scheme": "upto", "example_body": VIDEO_BODY})
+        # singular for plural and plural for singular, a synonym of the index (find = search), a word of the path
+        for query in ("post", "keywords", "find", "video-search API", "Short VIDEOS for agents"):
+            self.assertEqual(self.names(listing(), query), [VIDEOS], query)
+
+    def test_the_listing_address_stays_the_answer_when_it_matches_as_well_or_nothing_does(self):
+        row = listing()
+        for query in ("redirect target",        # its own words
+                      "check short",            # one word each: the listing address is among the best
+                      "two apis",               # words of the listing, of no route
+                      "v1", "keyword url v1",   # v1 is in every route and tells none apart; one word each
+                      "the api for a service",  # stop words only
+                      "", None):
+            self.assertEqual(self.names(row, query), [], query)
+        # The same site listed at its other route: the same query now names the verifier.
+        self.assertEqual(self.names(listing(url=VIDEOS), "redirect target"), [CHECK])
+        self.assertEqual(self.names(listing(url=VIDEOS), "short videos"), [])
+        # A trailing slash is the same address.
+        self.assertEqual(self.names(listing(url=CHECK + "/"), "redirect target"), [])
+
+    def test_one_word_of_a_long_question_does_not_name_a_route(self):
+        row = listing(name="Two APIs")
+        # A search by a whole sentence finds listings by any of its words. Half of them, or none.
+        for query in ("view completed call transcript videos",          # 1 of 5
+                      "convert short clips to slides quickly",          # 1 of 6
+                      "videos about cooking recipes"):                  # 1 of 3
+            self.assertEqual(self.names(row, query), [], query)
+        for query in ("short videos about cooking recipes",             # 2 of 4
+                      "can you get me your short videos please",        # filler words do not count
+                      "posts by keyword"):
+            self.assertEqual(self.names(row, query), [VIDEOS], query)
+
+    def test_words_of_the_listings_name_do_not_count_against_the_route(self):
+        # The seller's name next to what is wanted: "acme" and "cloud" say which listing, not which route.
+        self.assertEqual(self.names(listing(name="Acme Cloud"), "acme cloud x402 videos"), [VIDEOS])
+        self.assertEqual(self.names(listing(name="Other"), "acme cloud x402 videos"), [])
+        # A name that already has the route's word: the route still wins by that word.
+        self.assertEqual(self.names(listing(name="Video search and redirect check"), "video"), [VIDEOS])
+
+    def test_a_listing_at_a_free_address_names_its_paid_route(self):
+        row = listing(url=SITE + "/a2a")
+        self.assertEqual(self.names(row, "redirect"), [CHECK])
+        self.assertEqual(self.names(row, "agent"), [])
+        # A word that every route has does not pick the first of them.
+        self.assertEqual(self.names(row, "v1"), [])
+        self.assertEqual(self.names(row, "v1 redirect"), [CHECK])
+        # Its only paid route, by that route's words.
+        self.assertEqual(self.names(listing(url=SITE + "/a2a", routes=two_routes()[:1]), "videos"), [VIDEOS])
+
+    def test_routes_that_match_equally_come_in_the_sellers_order_and_are_capped(self):
+        routes = [{"url": "%s/v1/quote/%s" % (SITE, coin), "description": "Price of %s" % coin}
+                  for coin in ("btc", "eth", "sol", "doge", "ada")] + [{"url": SITE + "/v1/health"}]
+        row = listing(url=SITE + "/v1/health", routes=routes)
+        self.assertEqual(self.names(row, "price"), [SITE + "/v1/quote/btc", SITE + "/v1/quote/eth", SITE + "/v1/quote/sol"])
+        self.assertEqual(self.names(row, "eth price"), [SITE + "/v1/quote/eth"])
+        self.assertEqual(len(db.matched_routes(row, "price", limit=5)), 5)
+
+    def test_an_address_template_is_marked_and_comes_after_an_address_that_can_be_called(self):
+        routes = [{"url": SITE + "/v1/pools/{id}", "method": "get", "description": "Pool details"},
+                  {"url": SITE + "/v1/pools/:id/fees", "method": "GET-OR-POST", "description": "Pool fees"},
+                  {"url": SITE + "/v1/pools", "description": "Pool list"},
+                  {"url": SITE + "/v1/health"}]
+        named = db.matched_routes(listing(url=SITE + "/v1/health", routes=routes), "pool")
+        self.assertEqual([(r["url"], r.get("url_template"), r.get("method")) for r in named],
+                         [(SITE + "/v1/pools", None, None), (SITE + "/v1/pools/{id}", True, "GET"),
+                          (SITE + "/v1/pools/:id/fees", True, None)])
+
+    def test_words_in_another_script_and_in_the_query_string_count(self):
+        routes = [{"url": SITE + "/task?task=sentiment", "description": "情感分析 for a text"},
+                  {"url": SITE + "/task?task=summary", "description": "Summarise a text"}]
+        row = listing(url=SITE + "/task?task=summary", routes=routes)
+        self.assertEqual(self.names(row, "sentiment"), [SITE + "/task?task=sentiment"])
+        self.assertEqual(self.names(row, "情感"), [SITE + "/task?task=sentiment"])
+        self.assertEqual(self.names(row, "text"), [])
+
+    def test_a_route_on_another_host_is_not_named(self):
+        routes = two_routes()
+        routes[0]["url"] = "https://elsewhere.example/v1/video-search"
+        self.assertEqual(self.names(listing(routes=routes), "short videos"), [])
+        self.assertEqual(self.names({"url": "", "resource_samples": two_routes()}, "short videos"), [])
+        self.assertEqual(self.names({"url": CHECK, "resource_samples": None}, "short videos"), [])
+        # Addresses that do not parse are passed over, wherever they stand.
+        odd = [{"url": "https://[two.example/v1/video-search", "description": "short videos"}, "not a route", None]
+        self.assertEqual(self.names(listing(routes=odd + two_routes()), "short videos"), [VIDEOS])
+        self.assertEqual(self.names({"url": "https://[two.example/x", "resource_samples": two_routes()}, "short videos"), [])
+
+    def test_the_example_is_the_descriptors_body_else_what_the_402_declares(self):
+        from directory import bazaar
+        routes = two_routes()
+        del routes[0]["probe_body"]
+        row = listing(url=SITE + "/a2a", routes=routes + [{"url": SITE + "/v1/rates", "description": "Exchange rates"}])
+        self.assertNotIn("example_body", db.matched_routes(row, "videos")[0])
+        row["declared"] = {
+            bazaar.key(VIDEOS): {"decl": {"type": "http", "method": "POST", "body_type": "json", "body": {"q": "tea"}}},
+            bazaar.key(SITE + "/v1/rates"): {"decl": {"type": "http", "method": "GET", "query_params": {"base": "usd"}}}}
+        self.assertEqual(db.matched_routes(row, "videos")[0]["example_body"], {"q": "tea"})
+        rates, = db.matched_routes(row, "exchange rates")
+        self.assertEqual((rates["method"], rates["example_url"]), ("GET", SITE + "/v1/rates?base=usd"))
+        self.assertNotIn("example_body", rates)
+        # The body the descriptor declares, where the route quoted for it, comes first.
+        row["resource_samples"][0]["probe_body"] = dict(VIDEO_BODY)
+        self.assertEqual(db.matched_routes(row, "videos")[0]["example_body"], VIDEO_BODY)
+
+
+class MatchedRouteInSearch(_TempDB):
+    """A search that finds a listing by the words of one paid route answers with that route."""
+
+    def setUp(self):
+        super().setUp()
+        with db.writer() as c:
+            db.upsert_service(c, {
+                "slug": "two", "name": "Two APIs", "url": CHECK, "source": "fixture", "source_id": "two",
+                "description": "A video search API and a redirect checker.", "chains": ["base"],
+                "price_min": 0.0025, "price_max": 0.003, "currency": "USDC",
+                "resource_count": 2, "resource_samples": two_routes(),
+                "resources_text": db.resources_text(two_routes())})
+            db.upsert_service(c, {"slug": "other", "name": "Short videos elsewhere", "url": "https://o.example/x",
+                                  "description": "unrelated", "source": "fixture", "source_id": "o"})
+            c.execute("UPDATE services SET health='ok'")
+        app = FastAPI()
+        app.include_router(routes.router)
+        self.client = TestClient(app)
+
+    def row(self, query, **options):
+        with closing(db.connect(read_only=True)) as c:
+            return next(r for r in db.search(c, q=query, limit=10, **options) if r["slug"] == "two")
+
+    def test_the_search_row_carries_the_route_only_where_asked_for(self):
+        self.assertNotIn("matched_resources", self.row("short videos"))
+        named = self.row("short videos", with_routes=True)["matched_resources"]
+        self.assertEqual([(r["url"], r["method"], r["price_usd"], r["price_scheme"], r["example_body"]) for r in named],
+                         [(VIDEOS, "POST", 0.0025, "upto", VIDEO_BODY)])
+        self.assertNotIn("matched_resources", self.row("redirect target", with_routes=True))
+        self.assertNotIn("matched_resources", self.row("two apis", with_routes=True))
+
+    def test_a_host_with_several_listings_keeps_each_at_its_own_address(self):
+        # A gateway or a marketplace: the routes its descriptor lists are the host's, not one listing's.
+        for other in ("https://two.example/v1/another", "https://www.two.example/x", "http://two.example/y"):
+            with db.writer() as c:
+                db.upsert_service(c, {"slug": "second", "name": "Second", "url": other,
+                                      "source": "fixture", "source_id": "second"})
+            self.assertNotIn("matched_resources", self.row("short videos", with_routes=True), other)
+            with db.writer() as c:
+                c.execute("DELETE FROM services WHERE slug='second'")
+        # A host whose name only begins the same is another site.
+        with db.writer() as c:
+            db.upsert_service(c, {"slug": "second", "name": "Second", "url": "https://two.example.evil.test/v1",
+                                  "source": "fixture", "source_id": "second"})
+        self.assertIn("matched_resources", self.row("short videos", with_routes=True))
+
+    def test_a_failure_while_naming_routes_leaves_the_search_result_as_it_was(self):
+        with patch.object(db, "matched_routes", side_effect=RuntimeError("boom")), self.assertLogs("directory.db", "ERROR"):
+            row = self.row("short videos", with_routes=True)
+        self.assertEqual(row["url"], CHECK)
+        self.assertNotIn("matched_resources", row)
+
+    def test_the_x402_search_api_lists_the_route_and_keeps_the_listing_address(self):
+        found = {s["slug"]: s for s in self.client.get("/api/v1/search", params={"q": "short videos"}).json()["services"]}
+        self.assertEqual(found["two"]["url"], CHECK)
+        self.assertEqual([r["url"] for r in found["two"]["matched_resources"]], [VIDEOS])
+        self.assertNotIn("matched_resources", found["other"])
+        own, = self.client.get("/api/v1/search", params={"q": "redirect target"}).json()["services"]
+        self.assertNotIn("matched_resources", own)
+
+    def test_the_unified_search_answers_with_the_route_to_call(self):
+        def item(query):
+            body = self.client.get("/api/v1/resources/search", params={"q": query}).json()
+            return next(r for r in body["resources"] if r["slug"] == "two")
+
+        videos = item("short videos")
+        self.assertEqual((videos["endpoint_url"], videos["listing_endpoint_url"]), (VIDEOS, CHECK))
+        self.assertEqual((videos["call_hint"]["http_x402"]["url"], videos["call_hint"]["http_x402"]["method"]),
+                         (VIDEOS, "POST"))
+        self.assertEqual(videos["matched_resources"][0]["example_body"], VIDEO_BODY)
+        # A search for the other API, and one for the site, still answer with the listing address.
+        for query in ("redirect target", "two apis"):
+            own = item(query)
+            self.assertEqual(own["endpoint_url"], CHECK, query)
+            self.assertEqual(own["call_hint"]["http_x402"]["url"], CHECK, query)
+            self.assertNotIn("matched_resources", own)
+            self.assertNotIn("listing_endpoint_url", own)
+
+    def test_a_template_route_is_listed_but_the_listing_address_stays_the_one_to_call(self):
+        with db.writer() as c:
+            samples = [{"url": SITE + "/v1/pools/{id}", "method": "GET", "description": "Liquidity pool details"}] + two_routes()
+            c.execute("UPDATE services SET resource_samples=?, resources_text=? WHERE slug='two'",
+                      (json.dumps(samples), db.resources_text(samples)))
+        body = self.client.get("/api/v1/resources/search", params={"q": "liquidity pool"}).json()
+        item = next(r for r in body["resources"] if r["slug"] == "two")
+        self.assertEqual((item["endpoint_url"], item["call_hint"]["http_x402"]["url"]), (CHECK, CHECK))
+        self.assertNotIn("listing_endpoint_url", item)
+        self.assertEqual([(r["url"], r["url_template"]) for r in item["matched_resources"]],
+                         [(SITE + "/v1/pools/{id}", True)])
+
+    def test_the_mcp_copy_of_a_listing_keeps_its_mcp_address(self):
+        from directory import resources
+        row = dict(self.row("short videos", with_routes=True), mcp_url=SITE + "/mcp")
+        self.assertEqual(resources.normalize_service(row)["endpoint_url"], VIDEOS)
+        as_mcp = resources.normalize_service(row, as_mcp=True)
+        self.assertEqual((as_mcp["type"], as_mcp["endpoint_url"]), ("mcp", SITE + "/mcp"))
+        self.assertNotIn("matched_resources", as_mcp)
+
+    def test_the_broker_and_the_ask_candidates_name_the_route(self):
+        from directory import ask, resources
+        with closing(db.connect(read_only=True)) as c:
+            pick = next(p for p in resources.broker_recommend(c, "short videos")["recommendations"] if p["slug"] == "two")
+            cards_ = ask._retrieve_rows(c, "short videos", candidate_limit=5, category=None, chain=None,
+                                        health=None, min_confidence=None, has_mcp=False)
+        self.assertEqual((pick["call_hint"]["http_x402"]["url"], pick["matched_resources"][0]["url"]), (VIDEOS, VIDEOS))
+        self.assertNotIn("endpoint_url", pick)
+        self.assertEqual(next(r for r in cards_ if r["slug"] == "two")["matched_resources"][0]["url"], VIDEOS)
+
+
 class MCPKeywordSearch(_TempDB):
     def add_mcp(self, slug, name, **fields):
         with db.writer() as connection:

@@ -250,7 +250,9 @@ def _route_example(row: dict[str, Any], route: dict[str, Any], price_hint: str) 
         else "(price advertised in the 402 response)")
     example = {'url': route['url'], 'method': route['method'],
                'basis': 'seller_declaration' if declared else 'descriptor'}
-    comment = ("# expect HTTP 402 Payment Required " + hint if declared
+    # The descriptor's body is kept with a route only where the route answered it with its 402.
+    quoted = body is not None and body == descriptor_body(row, route['url'])
+    comment = ("# expect HTTP 402 Payment Required " + hint if declared or quoted
                else "# a paid route this origin advertises; our check has not confirmed its 402")
     return example, (target, route['method'], body), declared, comment
 
@@ -275,6 +277,22 @@ def unconfirmed_address_request(row: dict[str, Any]) -> tuple[str, str, str | No
         # an address that turns out not to be gated would act on it.
         return None
     return target, method, body
+
+
+def descriptor_body(row: dict[str, Any], url: str) -> str | None:
+    """The request body the seller's descriptor declares for `url`, encoded as the example shows it.
+
+    The daily read keeps it with the route only where the unpaid POST that carried it was answered
+    with the route's 402 (crawlers.fetch_wellknown_resources)."""
+    for sample in _samples(row):
+        body = sample.get('probe_body')
+        if (isinstance(body, dict) and body and str(sample.get('method') or '').upper() == 'POST'
+                and exact_endpoint(str(sample.get('url') or '')) == exact_endpoint(url)):
+            try:
+                return json.dumps(body, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(',', ':'))
+            except (TypeError, ValueError, RecursionError):
+                return None
+    return None
 
 
 def primary_json_body(row: dict[str, Any], url: str) -> str | None:
@@ -458,6 +476,12 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
                     f"availability check got HTTP {checked} here, not 402." if advertised
                     else f"Our last availability check got HTTP {checked} at the listing address, not 402, "
                          "and no other paid route with a known method is on record.")
+        if note is None and command[2] is not None and command[2] == descriptor_body(row, command[0]):
+            # Without this body the address answers with an input error, not its 402 (Plutonus,
+            # 2026-12-21): say where the example's input comes from.
+            note = ("The request body is the one the seller's descriptor (/.well-known/x402) declares for an "
+                    "unpaid request to this address; the address answered it with its 402 when we last read "
+                    "the descriptor.")
         out["http_x402"] = {
             "url": url,
             "method": primary_method,

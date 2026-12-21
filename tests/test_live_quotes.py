@@ -476,6 +476,37 @@ class ListedTwiceTests(unittest.TestCase):
         self.assertEqual([(s["method"], s["description"]) for s in self._read(_twice_site(), quotes=False)["resource_samples"]],
                          [("POST", TWICE_WORDS["/search"]), ("POST", TWICE_WORDS["/check"])])
 
+    def test_a_post_route_keeps_the_declared_body_it_quoted_for(self):
+        with _online(_twice_site()):
+            verdict = crawlers.verify_x402(ORIGIN + "/check")
+        self.assertEqual({q["url"]: q.get("probe_body") for q in verdict["live_quotes"]},
+                         {ORIGIN + "/search": {"keyword": "tea", "max_results": 1},
+                          ORIGIN + "/check": {"source_url": "https://example.com/"}})
+        search, check = self._read(_twice_site())["resource_samples"]
+        # /search answers 400 without this body: the call shown for it needs it.
+        self.assertEqual(search["probe_body"], {"keyword": "tea", "max_results": 1})
+        self.assertEqual(check["probe_body"], {"source_url": "https://example.com/"})
+        # Read without quotes, nothing shows that the body gets a 402: it is not kept.
+        self.assertEqual([s.get("probe_body") for s in self._read(_twice_site(), quotes=False)["resource_samples"]],
+                         [None, None])
+
+    def test_a_body_is_kept_only_where_it_was_declared_sent_and_answered(self):
+        big = {"text": "x" * crawlers.EXAMPLE_BODY_MAX}
+        entries = [{"url": ORIGIN + "/check", "method": "POST", "probe_body": big},     # too large to show
+                   {"url": ORIGIN + "/plain", "method": "POST"},                        # declares none
+                   {"url": ORIGIN + "/empty", "method": "POST", "probe_body": {}},      # declares an empty one
+                   {"url": ORIGIN + "/search", "method": "POST", "probe_body": {"max_results": 1}}]  # not answered
+        site = _twice_site(entries=entries)
+
+        def handle(request):
+            if request.url.path in ("/plain", "/empty"):
+                request = httpx.Request(request.method, ORIGIN + "/check", content=request.content)
+            return site(request)
+        by_path = {s["url"][len(ORIGIN):]: s for s in self._read(handle)["resource_samples"]}
+        self.assertEqual({path: s.get("probe_body", "none") for path, s in by_path.items()},
+                         {"/check": "none", "/plain": "none", "/empty": {}, "/search": "none"})
+        self.assertEqual([by_path[p]["accepts_source"] for p in ("/check", "/plain", "/empty")], ["402"] * 3)
+
     def test_two_methods_of_one_address_are_not_merged(self):
         entries = [{"url": ORIGIN + "/check", "method": "GET"},
                    {"url": ORIGIN + "/check", "method": "POST", "description": "The POST call."}]
@@ -563,6 +594,14 @@ class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
         self.assertIn("Includes metered prices", page)
         self.assertIn("up to $0.0025 / call · metered", page)
         self.assertIn("> $0.003 / call <", page)
+        # Each route shows the body its descriptor declares: /search answers 400 without it.
+        import html
+        page = html.unescape(page)
+        self.assertIn('example input: <code class="mono break-all text-slate-700">{"keyword": "tea", "max_results": 1}</code>', page)
+        self.assertIn('--data \'{"source_url":"https://example.com/"}\'', page)
+        self.assertIn("declares for an unpaid request to this address", page)
+        self.assertEqual([s.get("probe_body") for s in json.loads(row["resource_samples"])],
+                         [{"keyword": "tea", "max_results": 1}, {"source_url": "https://example.com/"}])
 
     def test_a_listing_read_when_yesterday_s_pass_ended_is_read_again_today(self):
         from directory import reverify_x402

@@ -407,6 +407,12 @@ def _sample_declarations(svc):
         url = r.get("url") if isinstance(r, dict) else None
         decl = bazaar.for_url(svc, url) if url else None
         if not decl:
+            # No declaration in the route's 402: the body its descriptor declares for an
+            # unpaid request, kept because the route quoted for it.
+            body = r.get("probe_body") if isinstance(r, dict) else None
+            if url and isinstance(body, dict) and body:
+                text = json.dumps(body, ensure_ascii=False, sort_keys=True)
+                out[url] = {"method": None, "example": text if len(text) <= 300 else text[:297] + "..."}
             continue
         item = {"method": decl.get("method") or ("MCP" if decl.get("type") == "mcp" else None)}
         example = decl.get("query_params") if decl.get("method") in ("GET", "HEAD", "DELETE") else decl.get("body")
@@ -1088,12 +1094,18 @@ def api_search(
     declared_method: str | None = Query(default=None, pattern="^(?i:GET|POST|PUT|PATCH|DELETE|HEAD)$",
                                         description="Only services with a declared resource using this HTTP method."),
 ):
-    """Agent-friendly search across the x402 service directory."""
+    """Agent-friendly search across the x402 service directory.
+
+    One site is one listing and its paid addresses are its routes. When the words of `q` are
+    those of some routes rather than of the listing address, the result carries them in
+    `matched_resources`, best first: each with `url`, `method`, `description`, its own
+    `price_usd` and, where the seller gives one, `example_body`. Call that route, not `url`.
+    """
     with _conn() as c:
         services = db.search(c, q=q, category=category, chain=chain,
                              region=region, health=health, sort=sort,
                              limit=limit, offset=offset, declared=declared,
-                             declared_method=declared_method)
+                             declared_method=declared_method, with_routes=True)
         db.attach_known_listings(c, "x402", services)
         exact_name_groups = directory_resources.exact_name_groups(
             c, q, (item.get("name") for item in services))
@@ -1423,7 +1435,13 @@ def api_resources_search(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=MAX_SEARCH_OFFSET),
 ):
-    """Unified search across x402 services, MCP servers and A2A agents."""
+    """Unified search across x402 services, MCP servers and A2A agents.
+
+    `endpoint_url` is the address to call. For an x402 listing with several paid routes it is
+    the route whose own words match `q` best, when that is not the listing address; the result
+    then lists the matching routes in `matched_resources` (`url`, `method`, `description`,
+    `price_usd`, `example_body`) and keeps the listing address in `listing_endpoint_url`.
+    """
     with _conn() as c:
         out = directory_resources.unified_search(
             c, q=q, protocol=protocol, chain=chain, health=health,

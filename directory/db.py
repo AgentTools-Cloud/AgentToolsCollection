@@ -2450,6 +2450,181 @@ def _match_reason(row: dict, q: str | None) -> list[str]:
     return reasons
 
 
+_ROUTE_WORD = re.compile(r"[^\W_]+")
+# Routes named with one search result.
+MATCHED_ROUTES_MAX = 3
+
+
+def _route_address(url) -> str:
+    """Address identity that also ignores one trailing slash, like cards._address."""
+    identity = exact_endpoint(str(url or "").strip())
+    return identity if "?" in identity else identity.rstrip("/")
+
+
+def _singular(word: str) -> str:
+    """A plain plural as its singular. The index stems words; a route's words are compared here."""
+    if len(word) > 4 and word.isascii() and word.isalpha():
+        if word.endswith("ies"):
+            return word[:-3] + "y"
+        if word.endswith(("ches", "shes", "sses", "xes", "zes")):
+            return word[:-2]
+        if word.endswith("s") and not word.endswith(("ss", "us", "is")):
+            return word[:-1]
+    return word
+
+
+def _url_host(url) -> str:
+    try:
+        return (urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _route_text(sample: dict) -> str:
+    """What a route says of itself: its path and query, then its description, lower-cased."""
+    url = str(sample.get("url") or "").strip()
+    path = re.sub(r"^[a-z][a-z0-9+.-]*://[^/?#]*", "", url, flags=re.I)
+    return (path + " " + str(sample.get("description") or "")).lower()
+
+
+def _route_is_template(url) -> bool:
+    from .ingestion import is_url_template
+    return is_url_template(str(url or ""))
+
+
+def _public_route(row: dict, sample: dict) -> dict:
+    """One paid route as a search result names it: where, how, what it costs and an example."""
+    from . import bazaar
+    url = str(sample.get("url") or "").strip()
+    declared = bazaar.for_url(row, url)
+    declared = declared if isinstance(declared, dict) and declared.get("type") == "http" else None
+    method = str(sample.get("method") or (declared or {}).get("method") or "").upper()
+    out: dict[str, Any] = {"url": url}
+    if _route_is_template(url):
+        # /pools/{id}, /pools/:id: the shape of an address, to be filled in before it is called.
+        out["url_template"] = True
+    if method in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+        out["method"] = method
+    if sample.get("description"):
+        out["description"] = str(sample["description"])[:300]
+    for field in ("price_usd", "price_max_usd", "price_scheme"):
+        if sample.get(field) is not None:
+            out[field] = sample[field]
+    if method == "POST":
+        # The body the seller's descriptor declares and the route quoted for, else the one its
+        # own 402 gives (x402 bazaar extension): the same order the call example follows.
+        if isinstance(sample.get("probe_body"), dict):
+            out["example_body"] = sample["probe_body"]
+        elif declared and declared.get("method") == "POST" and bazaar.probe_body(declared) is not None:
+            out["example_body"] = declared["body"]
+    elif method == "GET" and declared and declared.get("method") == "GET":
+        example = bazaar.query_url(url, declared)
+        if example != url:
+            out["example_url"] = example
+    return out
+
+
+# Words of a question that say nothing about what is asked for. A route is named when it has
+# at least half of the query's other words, so these must not count among them.
+_ROUTE_STOPWORDS = _FTS_STOPWORDS | {
+    "about", "access", "all", "any", "are", "as", "at", "be", "by", "can", "do", "does", "fetch",
+    "from", "get", "give", "how", "i", "into", "is", "it", "its", "me", "my", "need", "on", "or",
+    "our", "per", "please", "retrieve", "some", "that", "their", "this", "use", "using", "via",
+    "want", "we", "what", "when", "where", "which", "who", "you", "your",
+}
+
+
+def matched_routes(row: dict, q: str | None, limit: int = MATCHED_ROUTES_MAX) -> list[dict]:
+    """The paid routes of a listing that the words of a query single out, best first.
+
+    One site is one listing; its paid addresses are the listing's routes, and the listing
+    address is one of them or a free page. A search that found the listing by the words of
+    one route was still answered with the listing address (Plutonus, 2026-12-21: a search for
+    "Douyin" returned the address of its redirect verifier, the other of its two routes; 7,716
+    of 13,758 listings had more than one stored route).
+
+    Each word of the query (stop words aside, synonyms included) counts for the routes whose
+    path or description has it; a word that every route has tells none apart and is left out.
+    The routes with the most words are returned, in the seller's order (address templates
+    last), when that is at least half of the query's words that the listing's name does not
+    already account for. Nothing is returned when no route gets that far, or when the listing
+    address is among the best: it then stays the answer. A long question finds listings by any
+    one of its words; a route is not named on the strength of one word in five.
+    """
+    tokens: list[str] = []
+    for token in _query_tokens(q or ""):
+        if token not in _ROUTE_STOPWORDS and token not in tokens:
+            tokens.append(token)
+    tokens = tokens[:12]
+    samples = row.get("resource_samples")
+    host = _url_host(row.get("url"))
+    routes = [sample for sample in samples if isinstance(sample, dict)
+              and str(sample.get("url") or "").lower().startswith(("http://", "https://"))
+              and _url_host(sample["url"]) == host
+              ] if isinstance(samples, list) and host else []
+    if not tokens or not routes:
+        return []
+    texts = [_route_text(sample) for sample in routes]
+    words = [{_singular(word) for word in _ROUTE_WORD.findall(text)} for text in texts]
+
+    def has(text: str, known: set, variant: str) -> bool:
+        variant = variant.lower()
+        # A phrase or a word in another script is looked for as written.
+        if not variant.isascii() or not variant.isalnum():
+            return variant in text
+        return _singular(variant) in known
+
+    name = str(row.get("name") or "").lower()
+    name_words = {_singular(word) for word in _ROUTE_WORD.findall(name)}
+    unnamed = 0
+    scores = [0] * len(routes)
+    for token in tokens:
+        variants = _SYNONYM_MAP.get(token) or [token]
+        unnamed += not any(has(name, name_words, variant) for variant in variants)
+        hits = [i for i in range(len(routes)) if any(has(texts[i], words[i], variant) for variant in variants)]
+        if not hits or (len(routes) > 1 and len(hits) == len(routes)):
+            continue
+        for i in hits:
+            scores[i] += 1
+    best = max(scores)
+    if not best or best * 2 < unnamed:
+        return []
+    here = _route_address(row.get("url"))
+    picked = [i for i, score in enumerate(scores) if score == best]
+    if any(_route_address(routes[i]["url"]) == here for i in picked):
+        return []
+    picked.sort(key=lambda i: _route_is_template(routes[i]["url"]))
+    return [_public_route(row, routes[i]) for i in picked[:max(1, int(limit))]]
+
+
+def _alone_on_site(conn, row: dict) -> bool:
+    """The listing is the only x402 listing of its host ("www." aside).
+
+    Where a host carries several listings (a gateway, a marketplace, sellers paid at different
+    addresses), each of them is one of the host's services and the routes its descriptor lists
+    belong to the host: none of them is this listing's to be answered with.
+    """
+    try:
+        parts = urlparse(str(row.get("url") or ""))
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = ":%d" % parts.port if parts.port else ""
+    except ValueError:
+        return False
+    if not host:
+        return False
+    site = host[4:] if host.startswith("www.") else host
+    for scheme in ("https", "http"):
+        for name in (site, "www." + site):
+            clause, params = _authority_prefix("url", "%s://%s%s/" % (scheme, name, port))
+            for other in conn.execute("SELECT id, url FROM services WHERE " + clause, params):
+                if other["id"] == row.get("id"):
+                    continue
+                there = _url_host(other["url"])
+                if (there[4:] if there.startswith("www.") else there) == site:
+                    return False
+    return True
+
+
 def _add_service_chain_filter(where, params, chain):
     if not chain:
         return
@@ -2464,13 +2639,17 @@ def _add_service_chain_filter(where, params, chain):
 def search(conn, q=None, category=None, chain=None, region=None, health=None,
            min_confidence=None, has_mcp: bool = False,
            limit=50, offset=0, sort: str = "default",
-           declared: bool = False, declared_method: str | None = None):
+           declared: bool = False, declared_method: str | None = None,
+           with_routes: bool = False):
     """Search the directory.
 
     Returns a list of dict rows. Each row gets two extra synthetic fields:
       - match_snippet : FTS5 snippet of the matched text (only when q given)
       - match_reason  : list[str] of human-readable ranking signals
                         (e.g. ["health=ok", "tx_30d=7500", "matched: ..."])
+    With `with_routes`, a row whose paid routes the query singles out also gets
+      - matched_resources : those routes, best first (matched_routes), when the
+                            listing is the only one of its host
     """
     # Select s.* plus an FTS snippet when we have a query. The snippet
     # uses [[ and ]] as match markers (less likely to collide with code).
@@ -2562,6 +2741,13 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
         if d.get("match_snippet") in (None, "", "…"):
             d.pop("match_snippet", None)
         d["match_reason"] = _match_reason(d, q)
+        if with_routes and q:
+            try:
+                routes = matched_routes(d, q)
+                if routes and _alone_on_site(conn, d):
+                    d["matched_resources"] = routes
+            except Exception:  # noqa: BLE001 - an extra on a result must never break the search
+                logging.getLogger(__name__).exception("matched routes failed for x402 id=%s", d.get("id"))
         out.append(d)
     return out
 

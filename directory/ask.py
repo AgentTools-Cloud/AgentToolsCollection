@@ -222,6 +222,7 @@ def _retrieve_rows(
             min_confidence=min_confidence,
             has_mcp=has_mcp,
             limit=limit,
+            with_routes=True,
         ):
             slug = row.get("slug")
             if slug and slug not in seen:

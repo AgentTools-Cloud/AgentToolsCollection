@@ -156,6 +156,36 @@ class ServiceCardCurrencyTests(unittest.TestCase):
         tokens = shlex.split(cards.build_call_template(row)['http_x402']['curl_probe'], comments=True)
         self.assertEqual(json.loads(tokens[tokens.index('--data') + 1]), body)
 
+    def test_the_descriptors_body_for_a_post_route_is_in_the_example_and_named_as_such(self):
+        body = {'keyword': '防晒', 'max_results': 1}
+        row = {'url': 'https://example.test/search', 'http_status': 402, 'resource_samples': [
+            {'url': 'https://example.test/search', 'method': 'POST', 'probe_body': body},
+            {'url': 'https://example.test/check', 'method': 'POST', 'probe_body': {'source_url': 'https://example.com/'}},
+        ]}
+        tpl = cards.build_call_template(row)['http_x402']
+        tokens = shlex.split(tpl['curl_probe'], comments=True)
+        self.assertEqual((tokens[tokens.index('-X') + 1], tokens[tokens.index('-X') + 2]), ('POST', row['url']))
+        self.assertEqual(json.loads(tokens[tokens.index('--data') + 1]), body)
+        self.assertIn("seller's descriptor (/.well-known/x402) declares", tpl['note'])
+        self.assertEqual(tpl['example'], {'url': row['url'], 'method': 'POST', 'basis': 'availability_check'})
+        # The health probe does not take it for an empty-body probe, and the daily address check does not send it.
+        self.assertFalse(cards.primary_http_request(row)['empty_post_probe'])
+        self.assertIsNone(cards.unconfirmed_address_request(dict(row, http_status=400)))
+        # A body recorded some other way is not called the descriptor's.
+        owner = {'url': 'https://example.test/search', 'http_status': 402, 'call_info': {
+            'primary_url': 'https://example.test/search', 'method': 'POST', 'input_example': body}}
+        self.assertNotIn('note', cards.build_call_template(owner)['http_x402'])
+        # A listing at a free address: the route the example moves to brings its body along.
+        free = dict(row, url='https://example.test/a2a', http_status=200, health_checked=1797114604)
+        tpl = cards.build_call_template(free)['http_x402']
+        tokens = shlex.split(tpl['curl_probe'], comments=True)
+        self.assertEqual((tokens[tokens.index('-X') + 2], json.loads(tokens[tokens.index('--data') + 1])),
+                         ('https://example.test/search', body))
+        self.assertIn('calls a paid route this origin advertises instead', tpl['note'])
+        # The route quoted for that body when the descriptor was read: the example says what to expect.
+        self.assertIn('# expect HTTP 402 Payment Required', tpl['curl_probe'])
+        self.assertEqual(tpl['example']['basis'], 'descriptor')
+
     def test_sibling_and_mismatched_call_info_cannot_supply_post_body(self):
         row = {'url': 'https://example.test/pay', 'call_info': {
             'primary_url': 'https://example.test/other', 'method': 'POST', 'input_example': {'other': True},

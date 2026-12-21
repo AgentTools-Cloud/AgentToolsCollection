@@ -385,6 +385,13 @@ async def search(
       - match_reason  : list[str] of human-readable ranking signals.
       - mcp_url       : populated when the service exposes an MCP endpoint
                         (you can call it directly via streamable-http).
+      - matched_resources : one site is one listing and its paid addresses
+                        are its routes. When `intent` matches the words of
+                        some routes rather than of the listing address,
+                        they are listed here, best first, each with `url`,
+                        `method`, `description`, its own `price_usd` and,
+                        where the seller gives one, `example_body`. Call
+                        that route, not `url`.
     Agents should prefer items with non-null confidence and tx_30d > 0
     unless the user explicitly wants experimental endpoints.
 
@@ -422,6 +429,7 @@ async def search(
             min_confidence=min_confidence,
             has_mcp=has_mcp,
             limit=top_k * 3,  # over-fetch for price filter
+            with_routes=True,
         )
     if max_price_usd is not None:
         items = [
@@ -835,6 +843,12 @@ async def search_resources(
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Unified search across x402 services, MCP servers and A2A agents.
+
+    `endpoint_url` is the address to call. For an x402 listing with several
+    paid routes it is the route whose own words match `intent` best, when
+    that is not the listing address; the item then lists the matching routes
+    in `matched_resources` (`url`, `method`, `description`, `price_usd`,
+    `example_body`) and keeps the listing address in `listing_endpoint_url`.
 
     Args:
         intent: Natural-language query.

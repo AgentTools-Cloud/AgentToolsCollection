@@ -122,6 +122,31 @@ def _short_call_hint(template: dict) -> dict:
     return hint
 
 
+def _name_matched_route(item: dict, row: dict) -> None:
+    """Point a search result at the paid route its query singled out (db.matched_routes).
+
+    The listing address answers for the whole site; the query was about one of its routes, so
+    that route is the address to call. The listing's own address stays in `listing_endpoint_url`.
+    A route written as a template (/pools/{id}) is listed but is not an address to call as it
+    stands: the listing address then stays where it is.
+    """
+    routes = row.get("matched_resources")
+    if not routes:
+        return
+    first = routes[0]
+    item["matched_resources"] = routes
+    if first.get("url_template"):
+        return
+    if "endpoint_url" in item:
+        item["listing_endpoint_url"] = item["endpoint_url"]
+        item["endpoint_url"] = first["url"]
+    hint = (item.get("call_hint") or {}).get("http_x402")
+    if isinstance(hint, dict):
+        hint["url"] = first["url"]
+        if first.get("method"):
+            hint["method"] = first["method"]
+
+
 # ---------------------------------------------------------------------------
 # Normalisers -> unified resource shape
 # ---------------------------------------------------------------------------
@@ -150,6 +175,8 @@ def normalize_service(row: dict, as_mcp: bool = False,
         "call_hint": _short_call_hint(cards.build_call_template(row)),
         "detail_url": f"https://agent-tools.cloud/api/v1/services/{row.get('slug')}",
     }
+    if not as_mcp:
+        _name_matched_route(item, row)
     if include_sort_meta:
         item.update({
             "_search_priority": row.get("search_priority"),
@@ -531,7 +558,7 @@ def unified_search(conn, q: str | None = None, protocol: str | None = None,
 
     if protocol in (None, "x402"):
         for r in db.search(conn, q=q, chain=chain, health=health,
-                           sort=effective_sort, limit=pull):
+                           sort=effective_sort, limit=pull, with_routes=True):
             items.append(normalize_service(r, as_mcp=False, include_sort_meta=effective_sort != "default"))
     if protocol in (None, "mcp"):
         for r in db.search_mcp(conn, q=q, health=health,
@@ -608,7 +635,7 @@ def broker_recommend(conn, q: str, max_price_usd: float | None = None,
     candidates = db.search(
         conn, q=q, chain=chain,
         health="ok" if require_healthy else None,
-        limit=max(limit * 4, 20),
+        limit=max(limit * 4, 20), with_routes=True,
     )
     picks: list[dict] = []
     for row in candidates:
@@ -644,6 +671,7 @@ def broker_recommend(conn, q: str, max_price_usd: float | None = None,
             },
             "detail_url": f"https://agent-tools.cloud/api/v1/services/{row.get('slug')}",
         })
+        _name_matched_route(picks[-1], row)
     picks.sort(key=lambda p: p["score"], reverse=True)
     picks = picks[:limit]
     return {
