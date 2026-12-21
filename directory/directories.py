@@ -403,8 +403,12 @@ def fetch_verantis(gap: float = 0.5) -> list:
             continue
         rails = e.get("rails") or []
         url = next((r.get("sample_url") for r in rails if r.get("sample_url")), None) or f"https://{e.get('host')}"
+        # The feed has no description; its category label stands in for one, except
+        # "Other", which says nothing (49 listings read "Other" on 2026-12-21).
+        label = e.get("category")
         resources.append({
-            "url": url, "name": e.get("name"), "description": e.get("category"),
+            "url": url, "name": e.get("name"),
+            "description": None if str(label or "").strip().lower() == "other" else label,
             "price_usd": e.get("min_price_usd"),
             "chains": [c for c in (_chain(r.get("chain")) for r in rails) if c],
             "protocol": (e.get("protocols") or ["x402"])[0],

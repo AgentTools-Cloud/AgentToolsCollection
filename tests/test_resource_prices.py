@@ -99,6 +99,29 @@ class ResourcePriceTests(unittest.TestCase):
         self.assertEqual([s["price_usd"] for s in card["call"]["resource_samples"]],
                          [1.0, 2.0, 3.0, 5.0])
 
+    def test_an_amount_asked_under_upto_is_a_ceiling(self):
+        upto = dict(_accept(2500), scheme="upto")
+        both = [{"url": "https://example.test/a", "accepts": [upto]},
+                {"url": "https://example.test/b", "accepts": [_accept(3000)]}]
+        for samples, schemes, listing in ((both, ["upto", None], "some"),
+                                          (both[:1], ["upto"], "all"),
+                                          (both[1:], [None], None),
+                                          # a route payable either way has a fixed price
+                                          ([{"url": "https://example.test/a", "accepts": [upto, _accept(2500)]}], [None], None)):
+            with self.subTest(samples=samples):
+                row = _row(price_min=0.0025, price_max=0.003, resource_samples=[dict(s) for s in samples])
+                db._apply_resource_prices(row)
+                self.assertEqual([s.get("price_scheme") for s in row["resource_samples"]], schemes)
+                self.assertEqual(row.get("price_upto"), listing)
+        # No resource is priced: the listing's own payment terms say what its price is.
+        for payment, listing in (({"scheme": "upto", "accepts": [upto]}, "all"), ({"scheme": "exact"}, None), (None, None)):
+            row = _row(resource_samples=[{"url": "https://example.test/a"}], payment=payment)
+            db._apply_resource_prices(row)
+            self.assertEqual(row.get("price_upto"), listing)
+        row = _row(price_min=0.0025, price_max=0.003, resource_samples=both)
+        db._apply_resource_prices(row)
+        self.assertEqual(cards.build_service_card(row)["payment"]["price_upto"], "some")
+
     def test_accept_summary_reads_v2_amount(self):
         summary = crawlers._accept_summary(_accept(3_000_000), "https://example.test/c")
         self.assertEqual(summary["estimated_usd"], 3.0)

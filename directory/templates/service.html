@@ -75,10 +75,13 @@
         {% if svc.price_max and svc.price_max != svc.price_min %}
           ${{ price_text(svc.price_min) }}–${{ price_text(svc.price_max) }} {{ svc.currency or "USDC" }}
         {% else %}
-          ${{ price_text(svc.price_min) }} {{ svc.currency or "USDC" }} / call
+          {% if svc.price_upto == 'all' %}up to {% endif %}${{ price_text(svc.price_min) }} {{ svc.currency or "USDC" }} / call
         {% endif %}
       {% else %}—{% endif %}
     </div>
+    {% if svc.price_min is not none and svc.price_upto %}
+    <div class="text-xs text-slate-500 mt-1">{% if svc.price_upto == 'all' %}Metered (x402 <span class="mono">upto</span>): the most one call can cost; the seller settles what the call used.{% else %}Includes metered prices (x402 <span class="mono">upto</span>), marked “up to” below.{% endif %}</div>
+    {% endif %}
   </div>
 </section>
 
@@ -214,6 +217,7 @@
   <p class="text-xs text-slate-500 mb-4">
     {{ svc.resource_count or svc.resource_samples|length }} resource(s) advertised by this origin.
     Each price below is that resource's own x402 price; the headline price is the range across them.
+    {% if svc.price_upto %}A price marked “up to” is metered (x402 <span class="mono">upto</span>): its 402 names the most one call can cost and the seller settles what the call used.{% endif %}
   </p>
   <div class="space-y-3">
     {% for r in svc.resource_samples %}
@@ -226,7 +230,7 @@
         <code class="text-sm mono break-all text-slate-800">{{ r.url }}</code>
         {% if r.price_usd is defined and r.price_usd is not none %}
         <span class="ml-auto shrink-0 mono text-xs text-slate-700 bg-slate-50 ring-1 ring-slate-200 rounded-md px-2 py-0.5">
-          {% if r.price_max_usd is defined and r.price_max_usd %}${{ price_text(r.price_usd) }}–${{ price_text(r.price_max_usd) }}{% else %}${{ price_text(r.price_usd) }}{% endif %} / call
+          {% if r.price_scheme == 'upto' %}up to {% endif %}{% if r.price_max_usd is defined and r.price_max_usd %}${{ price_text(r.price_usd) }}–${{ price_text(r.price_max_usd) }}{% else %}${{ price_text(r.price_usd) }}{% endif %} / call{% if r.price_scheme == 'upto' %} · metered{% endif %}
         </span>
         {% endif %}
       </div>

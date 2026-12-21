@@ -294,6 +294,21 @@ class CallExampleEvidenceTests(unittest.TestCase):
         del row["resource_samples"][1]["price_usd"]
         self.assertIn("(about 0.004 USDC/call)", probe())
 
+    def test_a_metered_price_is_named_as_a_ceiling(self):
+        probe = lambda row: cards.build_call_template(row)["http_x402"]["curl_probe"]  # noqa: E731
+        # A paid route of a listing at a free address.
+        row = _discovery_listing(price_min=0.001, price_max=0.5)
+        row["resource_samples"][0].update(price_usd=0.0025, price_scheme="upto")
+        self.assertIn("(up to $0.0025/call, metered)", probe(row))
+        # The listing address itself, where the origin sells at several prices and where it sells at one.
+        several = _discovery_listing(http_status=402, price_min=0.0025, price_max=0.003, declared=None, resource_samples=[
+            {"url": LISTING.rstrip("/"), "price_usd": 0.0025, "price_scheme": "upto"},
+            {"url": "https://agent.example.test/check", "method": "POST", "price_usd": 0.003}])
+        self.assertIn("(up to 0.0025 USDC/call, metered)", probe(several))
+        one = _discovery_listing(http_status=402, price_min=0.2, price_max=0.2, price_upto="all", declared=None,
+                                 resource_samples=[])
+        self.assertIn("(up to 0.2 USDC/call, metered)", probe(one))
+
     def test_address_without_a_usable_route_says_what_the_check_saw(self):
         for samples in ([], [{"url": ROUTE}], [{"url": "https://other.example.test/pay", "method": "POST"}]):
             with self.subTest(samples=samples):

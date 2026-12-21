@@ -216,8 +216,9 @@ def seller_form(row: dict[str, Any], url: str) -> dict[str, Any] | None:
     return found
 
 
-def _own_price(row: dict[str, Any], url: str) -> float | None:
-    """The price the listing's resource list gives for `url` itself; None when it gives none."""
+def _own_price(row: dict[str, Any], url: str) -> tuple[float | None, bool]:
+    """The price the listing's resource list gives for `url` itself, None when it gives none, and
+    whether that price is a ceiling (x402 `upto`: the seller settles what the call used)."""
     info = row.get('call_info') if isinstance(row.get('call_info'), dict) else {}
     samples = row.get('resource_samples') or info.get('resource_samples') or []
     for sample in samples if isinstance(samples, list) else []:
@@ -225,8 +226,8 @@ def _own_price(row: dict[str, Any], url: str) -> float | None:
             continue
         price = sample.get('price_usd')
         if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
-            return price
-    return None
+            return price, sample.get('price_scheme') == 'upto'
+    return None, False
 
 
 def _route_example(row: dict[str, Any], route: dict[str, Any], price_hint: str) -> tuple:
@@ -242,7 +243,8 @@ def _route_example(row: dict[str, Any], route: dict[str, Any], price_hint: str) 
     price = route['sample'].get('price_usd')
     price_min = row.get("price_min")
     hint = (
-        f"(about ${price}/call)"
+        (f"(up to ${price}/call, metered)" if route['sample'].get('price_scheme') == 'upto'
+         else f"(about ${price}/call)")
         if isinstance(price, (int, float)) and not isinstance(price, bool)
         else price_hint if price_min is not None and price_min == row.get("price_max")
         else "(price advertised in the 402 response)")
@@ -350,13 +352,14 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
         # cheapest may be another resource's (Hidden Price, 2026-12-19: "about 0.008" on a route
         # that quotes 0.009), so the address's own price is named when the listing knows it.
         about = price_min
-        if price_min is not None and price_min != row.get("price_max"):
-            own = _own_price(row, url)
-            about = price_min if own is None else own
+        own, own_ceiling = _own_price(row, url)
+        if own is not None and price_min is not None and price_min != row.get("price_max"):
+            about = own
+        ceiling = own_ceiling if own is not None and own == about else row.get("price_upto") == "all"
+        amount = f"{about} {currency}" if currency else f"${about}"
         price_hint = (
-            (f"(about {about} {currency}/call)" if currency
-             else f"(about ${about}/call)") if about is not None
-            else "(price advertised in the 402 response)"
+            (f"(up to {amount}/call, metered)" if ceiling else f"(about {amount}/call)")
+            if about is not None else "(price advertised in the 402 response)"
         )
         header = x402_payment_header(row)
 
@@ -546,6 +549,7 @@ def build_service_card(row: dict[str, Any]) -> dict[str, Any]:
         "currency": row.get("currency") or payment.get("currency"),
         "price_min_usd": row.get("price_min"),
         "price_max_usd": row.get("price_max"),
+        "price_upto": row.get("price_upto"),
         "chains": row.get("chains") or payment.get("chains") or [],
         "facilitator": row.get("facilitator") or payment.get("facilitator"),
         "accepts": accepts[:10],

@@ -150,7 +150,62 @@ def _bare_site(paths=("/report", "/plan", "/strict", "/gone", "/put-only"), seen
     return handle
 
 
+# A seller whose descriptor lists its two paid POST routes twice: bare addresses under `resources`, the
+# same two under `endpoints` with method, description and probe_body (Plutonus, 2026-12-21). /search is
+# metered (x402 `upto`), wants its declared body before it quotes and says nothing of itself in its 402;
+# /check has a fixed price and describes itself.
+TWICE_WORDS = {"/search": "Search public posts across up to 20 keywords.", "/check": "Verify a redirect."}
+CHECK_402_WORDS = "Follows redirects and compares the final URL with the expected target."
+
+
+def _twice_site(entries=None):
+    descriptor = {"version": 1, "resources": [ORIGIN + "/search", ORIGIN + "/check"], "endpoints": [
+        {"path": "/search", "method": "POST", "description": TWICE_WORDS["/search"],
+         "probe_body": {"keyword": "tea", "max_results": 1}},
+        {"path": "/check", "method": "POST", "description": TWICE_WORDS["/check"],
+         "probe_body": {"source_url": "https://example.com/"}}]}
+    if entries is not None:
+        descriptor = {"version": 1, "resources": entries}
+
+    def quote(path, scheme, amount, words):
+        return httpx.Response(402, json={
+            "x402Version": 2, "resource": {"url": ORIGIN + path, "description": words},
+            "accepts": [{"scheme": scheme, "network": "eip155:8453", "amount": amount,
+                         "asset": ASSET, "payTo": PAY_TO, "maxTimeoutSeconds": 60}]})
+
+    def handle(request):
+        path, method = request.url.path, request.method
+        if path in ("/.well-known/x402", "/.well-known/x402.json"):
+            return httpx.Response(200, json=descriptor) if path.endswith("x402") else httpx.Response(404)
+        if path == "/search":
+            if method != "POST":
+                return httpx.Response(404)
+            if not json.loads(request.content or b"{}").get("keyword"):
+                return httpx.Response(400, json={"error": "INVALID_BODY"})
+            return quote(path, "upto", "2500", "")
+        if path == "/check":
+            return (quote(path, "exact", "3000", CHECK_402_WORDS) if method == "POST"
+                    else httpx.Response(405, headers={"Allow": "POST"}))
+        return httpx.Response(200, json={"name": "free"})
+    return handle
+
+
 class VerifyLiveQuotesTests(unittest.TestCase):
+    def test_the_address_being_verified_is_the_verified_one_wherever_the_descriptor_lists_it(self):
+        def read(path):
+            with _online(_twice_site()):
+                return crawlers.verify_x402(ORIGIN + path)
+
+        for path, verified, amount in (("/check", "/check", 0.003),    # listed second: its own terms, not /search's
+                                       ("/search", "/search", 0.0025),
+                                       ("/a2a", "/search", 0.0025)):    # a free address: the first route that quotes
+            with self.subTest(path=path):
+                out = read(path)
+                self.assertEqual((out["status"], out["verified_url"]), ("verified", ORIGIN + verified))
+                self.assertEqual(out["payment"]["max_amount_usdc"], amount)
+                self.assertEqual(sorted(q["amount_usdc"] for q in out["live_quotes"]), [0.0025, 0.003])
+                self.assertTrue(out["live_quotes_complete"])
+
     def test_every_advertised_post_is_quoted(self):
         seen = []
         out = _verify(_handler(seen=seen))
@@ -399,6 +454,35 @@ class OwnWordsTests(unittest.TestCase):
         self.assertEqual([s.get("price_usd") for s in listing["resource_samples"]], [0.009, 3.0, None, 0.007])
 
 
+class ListedTwiceTests(unittest.TestCase):
+    def _read(self, handler, quotes=True):
+        with _online(handler):
+            verdict = crawlers.verify_x402(ORIGIN + "/check") if quotes else {}
+            return crawlers.fetch_wellknown_resources(ORIGIN + "/check", live_quotes=verdict.get("live_quotes"))
+
+    def test_an_address_listed_twice_keeps_what_its_fuller_entry_says(self):
+        res = self._read(_twice_site())
+        self.assertEqual(res["resource_count"], 2)
+        search, check = res["resource_samples"]
+        # /search says nothing of itself in its 402: the descriptor's words, from the second entry.
+        self.assertEqual((search["url"], search["method"], search["description"], search.get("description_source")),
+                         (ORIGIN + "/search", "POST", TWICE_WORDS["/search"], None))
+        self.assertEqual([(a["scheme"], a["amount"]) for a in search["accepts"]], [("upto", "2500")])
+        # /check does: its 402 still outranks the descriptor.
+        self.assertEqual((check["method"], check["description"], check["description_source"]),
+                         ("POST", CHECK_402_WORDS, "402"))
+        self.assertIn("up to 20 keywords", res["resources_text"])
+        # Read without quotes, both carry the method and the words their fuller entries give.
+        self.assertEqual([(s["method"], s["description"]) for s in self._read(_twice_site(), quotes=False)["resource_samples"]],
+                         [("POST", TWICE_WORDS["/search"]), ("POST", TWICE_WORDS["/check"])])
+
+    def test_two_methods_of_one_address_are_not_merged(self):
+        entries = [{"url": ORIGIN + "/check", "method": "GET"},
+                   {"url": ORIGIN + "/check", "method": "POST", "description": "The POST call."}]
+        sample, = self._read(_twice_site(entries=entries), quotes=False)["resource_samples"]
+        self.assertEqual((sample["method"], sample.get("description")), ("GET", None))
+
+
 class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
     COPY = {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/a2a",
             "source": "x402scan", "source_id": "o1", "resource_count": 2, "resources_text": "gone | an old copy",
@@ -452,6 +536,33 @@ class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
         self.assertEqual([(s["url"], s.get("method"), s.get("description")) for s in json.loads(row["resource_samples"])],
                          [(ORIGIN + "/report", None, BARE_WORDS["/report"]), (ORIGIN + "/plan", "POST", BARE_WORDS["/plan"]),
                           (ORIGIN + "/gone", None, None)])
+
+    def test_a_listing_at_the_second_paid_route_keeps_its_own_terms_and_the_span_of_both(self):
+        from directory import reverify_x402
+        with db.writer() as c:
+            db.upsert_service(c, {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/check",
+                                  "source": "x402scan", "source_id": "o1", "price_min": 0.003, "price_max": 0.003,
+                                  "payment": {"pay_to": PAY_TO, "max_amount_usdc": 0.003}})
+            c.execute("UPDATE services SET health='ok' WHERE slug='seller-scan'")
+        with _online(_twice_site()):
+            reverify_x402.reverify(targets=("services",), workers=1)
+        row = self._row()
+        self.assertEqual((row["price_min"], row["price_max"]), (0.0025, 0.003))
+        self.assertEqual((json.loads(row["payment"])["scheme"], json.loads(row["payment"])["max_amount_usdc"]),
+                         ("exact", 0.003))
+        self.assertIsNotNone(row["live_quote_at"])
+        self.assertIn("up to 20 keywords", row["resources_text"])
+        # On the page the metered route is a ceiling and the fixed one is not.
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from directory import routes
+        app = FastAPI()
+        app.include_router(routes.router)
+        page = " ".join(TestClient(app).get("/services/seller-scan").text.split())
+        self.assertIn("$0.0025–$0.003 USDC", page)
+        self.assertIn("Includes metered prices", page)
+        self.assertIn("up to $0.0025 / call · metered", page)
+        self.assertIn("> $0.003 / call <", page)
 
     def test_a_listing_read_when_yesterday_s_pass_ended_is_read_again_today(self):
         from directory import reverify_x402

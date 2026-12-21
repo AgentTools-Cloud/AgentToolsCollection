@@ -87,6 +87,13 @@ class FetcherTests(OfflineCase):
         ]}])
         self.assertEqual([r["url"] for r in rows], ["https://own.example"])
 
+    def test_verantis_category_other_is_not_a_description(self):
+        rows = self.run_fetch(d.fetch_verantis, [{"entities": [
+            {"host": "a.example", "name": "A", "category": "Other", "sources": ["self"], "rails": []},
+            {"host": "b.example", "name": "B", "category": "Data & utilities", "sources": ["self"], "rails": []},
+        ]}])
+        self.assertEqual([r["description"] for r in rows], ["Paid API listed on verantis", "Data & utilities"])
+
     def test_partial_page_failure_raises_partial(self):
         def boom(*a, **k):
             raise RuntimeError("503")

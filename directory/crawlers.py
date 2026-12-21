@@ -2779,7 +2779,7 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
     samples: list[dict[str, Any]] = []
     text_entries: list[dict[str, Any]] = []
     prices: list[float] = []
-    seen_urls: dict = {}
+    listed: dict[str, dict[str, Any]] = {}
     # Some manifests list paid endpoints under `endpoints` with a
     # relative `path` instead of a `resources` array of URLs.
     _meta = doc if isinstance(doc, dict) else {}
@@ -2819,22 +2819,40 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
                 _usd = _bazaar_price_usd(_acc)
                 if _usd is not None:
                     prices.append(_usd)
-        if res_url in seen_urls:
-            # One URL is often listed twice: a plain entry plus a canonical
-            # copy carrying accepts[]. Keeping only the first left the
-            # resource with no payment terms at all.
-            _idx = seen_urls[res_url]
-            if accepts and _idx is not None and not samples[_idx].get("accepts"):
-                samples[_idx]["accepts"] = accepts[:5]
+        named = str(method).upper() if method else None
+        first = listed.get(res_url)
+        if first is not None:
+            # One URL is often listed twice: a plain entry plus a fuller copy of
+            # it. Keeping only the first left the resource with no payment terms
+            # at all, and without what the copy says of it (Plutonus, 2026-12-21:
+            # two bare addresses under `resources`, the same two under `endpoints`
+            # with method, description and probe_body: the route was shown with no
+            # description and could not be found by what it does). The copy fills
+            # what neither the first entry nor the route's own 402 gives; its words
+            # not when the two entries name different methods, which are two calls.
+            if accepts and not first["copy_accepts"]:
+                first["copy_accepts"] = accepts
+            if named and not first["copy_method"]:
+                first["copy_method"] = named
+            if desc and not first["copy_desc"] and not (
+                    named and first["method"] and named != first["method"]):
+                first["copy_desc"] = desc
             continue
-        seen_urls[res_url] = len(samples) if len(samples) < 50 else None
+        listed[res_url] = {"method": named, "accepts": accepts, "desc": desc,
+                           "copy_accepts": None, "copy_method": None, "copy_desc": None}
+    for res_url, entry in listed.items():
+        method, accepts, desc = entry["method"], entry["accepts"], entry["desc"]
         advertised_total += 1
         res_key = _bazaar_mod.key(res_url)
-        if not method and (res_key, "GET") not in quoted and (res_key, "POST") in quoted:
-            # The entry names no method: GET was asked first, a guess, and only the POST quoted.
-            method = "POST"
+        if not method and (res_key, "GET") not in quoted:
+            if (res_key, "POST") in quoted:
+                # The entry names no method: GET was asked first, a guess, and only the POST quoted.
+                method = "POST"
+            elif entry["copy_method"]:
+                method = entry["copy_method"]
         asked = (res_key, str(method or "GET").upper())
         desc, from_402 = _own_words(desc, said.get(asked) if said else None)
+        desc = desc or entry["copy_desc"]
         text_entries.append({"url": res_url, "description": desc})
         # Cap what we store, not what we count.
         if len(samples) >= 50:
@@ -2851,6 +2869,8 @@ def fetch_wellknown_resources(url: str, well_known: str | None = None,
         elif quoted.get(asked):
             sample["accepts"] = quoted[asked][:5]
             sample["accepts_source"] = "402"
+        elif entry["copy_accepts"]:
+            sample["accepts"] = entry["copy_accepts"][:5]
         samples.append(sample)
 
     if not samples:
@@ -2982,6 +3002,15 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
             # The first resource that quotes is the verified address, unless it
             # is a route template (/score/{address}) and a later one is not.
             template_pick = False
+            # The address being verified, when the descriptor advertises it and it
+            # quotes, is the verified address wherever it stands in the list. A
+            # listing at a paid POST route its descriptor names second was verified
+            # "through" the first route, so the daily pass took it for a listing at a
+            # free address and left its payment terms and price span unread (86 of
+            # the 93 such listings read on 2026-12-21; Plutonus kept one route's
+            # fixed price as the price of both its routes).
+            own_key = _endpoint_url_key(url)
+            own_pick = False
             for descriptor in docs_seen:
                 entries = _advertised_entries(descriptor)
                 if len(entries) > LIVE_QUOTE_MAX:
@@ -3101,7 +3130,9 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     quote["accepts"] = challenge["accepts"][:5]
                 live_quotes.append(quote)
                 is_template = is_url_template(res_url)
-                if probed_402 and not (template_pick and not is_template):
+                own = bool(own_key) and _endpoint_url_key(res_url) == own_key
+                if own_pick or (probed_402 and not own
+                                and not (template_pick and not is_template)):
                     continue
                 payment = challenge
                 evidence.append(
@@ -3110,6 +3141,7 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 verified_url = res_url
                 probed_402 = True
                 template_pick = is_template
+                own_pick = own
 
         # --- 2. endpoint 402 challenge ---
         # GET first. A paid resource that takes only POST answers GET with

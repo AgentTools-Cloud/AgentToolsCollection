@@ -2205,6 +2205,10 @@ def _resource_accept_usd(acc: dict) -> float | None:
     return None
 
 
+def _is_upto(acc: dict) -> bool:
+    return str(acc.get("scheme") or "").strip().lower() == "upto"
+
+
 def _apply_resource_prices(d: dict) -> None:
     """Expose each advertised resource's own price and keep the headline span
     covering all of them.
@@ -2216,25 +2220,45 @@ def _apply_resource_prices(d: dict) -> None:
     own accepts[], and price_min/price_max are widened (never narrowed: the
     sample list is capped and can miss the dearest tier) to include them.
     Owner-verified listings keep the price their owner declared.
+
+    An amount asked under the x402 ``upto`` scheme is the most one call can
+    cost, not what a call costs: the client authorises that much and the seller
+    settles what the call used. It was shown as a fixed "$X / call" (87
+    listings on 2026-12-21). A sample priced only by such terms carries
+    ``price_scheme: "upto"``; the listing carries ``price_upto``: "all" when
+    every price it shows is such a ceiling, "some" when part of them are.
     """
     samples = d.get("resource_samples")
-    if not isinstance(samples, list):
-        return
     prices: list[float] = []
-    for sample in samples:
+    ceilings: list[bool] = []
+    for sample in samples if isinstance(samples, list) else []:
         if not isinstance(sample, dict):
             continue
         own = []
+        upto = 0
         for acc in sample.get("accepts") or []:
             if isinstance(acc, dict):
                 usd = _resource_accept_usd(acc)
                 if usd is not None:
                     own.append(usd)
+                    upto += _is_upto(acc)
         if own:
             sample["price_usd"] = min(own)
             if max(own) != min(own):
                 sample["price_max_usd"] = max(own)
+            if upto == len(own):
+                sample["price_scheme"] = "upto"
             prices.extend(own)
+            ceilings.append(upto == len(own))
+    if not ceilings and d.get("price_min") is not None:
+        # No resource is priced: the headline is the listing's own payment terms.
+        payment = d.get("payment")
+        terms = payment.get("accepts") or [payment] if isinstance(payment, dict) else []
+        named = [acc for acc in terms if isinstance(acc, dict) and acc.get("scheme")]
+        if named:
+            ceilings = [all(_is_upto(acc) for acc in named)]
+    if any(ceilings):
+        d["price_upto"] = "all" if all(ceilings) else "some"
     if not prices or int(d.get("owner_verified") or 0):
         return
     lo, hi = min(prices), max(prices)
