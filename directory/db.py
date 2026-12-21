@@ -2223,8 +2223,9 @@ def _apply_resource_prices(d: dict) -> None:
 
     An amount asked under the x402 ``upto`` scheme is the most one call can
     cost, not what a call costs: the client authorises that much and the seller
-    settles what the call used. It was shown as a fixed "$X / call" (87
-    listings on 2026-12-21). A sample priced only by such terms carries
+    settles what the call used. It was shown as a fixed "$X / call" (36
+    listings on 2026-12-21; 44 more offer `exact` next to it and keep a fixed
+    price). A sample priced only by such terms carries
     ``price_scheme: "upto"``; the listing carries ``price_upto``: "all" when
     every price it shows is such a ceiling, "some" when part of them are.
     """

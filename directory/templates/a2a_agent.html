@@ -49,6 +49,7 @@
     {% if a.anon_access == 'open' and a.anon_access_checked %}<p class="mt-1 text-xs text-slate-600">Key optional: an unsigned message got a real reply on {{ a.anon_access_checked|utc_minute }}; the declared key may unlock more.</p>{% endif %}
   </div>
   <div class="flex items-center gap-2">
+    {% if a.owner_verified %}<span class="badge bg-blue-50 text-blue-700 ring-1 ring-blue-100" data-owner-verified title="Its operator verified ownership of this listing with agent-tools.cloud">✓ Owner verified</span>{% endif %}
     {{ access_badge(a.x402_supported, a.auth_schemes, a.anon_access == 'open') }}
     {% if a.health == 'ok' %}
       <span class="badge bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100">● healthy</span>

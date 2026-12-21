@@ -90,6 +90,28 @@ class OwnerLinkTests(TemporaryDatabaseTestCase):
         items = client.get("/api/v1/export", params={"kind": "mcp"}).json()["items"]
         self.assertEqual(items[0]["links"], [{"label": "Buyer guide", "url": GUIDE}])
 
+    def test_a_claimed_listing_page_shows_the_owner_verified_badge(self):
+        # /about promises the badge and the claim letters repeat it; no detail page rendered one (Hidden Price
+        # claimed its three listings on 2026-12-21 and its MCP and A2A pages said nothing).
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app)
+        pages = ("/mcp/servers/links-mcp", "/services/links-x402", "/a2a/agents/links-a2a")
+        for page in pages:
+            with self.subTest(page=page, claimed=False):
+                r = client.get(page)
+                self.assertEqual(r.status_code, 200)
+                self.assertNotIn("data-owner-verified", r.text)
+                self.assertIn("data-claim-cta>", r.text)       # the "Claim this listing" prompt
+        with db.writer() as conn:
+            db.sync_owner_verified(conn)   # the verified whole-host claim of setUp now marks its three listings
+        for page in pages:
+            with self.subTest(page=page, claimed=True):
+                text = client.get(page).text
+                self.assertIn("data-owner-verified", text)
+                self.assertIn("✓ Owner verified", text)
+                self.assertNotIn("data-claim-cta>", text)
+
     def test_links_are_in_change_history_and_survive_a_recrawl(self):
         self.edit("mcp", {"links": [GUIDE]})
         with closing(db.connect(read_only=True)) as conn:

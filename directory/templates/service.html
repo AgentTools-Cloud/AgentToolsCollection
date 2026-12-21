@@ -35,6 +35,7 @@
 
   </div>
   <div class="flex items-center gap-2">
+    {% if svc.owner_verified %}<span class="badge bg-blue-50 text-blue-700 ring-1 ring-blue-100" data-owner-verified title="Its operator verified ownership of this listing with agent-tools.cloud">✓ Owner verified</span>{% endif %}
     {% if svc.health == 'ok' %}
       <span class="badge bg-emerald-50 text-emerald-700 ring-1 ring-emerald-100">● healthy</span>
     {% elif svc.health == 'degraded' %}
