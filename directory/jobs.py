@@ -873,6 +873,14 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
                 elif declared.get('method') == 'GET':
                     method_hint = 'GET'
                     probe_url = bazaar.query_url(r["url"], declared)
+            if method_hint == 'POST' and 'post_body' not in options:
+                # The body the seller's descriptor declares for an unpaid request to this address,
+                # where its 402 declares none. A route that wants input before it quotes answers
+                # a bare POST with an input error and read as degraded while the daily x402 pass,
+                # which sends that body, got its 402 (Plutonus /v1/douyin-scraper, 2026-12-21).
+                probe = cards.descriptor_probe(row, r["url"])
+                if probe is not None:
+                    options['post_body'] = probe
             res = crawlers.probe_health(
                 probe_url, r["well_known_url"],
                 inspect_payment=not bool(r["x402_ok"]),

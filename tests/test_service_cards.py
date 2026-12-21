@@ -171,6 +171,14 @@ class ServiceCardCurrencyTests(unittest.TestCase):
         # The health probe does not take it for an empty-body probe, and the daily address check does not send it.
         self.assertFalse(cards.primary_http_request(row)['empty_post_probe'])
         self.assertIsNone(cards.unconfirmed_address_request(dict(row, http_status=400)))
+        # An empty body is how an owner-verified POST address is asked; it is no example to explain.
+        empty = {'url': row['url'], 'http_status': 402,
+                 'resource_samples': [{'url': row['url'], 'method': 'POST', 'probe_body': {}}]}
+        tpl_empty = cards.build_call_template(empty)['http_x402']
+        self.assertIn("--data '{}'", tpl_empty['curl_probe'])
+        self.assertNotIn('note', tpl_empty)
+        self.assertIsNone(cards.descriptor_probe(empty, row['url']))
+        self.assertEqual(cards.descriptor_probe(row, row['url']), body)
         # A body recorded some other way is not called the descriptor's.
         owner = {'url': 'https://example.test/search', 'http_status': 402, 'call_info': {
             'primary_url': 'https://example.test/search', 'method': 'POST', 'input_example': body}}

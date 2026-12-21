@@ -279,20 +279,28 @@ def unconfirmed_address_request(row: dict[str, Any]) -> tuple[str, str, str | No
     return target, method, body
 
 
-def descriptor_body(row: dict[str, Any], url: str) -> str | None:
-    """The request body the seller's descriptor declares for `url`, encoded as the example shows it.
+def descriptor_probe(row: dict[str, Any], url: str) -> dict[str, Any] | None:
+    """The request body the seller's descriptor declares for an unpaid POST to `url`.
 
-    The daily read keeps it with the route only where the unpaid POST that carried it was answered
+    The daily read keeps it with the route only where the request that carried it was answered
     with the route's 402 (crawlers.fetch_wellknown_resources)."""
     for sample in _samples(row):
         body = sample.get('probe_body')
         if (isinstance(body, dict) and body and str(sample.get('method') or '').upper() == 'POST'
                 and exact_endpoint(str(sample.get('url') or '')) == exact_endpoint(url)):
-            try:
-                return json.dumps(body, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(',', ':'))
-            except (TypeError, ValueError, RecursionError):
-                return None
+            return body
     return None
+
+
+def descriptor_body(row: dict[str, Any], url: str) -> str | None:
+    """descriptor_probe(row, url), encoded as the call example shows it."""
+    body = descriptor_probe(row, url)
+    if body is None:
+        return None
+    try:
+        return json.dumps(body, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(',', ':'))
+    except (TypeError, ValueError, RecursionError):
+        return None
 
 
 def primary_json_body(row: dict[str, Any], url: str) -> str | None:

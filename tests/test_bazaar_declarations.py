@@ -357,6 +357,41 @@ class HealthJobTests(_DbCase):
         self.assertEqual((entry["source"], entry["decl"]["body"]), ("challenge", {"query": "fresh"}))
         self.assertIsNone(self.declared(plain))
 
+    def test_health_sends_the_body_the_descriptor_declares_for_a_post_route(self):
+        # /search wants input before it quotes: a bare POST gets 400, the descriptor's body gets the 402.
+        search, check = "https://two.example.test/search", "https://two.example.test/check"
+        body = {"keyword": "tea", "max_results": 1}
+        routes = [{"url": search, "method": "POST", "probe_body": body},
+                  {"url": check, "method": "POST", "probe_body": {"source_url": "https://example.com/"}}]
+        self.add("at-search", search, samples=routes)
+        bare = self.add("bare", "https://bare.example.test/search",
+                        samples=[{"url": "https://bare.example.test/search", "method": "POST"},
+                                 {"url": "https://bare.example.test/check", "method": "POST", "probe_body": body}])
+        both = self.add("both", ENDPOINT, samples=[{"url": ENDPOINT, "method": "POST", "probe_body": body}])
+        with db.writer() as conn:
+            db.merge_service_declarations(conn, both, {bazaar.key(ENDPOINT): bazaar.extract(POST_EXT)}, "cdp-bazaar")
+        self.assertIsNotNone(bare)
+        seen = {}
+
+        def probe(url, _well_known, inspect_payment=True, method_hint=None, post_body=None):
+            seen[url] = (method_hint, post_body)
+            return {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True}
+
+        with (
+            patch.object(jobs.crawlers, "probe_health", side_effect=probe),
+            patch.object(jobs, "cmd_ownership_recheck"),
+            patch.object(jobs, "cmd_rescore"),
+            patch.object(jobs, "_maintain_down_since"),
+        ):
+            self.assertEqual(jobs.cmd_health(only_unknown=True), 0)
+        self.assertEqual(seen, {
+            search: ("POST", body),
+            # No body is declared for the listing address itself: another route's is not borrowed.
+            "https://bare.example.test/search": ("POST", None),
+            # What the route's own 402 declares still comes first.
+            ENDPOINT: ("POST", {"query": "weather in Paris", "limit": 3}),
+        })
+
 
 if __name__ == "__main__":
     unittest.main()
