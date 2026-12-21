@@ -247,6 +247,36 @@ class McpReadiness(unittest.TestCase):
         self.assertEqual(by_key(rep)["skills"]["points"], 8)
 
 
+class IdentityAdvice(unittest.TestCase):
+    CLAIM = "Claim the listing and prove control of its domain."
+
+    def fix(self, report):
+        return by_key(report)["identity"]["fix"]
+
+    def test_mcp(self):
+        bare = dict(source_code_url=None, package_name=None, homepage_url=None)
+        self.assertIn("Nothing to do", self.fix(L.assess_mcp(mcp_row(), now=NOW)))
+        self.assertEqual(self.fix(L.assess_mcp(mcp_row(owner_verified=0), now=NOW)), self.CLAIM)
+        self.assertEqual(self.fix(L.assess_mcp(mcp_row(**bare), now=NOW)), "Add a homepage in the listing editor.")
+        self.assertEqual(self.fix(L.assess_mcp(mcp_row(owner_verified=0, **bare), now=NOW)),
+                         "Declare a source repository, package or homepage, and claim the listing.")
+        # A registry-verified namespace scores 7 whichever of the two is missing; the advice still tells them apart.
+        for row, want in ((mcp_row(owner_verified=0), self.CLAIM),
+                          (mcp_row(**bare), "Add a homepage in the listing editor.")):
+            k = by_key(L.assess_mcp(row, sources=["mcp-registry"], now=NOW))["identity"]
+            self.assertEqual((k["points"], k["fix"]), (7, want))
+
+    def test_x402(self):
+        bare = dict(well_known_url=None, descriptor_checked_at=None)
+        self.assertEqual(self.fix(L.assess_x402(x402_row(), now=NOW)), self.CLAIM)
+        self.assertIn("Nothing to do", self.fix(L.assess_x402(x402_row(owner_verified=1), now=NOW)))
+        self.assertEqual(self.fix(L.assess_x402(x402_row(owner_verified=1, **bare), now=NOW)),
+                         "Publish /.well-known/x402 or an OpenAPI document, or declare the paid interface "
+                         "in the listing editor.")
+        self.assertEqual(self.fix(L.assess_x402(x402_row(**bare), now=NOW)),
+                         "Publish /.well-known/x402 or an OpenAPI document, and claim the listing.")
+
+
 class X402Readiness(unittest.TestCase):
     def test_full(self):
         rep = L.assess_x402(x402_row(), uptime_ok=9, uptime_total=9,

@@ -73,9 +73,11 @@ def grade(score: float | None) -> str | None:
     return "F"
 
 
-def _crit(key: str, points: float, status: str, detail: str) -> dict:
-    return {"key": key, "label": LABELS[key], "points": round(float(points), 2),
-            "max_points": WEIGHTS[key], "status": status, "detail": detail}
+def _crit(key: str, points: float, status: str, detail: str, **extra) -> dict:
+    c = {"key": key, "label": LABELS[key], "points": round(float(points), 2),
+         "max_points": WEIGHTS[key], "status": status, "detail": detail}
+    c.update(extra)
+    return c
 
 
 def _interfaces(card: dict) -> list[dict]:
@@ -209,19 +211,80 @@ def score_security(card: Any) -> dict:
     return _crit("security", 0, "info", "Neither securitySchemes nor securityRequirements declared.")
 
 
-def score_identity(card: Any, owner_verified: bool) -> dict:
-    prov = card.get("provider") if isinstance(card, dict) else None
-    declared = isinstance(prov, dict) and bool(prov.get("organization")) and bool(prov.get("url"))
+# What still earns identity points, by what the listing already has. The same line used to be shown for
+# every state ("Claim the listing and prove control of its domain"), also on the pages of claimed listings.
+_DECLARE = {
+    "a2a": "Declare provider.organization and provider.url in the Agent Card",
+    "mcp": "Declare a source repository, package or homepage",
+    "x402": "Publish /.well-known/x402 or an OpenAPI document",
+}
+# What a claimed listing's owner can do about it today.
+_DECLARE_AS_OWNER = {
+    "a2a": _DECLARE["a2a"],
+    "mcp": "Add a homepage in the listing editor",
+    "x402": _DECLARE["x402"] + ", or declare the paid interface in the listing editor",
+}
+_CLAIM = "Claim the listing and prove control of its domain."
+_IDENTITY_DONE = "Nothing to do: the last 2 points need a company-registry check, which we do not run yet."
+
+
+def identity_fix(kind: str, declared: bool, owner_verified: bool) -> str:
+    """How a listing of `kind` wins back the identity points it lacks."""
+    if declared:
+        return _IDENTITY_DONE if owner_verified else _CLAIM
+    if owner_verified:
+        return _DECLARE_AS_OWNER[kind] + "."
+    return _DECLARE[kind] + ", and claim the listing."
+
+
+def identity_criterion(declared: bool, owner_verified: bool) -> dict:
+    fix = identity_fix("a2a", declared, owner_verified)
     if declared and owner_verified:
         return _crit("identity", 8, "partial",
                      "Provider declared and domain control verified on agent-tools.cloud "
-                     "(company-registry check not available yet).")
+                     "(company-registry check not available yet).", fix=fix)
     if declared:
         return _crit("identity", 5, "partial",
-                     "Provider declared; claim this listing to verify domain control.")
+                     "Provider declared; claim this listing to verify domain control.", fix=fix)
     if owner_verified:
-        return _crit("identity", 3, "partial", "Domain control verified, but no provider in the card.")
-    return _crit("identity", 0, "fail", "No provider organization/url declared.")
+        return _crit("identity", 3, "partial", "Domain control verified, but no provider in the card.", fix=fix)
+    return _crit("identity", 0, "fail", "No provider organization/url declared.", fix=fix)
+
+
+def score_identity(card: Any, owner_verified: bool) -> dict:
+    prov = card.get("provider") if isinstance(card, dict) else None
+    declared = isinstance(prov, dict) and bool(prov.get("organization")) and bool(prov.get("url"))
+    return identity_criterion(declared, owner_verified)
+
+
+def with_claim(report: Any, owner_verified: bool) -> dict | None:
+    """A stored report rebuilt for the listing's claim flag as it is now; None when it already agrees.
+
+    The report is written when the listing is probed, the flag moves when a claim is verified or lapses,
+    and the card is not stored. Whether the card declares a provider is read back from the criterion:
+    a declared provider scores 5 or more, an undeclared one 3 or less. The live measurements and their
+    time are left alone.
+    """
+    criteria = report.get("criteria") if isinstance(report, dict) else None
+    if not isinstance(criteria, list):
+        return None
+    at = next((i for i, c in enumerate(criteria) if isinstance(c, dict) and c.get("key") == "identity"), None)
+    if at is None:
+        return None
+    try:
+        declared = float(criteria[at].get("points") or 0) >= identity_criterion(True, False)["points"]
+    except (TypeError, ValueError):
+        return None
+    rebuilt = identity_criterion(declared, bool(owner_verified))
+    if rebuilt == criteria[at]:
+        return None
+    criteria = criteria[:at] + [rebuilt] + criteria[at + 1:]
+    try:
+        cap = sum(float(c["max_points"]) for c in criteria)
+        score = round(sum(float(c["points"]) for c in criteria) * 100.0 / cap, 1)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    return dict(report, criteria=criteria, score=score, grade=grade(score))
 
 
 # --------------------------------------------------------------------------

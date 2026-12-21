@@ -209,6 +209,30 @@ class HealthRoundTests(unittest.TestCase):
                              (self.id,)).fetchall()
         self.assertEqual([tuple(r) for r in rows], [("ok", "wrong_shape")])  # one record: the repeat's
 
+    def test_a_claim_verified_during_the_pass_is_in_the_report_it_stores(self):
+        # The pass reads the claim flags when it begins and stores its reports when it ends (36 minutes later on
+        # 2026-12-21). A claim verified in between was stored as unclaimed until the next day's pass.
+        probe = {"status": "ok", "latency_ms": 10, "http_status": 200, "conformance": "pass",
+                 "card_url": CARD_URL, "card": card(), "callable": True, "endpoint": ENDPOINT}
+
+        def claimed_meanwhile(_client, _endpoint, _flavour):
+            with db.writer() as c:
+                c.execute("UPDATE a2a_agents SET owner_verified=1 WHERE id=?", (self.id,))
+            return {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
+
+        with patch.object(jobs.a2a_mod, "probe_a2a_health", return_value=probe), \
+                patch.object(jobs.a2a_readiness, "probe_jsonrpc", side_effect=claimed_meanwhile), \
+                patch.object(jobs.a2a_access, "probe",
+                             MagicMock(return_value={"access": "unknown", "detail": ""})), \
+                patch.object(jobs.public_http, "client", MagicMock()):
+            jobs.cmd_health_a2a(ids=[self.id])
+        row = self.row()
+        report = json.loads(row["readiness_json"])
+        identity = next(c for c in report["criteria"] if c["key"] == "identity")
+        self.assertEqual((identity["points"], identity["detail"]),
+                         (3, "Domain control verified, but no provider in the card."))
+        self.assertEqual((row["readiness_score"], row["readiness_grade"]), (report["score"], report["grade"]))
+
     def run_card_round(self, named, answers):
         """One health round with a card that names `named`; `answers` maps an address to what it replies."""
         probe = {"status": "ok", "latency_ms": 10, "http_status": 200, "conformance": "pass",

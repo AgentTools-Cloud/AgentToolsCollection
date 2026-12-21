@@ -85,6 +85,19 @@ class CardCriteria(unittest.TestCase):
         self.assertEqual(R.score_identity(v1_card(), True)["points"], 8)
         self.assertEqual(R.score_identity({}, True)["points"], 3)
 
+    def test_identity_advice_follows_what_the_listing_already_has(self):
+        # One line used to serve every state, so 977 claimed listings were told to claim (2026-12-21).
+        claim = "Claim the listing and prove control of its domain."
+        self.assertEqual(R.score_identity(v1_card(), False)["fix"], claim)
+        self.assertIn("Nothing to do", R.score_identity(v1_card(), True)["fix"])
+        self.assertEqual(R.score_identity({}, True)["fix"],
+                         "Declare provider.organization and provider.url in the Agent Card.")
+        self.assertEqual(R.score_identity({}, False)["fix"],
+                         "Declare provider.organization and provider.url in the Agent Card, and claim the listing.")
+        for kind in ("a2a", "mcp", "x402"):
+            for declared in (True, False):
+                self.assertNotIn("laim", R.identity_fix(kind, declared, True), (kind, declared))
+
 
 class SignatureTests(unittest.TestCase):
     def test_unsigned_and_unverified(self):
@@ -207,6 +220,26 @@ class AssembleTests(unittest.TestCase):
         self.assertEqual([c["key"] for c in rep["criteria"]], list(R.WEIGHTS))
         self.assertEqual(sum(R.WEIGHTS.values()), 95)
         self.assertEqual([R.grade(s) for s in (95, 80, 61, 45, 10)], ["A", "B", "C", "D", "F"])
+
+    def test_stored_report_follows_the_claim_flag(self):
+        def stored(card, claimed):
+            return json.loads(json.dumps(R.assess(
+                card, "https://demo.example/.well-known/agent-card.json", rpc={"state": "live", "latency_ms": 200},
+                uptime_ok=10, uptime_total=10, owner_verified=claimed, x402_supported=False, now=NOW)))
+
+        for card in (v1_card(), v1_card(provider=None)):
+            before, after = stored(card, False), stored(card, True)
+            self.assertEqual(R.with_claim(before, True), after)      # claimed after the probe
+            self.assertEqual(R.with_claim(after, False), before)     # the claim lapsed
+            self.assertIsNone(R.with_claim(before, False))
+            self.assertIsNone(R.with_claim(after, True))
+            self.assertGreater(after["score"], before["score"])
+        # A report stored before the criterion carried its advice gains it; nothing else moves.
+        old = stored(v1_card(), True)
+        del next(c for c in old["criteria"] if c["key"] == "identity")["fix"]
+        self.assertEqual(R.with_claim(old, True), stored(v1_card(), True))
+        for broken in (None, {}, {"criteria": "x"}, {"criteria": [{"key": "uptime", "points": 1, "max_points": 15}]}):
+            self.assertIsNone(R.with_claim(broken, True))
 
     def test_own_card_scores_card_criteria(self):
         card = a2a.own_agent_card()

@@ -294,18 +294,19 @@ _NO_PUBLISHER = {
 
 def _identity(kind: str, *, declared: bool, declared_note: str, owner_verified: bool,
               registry_note: str | None = None) -> dict:
+    fix = A.identity_fix(kind, declared, owner_verified)
     if declared and owner_verified:
         return _crit(kind, "identity", 8, "partial",
                      f"{declared_note} and domain control verified on agent-tools.cloud "
-                     "(company-registry check not available yet).")
+                     "(company-registry check not available yet).", fix=fix)
     if registry_note:
-        return _crit(kind, "identity", 7, "partial", registry_note)
+        return _crit(kind, "identity", 7, "partial", registry_note, fix=fix)
     if declared:
         return _crit(kind, "identity", 5, "partial",
-                     f"{declared_note}; claim this listing to verify domain control.")
+                     f"{declared_note}; claim this listing to verify domain control.", fix=fix)
     if owner_verified:
-        return _crit(kind, "identity", 3, "partial", "Domain control verified, but no publisher declared.")
-    return _crit(kind, "identity", 0, "fail", _NO_PUBLISHER[kind])
+        return _crit(kind, "identity", 3, "partial", "Domain control verified, but no publisher declared.", fix=fix)
+    return _crit(kind, "identity", 0, "fail", _NO_PUBLISHER[kind], fix=fix)
 
 
 def _live(kind: str, state: str, detail: str, latency_ms) -> dict:

@@ -1,10 +1,11 @@
 """Owners can add up to five links (official site, docs, related listings) to any listing (2026-12-01)."""
+import json
 from contextlib import closing
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from directory import db, routes
+from directory import a2a_readiness, db, routes
 from test_ingestion_pipeline import TemporaryDatabaseTestCase
 
 HOST = "links-owner.example"
@@ -111,6 +112,49 @@ class OwnerLinkTests(TemporaryDatabaseTestCase):
                 self.assertIn("data-owner-verified", text)
                 self.assertIn("✓ Owner verified", text)
                 self.assertNotIn("data-claim-cta>", text)
+
+    def test_a_claim_reaches_the_stored_a2a_readiness_report(self):
+        # The A2A report is stored when the agent is probed. Hidden Price claimed at 14:06 on 2026-12-21 and its
+        # page went on saying "Verified identity 0/10 ... Claim the listing"; the next probe was a day away.
+        probed = 1_800_000_000
+        report = a2a_readiness.assess(
+            {"name": "Links A2A"}, "https://%s/.well-known/agent-card.json" % HOST,
+            rpc={"state": "live", "latency_ms": 200}, uptime_ok=5, uptime_total=5,
+            owner_verified=False, x402_supported=False, now=probed)
+
+        def store(conn):   # what the probe pass writes, computed with the flag it read when it began
+            conn.execute("UPDATE a2a_agents SET health='ok', readiness_score=?, readiness_grade=?, readiness_json=?, "
+                         "readiness_checked=? WHERE id=?",
+                         (report["score"], report["grade"], json.dumps(report), probed, self.ids["a2a"]))
+
+        def row():
+            with closing(db.connect(read_only=True)) as conn:
+                r = dict(conn.execute("SELECT * FROM a2a_agents WHERE id=?", (self.ids["a2a"],)).fetchone())
+            r["identity"] = next(c for c in json.loads(r["readiness_json"])["criteria"] if c["key"] == "identity")
+            return r
+
+        with db.writer() as conn:
+            store(conn)
+            db.sync_owner_verified(conn)           # the verified claim of setUp
+        claimed = row()
+        self.assertEqual(claimed["identity"]["points"], 3)
+        self.assertEqual(claimed["identity"]["fix"], "Declare provider.organization and provider.url in the Agent Card.")
+        self.assertGreater(claimed["readiness_score"], report["score"])
+        self.assertEqual(claimed["readiness_checked"], probed)                # nothing was measured again
+        self.assertEqual(claimed["quality_score"], db._score_a2a(claimed))    # scored from the rebuilt report
+
+        with db.writer() as conn:                  # a pass that began before the claim stores its report after it
+            store(conn)
+            self.assertEqual(db.realign_a2a_identity(conn, [self.ids["a2a"]]), 1)
+            self.assertEqual(db.realign_a2a_identity(conn, [self.ids["a2a"]]), 0)
+        self.assertEqual(row()["identity"], claimed["identity"])
+
+        with db.writer() as conn:                  # the claim lapses
+            conn.execute("UPDATE domain_ownership SET status='revoked' WHERE id=?", (self.oid,))
+            db.sync_owner_verified(conn)
+        lapsed = row()
+        self.assertEqual((lapsed["owner_verified"], lapsed["identity"]["points"], lapsed["readiness_score"]),
+                         (0, 0, report["score"]))
 
     def test_links_are_in_change_history_and_survive_a_recrawl(self):
         self.edit("mcp", {"links": [GUIDE]})

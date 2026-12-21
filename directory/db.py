@@ -5625,13 +5625,44 @@ def is_shared_host(conn: sqlite3.Connection, host: str) -> bool:
     return bool(row) and row["verdict"] != "single_operator"
 
 
+def realign_a2a_identity(conn: sqlite3.Connection, ids) -> int:
+    """Rebuild the identity criterion of stored A2A readiness reports for the claim flag as it is now.
+
+    The report is stored when a listing is probed and the flag moves when a claim is verified or lapses, so
+    either write can leave the other behind: on 2026-12-21 three pages told their owners to claim the listing
+    hours after the claim. Called in the transaction that moves the flag and in the one that stores reports.
+    Returns how many reports changed.
+    """
+    from . import a2a_readiness
+    ids = [int(i) for i in ids]
+    rebuilt = []
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        for r in conn.execute(
+                "SELECT id, COALESCE(owner_verified,0) AS _v, readiness_json FROM a2a_agents "
+                "WHERE readiness_json IS NOT NULL AND id IN (%s)" % ",".join("?" * len(chunk)),
+                chunk).fetchall():
+            try:
+                report = a2a_readiness.with_claim(json.loads(r["readiness_json"]), bool(r["_v"]))
+            except (TypeError, ValueError):
+                continue
+            if report is not None:
+                rebuilt.append((report["score"], report["grade"],
+                                json.dumps(report, ensure_ascii=False, separators=(",", ":")), r["id"]))
+    conn.executemany(
+        "UPDATE a2a_agents SET readiness_score=?, readiness_grade=?, readiness_json=? WHERE id=?", rebuilt)
+    return len(rebuilt)
+
+
 def sync_owner_verified(conn: sqlite3.Connection) -> dict[str, int]:
     """Project verified domain claims onto the three listing tables.
 
     Stored rather than joined so the scorers keep taking a plain row. Rebuilt
     wholesale on every run: a partial update is how a projection starts lying.
     Rows whose flag moved are rescored here too -- a badge that appears hours
-    before the score it earns reads like a bug.
+    before the score it earns reads like a bug. An A2A row's stored readiness
+    report carries the flag as well (realign_a2a_identity), and its score feeds
+    the quality score, so the report is rebuilt first.
     """
     from . import ownership
     claims = list(conn.execute(
@@ -5675,6 +5706,8 @@ def sync_owner_verified(conn: sqlite3.Connection) -> dict[str, int]:
                 "UPDATE %s SET owner_verified=1 WHERE id IN (%s)"
                 % (table, ",".join("?" * len(chunk))), chunk)
 
+        if table == "a2a_agents":
+            realign_a2a_identity(conn, changed)
         for i in range(0, len(changed), 500):
             chunk = changed[i:i + 500]
             rows = conn.execute(

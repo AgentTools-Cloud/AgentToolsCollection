@@ -1455,6 +1455,8 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                     "readiness_json=?, readiness_checked=? WHERE id=?",
                     [readiness_rows[i] for i in idx],
                 )
+                # The reports were computed with the claim flags read when the pass began.
+                db.realign_a2a_identity(c, [readiness_rows[i][-1] for i in idx])
                 c.executemany(
                     "INSERT INTO a2a_health_history(agent_id, checked_at, status, rpc_state, "
                     "latency_ms, http_status) VALUES(?,?,?,?,?,?)",
