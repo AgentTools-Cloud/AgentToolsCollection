@@ -185,6 +185,44 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
             db.set_mcp_registry_remotes(conn, entry, [])
         self.assertEqual(self.query("SELECT count(*) AS n FROM mcp_registry_remotes WHERE source_id=?", (entry,)), [{"n": 0}])
 
+    def test_remotes_of_one_registry_entry_on_another_site_stay_listed(self):
+        # 2026-12-22, the full registry: single entries declared a shop per country, a sandbox next to
+        # production and two brands of one company, each answering with the same tool definitions.
+        import json
+        tools = json.dumps([{"name": "search", "description": "Search the catalogue"}])
+        shop = "shop.example/server"
+
+        def listing(slug, endpoint, source="census", **extra):
+            return self.legacy("mcp", dict(_row("mcp", slug, endpoint=endpoint, source=source), **extra), tools_json=tools)
+
+        keep = listing("shop-ee", "https://mcp.shop.example/mcp", source="mcp-registry", source_id=shop)
+        entry_label = listing("shop-ee-apex", "https://shop.example/api/mcp")       # the same site
+        country = listing("shop-lv", "https://lv.shop.example/mcp")
+        sandbox = listing("shop-sandbox", "https://sandbox.shop.example/mcp")
+        brand = listing("shop-brand", "https://othershop.example/mcp")
+        # A platform's default hostname belongs to the entry's only own site; with two own sites it belongs to neither.
+        solo = "solo.example/server"
+        deployed = listing("solo-worker", "https://solo-mcp.acct.workers.dev/mcp")
+        named = listing("solo-own", "https://solo.example/mcp")
+        twin = "twin.example/server"
+        twins = [listing("twin-a", "https://twin-a.example/mcp"), listing("twin-b", "https://twin-b.example/mcp"),
+                 listing("twin-worker", "https://twin.acct.workers.dev/mcp")]
+        with db.writer() as conn:
+            db.set_mcp_registry_remotes(conn, shop, [
+                "https://mcp.shop.example/mcp", "https://shop.example/api/mcp", "https://lv.shop.example/mcp",
+                "https://sandbox.shop.example/mcp", "https://othershop.example/mcp"])
+            db.set_mcp_registry_remotes(conn, solo, ["https://solo-mcp.acct.workers.dev/mcp", "https://solo.example/mcp"])
+            db.set_mcp_registry_remotes(conn, twin, [
+                "https://twin-a.example/mcp", "https://twin-b.example/mcp", "https://twin.acct.workers.dev/mcp"])
+        with closing(db.connect(read_only=True)) as conn:
+            plan, left = listing_folds.registry_remote_plan(conn)
+        # Neither listing of `solo` is the registry's own: the one on the site's own host survives the older one.
+        self.assertEqual((sorted(plan), left), ([(keep, entry_label), (named, deployed)], []))
+        with db.writer(immediate=True) as conn:
+            self.assertEqual(listing_folds.fold_registry_remotes(conn, plan + [(keep, country)])["folded"], 2)
+        self.assertEqual([r["id"] for r in self.query("SELECT id FROM mcp_servers ORDER BY id")],
+                         sorted([keep, country, sandbox, brand, named] + twins))
+
     def test_claimed_listings_are_never_folded_and_only_gain_a_source(self):
         copy = self.legacy("a2a", _row("a2a", "claimed-copy", endpoint="https://claimed.example/a2a/",
                                        source="registry-b"))

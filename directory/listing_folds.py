@@ -20,11 +20,13 @@ the retirement stays on record.
 --registry-remotes (MCP) folds copies at different addresses: an official MCP Registry entry may declare
 several remotes, the registry crawler lists the first, and other sources report the others as servers of
 their own (306 entries were held as 673 listings on 2026-12-21). Listings at remotes of one entry whose
-tool definitions are identical, that agree on being paid, and whose addresses differ only in host or in
-transport segments (/mcp, /sse, /v1 ...) are one server and become one listing. Remotes with other tools
-(a tier of its own), with another resource in the path (one entry serves each dataset at its own path
-under the same two tools), or with no readable tools stay listed. The daily MCP health job runs this after
-its pass.
+tool definitions are identical, that agree on being paid, that are on one site, and whose paths differ only
+in transport segments (/mcp, /sse, /v1 ...) are one server and become one listing. One site is one host up
+to a leading www, mcp or api label; a hosting platform's default hostname (workers.dev, onrender.com ...)
+counts as that site when it is the entry's only site of its own. Remotes with other tools (a tier of its
+own), with another resource in the path (one entry serves each dataset at its own path under the same two
+tools), on another site (one entry lists a shop per country, each with the same tools), or with no readable
+tools stay listed. The daily MCP health job runs this after its pass.
 """
 from __future__ import annotations
 
@@ -172,9 +174,50 @@ def _resource(url) -> tuple:
 
 
 def _same_server(row) -> tuple:
-    """Listings with equal keys are one server; None when the listing has no readable tools."""
+    """Listings with equal keys serve the same thing; None when the listing has no readable tools."""
     tools = _tool_definitions(row["tools_json"])
     return (tools, _resource(row["endpoint_url"]), bool(row["x402_supported"])) if tools else None
+
+
+# Host labels that name the way in, not what is served: mcp.shop.example and shop.example are one site.
+_ENTRY_LABELS = frozenset({"www", "mcp", "api"})
+
+
+def _site(url) -> str:
+    """The host of an address without leading www, mcp or api labels (and its port, when it states one)."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(db._exact_endpoint(url or ""))
+    labels = (parts.hostname or "").lower().split(".")
+    while len(labels) > 2 and labels[0] in _ENTRY_LABELS:
+        labels = labels[1:]
+    return ".".join(labels) + (":%d" % parts.port if parts.port else "")
+
+
+def _on_platform(url) -> bool:
+    """Whether the address is a hosting platform's default hostname (workers.dev, onrender.com ...)."""
+    from .stats_insights import HOSTING
+    host = _site(url).rsplit(":", 1)[0]
+    return any(host == suffix or host.endswith("." + suffix) for suffix, _name in HOSTING)
+
+
+def _by_site(rows) -> list:
+    """Split listings that serve the same thing into one group per site.
+
+    Equal tools at another host are not one server: on 2026-12-22 single registry entries listed a shop per
+    country, a sandbox next to production and several brands of one company, each with the same tool
+    definitions. A platform's default hostname is another address of the deployment only when the entry has
+    exactly one site of its own to belong to.
+    """
+    sites = defaultdict(list)
+    for row in rows:
+        sites[_site(row["endpoint_url"])].append(row)
+    own = [site for site, members in sites.items() if not _on_platform(members[0]["endpoint_url"])]
+    return [list(rows)] if len(own) == 1 else list(sites.values())
+
+
+def _one_site(a, b) -> bool:
+    return _site(a["endpoint_url"]) == _site(b["endpoint_url"]) or _on_platform(a["endpoint_url"]) \
+        or _on_platform(b["endpoint_url"])
 
 
 def registry_remote_plan(conn, remotes=None) -> tuple:
@@ -182,10 +225,11 @@ def registry_remote_plan(conn, remotes=None) -> tuple:
 
     `remotes` maps a registry entry to the addresses it declares; by default the recorded ones
     (mcp_registry_remotes). Two listings are one server when both sit at remotes of the same entry, their
-    tool definitions are identical, both are paid or both are not, and their addresses differ only in host
-    or transport segments. Equal tools are not enough: on 2026-12-22 one entry served patents, filings and
-    technical reports at three paths with the same two tool definitions. The survivor is the oldest claimed
-    listing, else the registry's own listing, else as for same-address copies. A claimed copy is never folded.
+    tool definitions are identical, both are paid or both are not, they are on one site (_by_site), and their
+    paths differ only in transport segments. Equal tools are not enough: on 2026-12-22 one entry served
+    patents, filings and technical reports at three paths with the same two tool definitions. The survivor is
+    the oldest claimed listing, else the registry's own listing, else one on the site's own host, else as for
+    same-address copies. A claimed copy is never folded.
     """
     if remotes is None:
         remotes = defaultdict(list)
@@ -216,14 +260,15 @@ def registry_remote_plan(conn, remotes=None) -> tuple:
             key = _same_server(row)
             if key:
                 same[key].append(row)
-        for group in same.values():
+        for group in (g for served in same.values() for g in _by_site(served)):
             if len(group) < 2:
                 continue
             if any(_claimed(r) for r in group):
                 keep = pick_survivor(conn, "mcp", group)
             else:
                 own = [r for r in group if ("mcp-registry", source_id) in _identities(conn, "mcp", r)]
-                keep = pick_survivor(conn, "mcp", own or group)
+                keep = pick_survivor(conn, "mcp", own or [r for r in group if not _on_platform(r["endpoint_url"])]
+                                     or group)
             for row in group:
                 if row["id"] == keep["id"]:
                     continue
@@ -246,7 +291,7 @@ def fold_registry_remotes(conn, plan) -> dict:
         keep, drop = rows.get(survivor_id), rows.get(absorbed_id)
         if keep is None or drop is None or _claimed(drop):
             continue
-        if _same_server(drop) is None or _same_server(drop) != _same_server(keep):
+        if _same_server(drop) is None or _same_server(drop) != _same_server(keep) or not _one_site(keep, drop):
             continue
         folded.append(fold_into(conn, "mcp", survivor_id, absorbed_id))
     return {"planned": len(plan), "folded": len(folded), "sample": folded[:5]}
