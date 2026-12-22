@@ -12,6 +12,12 @@
 } %}{% if m.measured and m.measured.tools %}{% set _f = schema.update({"featureList": m.measured.tools[:30]|map(attribute="name")|list}) %}{% endif %}{% if m.pricing is mapping and m.pricing.offers %}{% set updated = schema.update({"offers": m.pricing.offers}) %}{% endif %}<script type="application/ld+json">{{ schema|tojson }}</script>{% endblock %}
 {% block track %}<script>atTrackView('mcp', {{ m.slug|tojson }});</script>{% endblock %}
 {% block content %}
+{#- Access as stated, else as the last anonymous probe met it (resources._mcp_auth). A 403 can be a refusal of
+    our probe rather than a demand for credentials, so the page says only that. -#}
+{%- set _auth = mcp_auth(m) -%}
+{%- set _stated = (m.auth_method or '')|trim -%}
+{%- set _auth_measured = _auth in ('oauth', 'required') and _auth != m.auth_method -%}
+{%- set _auth_refused = _auth_measured and _auth == 'required' and m.http_status == 403 -%}
 <a href="/mcp" class="text-sm text-slate-500 hover:text-blue-600 inline-flex items-center gap-1">
   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
   Back to MCP servers
@@ -41,7 +47,11 @@
     {% if m.endpoint_url %}
       <a href="{{ m.endpoint_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all mt-2 inline-block">{{ m.endpoint_url }}</a>
     {% endif %}
-    <p class="mt-1 text-xs text-slate-600">Access: {{ m.auth_method or 'not declared' }}.{% if m.health_checked %} Endpoint last checked {{ m.health_checked|utc_minute }}.{% endif %}</p>
+    <p class="mt-1 text-xs text-slate-600" data-access>Access:
+      {%- if _auth_refused %} {{ ('listed as "' ~ _stated ~ '"') if _stated else 'not declared' }}; the endpoint refused our probe (HTTP 403)
+      {%- elif _auth_measured %} {{ 'OAuth sign-in' if _auth == 'oauth' else 'credentials required' }} (the listing {{ ('says "' ~ _stated ~ '"') if _stated else 'declares nothing' }}; the endpoint answered our probe with HTTP {{ m.http_status }}{{ ' and publishes OAuth metadata' if _auth == 'oauth' else '' }})
+      {%- else %} {{ m.auth_method or 'not declared' }}
+      {%- endif %}.{% if m.health_checked %} Endpoint last checked {{ m.health_checked|utc_minute }}.{% endif %}</p>
   </div>
   <div class="flex items-center gap-2">
     {% if m.owner_verified %}<span class="badge bg-blue-50 text-blue-700 ring-1 ring-blue-100" data-owner-verified title="Its operator verified ownership of this listing with agent-tools.cloud">✓ Owner verified</span>{% endif %}
@@ -92,7 +102,12 @@
   </div>
   <div class="stat-card">
     <div class="text-xs text-slate-500 mb-1">Auth</div>
-    <div class="font-semibold mono text-sm">{{ m.auth_method or "—" }}</div>
+    <div class="font-semibold mono text-sm">{{ (_stated or "—") if _auth_refused else (_auth or "—") }}</div>
+    {% if _auth_refused %}
+      <div class="text-xs text-slate-400 mt-1">probe refused (HTTP 403)</div>
+    {% elif _auth_measured %}
+      <div class="text-xs text-slate-400 mt-1">from our probe{% if _stated %}; listed as "{{ _stated }}"{% else %}, not declared{% endif %}</div>
+    {% endif %}
   </div>
   <div class="stat-card">
     <div class="text-xs text-slate-500 mb-1">Cost</div>

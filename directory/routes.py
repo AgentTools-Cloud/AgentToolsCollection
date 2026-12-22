@@ -51,6 +51,8 @@ TEMPLATES.env.globals["current_user"] = _current_user
 from .auth import may_edit_listing as _may_edit_listing
 TEMPLATES.env.globals["may_edit_listing"] = _may_edit_listing
 TEMPLATES.env.globals["url_host"] = lambda u: db._host_and_path(u or "")[0]
+# The auth method an MCP listing states, else what its last anonymous probe met (oauth / required).
+TEMPLATES.env.globals["mcp_auth"] = directory_resources._mcp_auth
 TEMPLATES.env.filters["ymd"] = lambda ts: (
     time.strftime("%Y-%m-%d", time.gmtime(int(ts))) if ts else "")
 TEMPLATES.env.filters["utc_minute"] = lambda ts: time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))
@@ -922,6 +924,10 @@ def mcp_connect_example(m: dict) -> dict:
     whose header is known, and a note saying what our probe got. Nothing is inferred: a server that answered
     the probe keeps the plain request whatever scheme it declares, and so does one that answered 403, which
     can be a refusal of our probe rather than a demand for credentials.
+
+    2026-12-22: a listing that names no scheme while the server publishes OAuth metadata (what our
+    discovery check found, not a guess) gets the OAuth note; 19,753 pages said "the listing does not record
+    in which header" although an MCP client can sign in.
     """
     lines = ["curl -X POST %s \\" % shlex.quote(m.get("endpoint_url") or ""),
              "  -H 'Content-Type: application/json' \\",
@@ -936,6 +942,9 @@ def mcp_connect_example(m: dict) -> dict:
             note = "%s: it needs %s. Put yours in place of the placeholder." % (got, what)
         elif scheme in ("oauth", "oauth2"):
             note = ("%s and declares OAuth, so this request is refused as it stands. "
+                    "An MCP client that supports MCP authorization signs in for you." % got)
+        elif directory_resources._mcp_auth(m) == "oauth":
+            note = ("%s and publishes OAuth metadata, so this request is refused as it stands. "
                     "An MCP client that supports MCP authorization signs in for you." % got)
         else:
             note = ("%s, so this request is refused as it stands. "

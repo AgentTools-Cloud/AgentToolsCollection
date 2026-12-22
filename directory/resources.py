@@ -37,6 +37,8 @@ def _price_hint(price_min, price_max, currency: str | None = "USDC") -> dict | N
 
 # Raw auth strings that don't actually gate access.
 _OPEN_AUTH = {"", "none", "open", "public", "public-discovery", "[]", "null"}
+# The ones that say so in words; the rest say nothing.
+_STATED_OPEN = {"none", "open", "public", "public-discovery"}
 # cost_hint values that mean "no charge".
 _FREE_COST = {"free", "free_tier", "free_trial"}
 _PAID_COST = {"paid", "pay-per-event", "pay_per_event", "subscription", "per-event"}
@@ -226,11 +228,30 @@ def code_install_hint(row: dict) -> dict:
     }
 
 
+def _owner_stated(row: dict, field: str) -> bool:
+    """Whether the listing's owner set this field by hand (owner_edited, a list or its stored JSON)."""
+    edited = row.get("owner_edited")
+    if isinstance(edited, str):
+        try:
+            edited = json.loads(edited)
+        except ValueError:
+            return False
+    return isinstance(edited, list) and field in edited
+
+
 def _mcp_auth(row: dict):
-    """Stated auth method, else what the anonymous probe saw: 401/403 means a credential is needed."""
+    """Stated auth method, else what the anonymous probe saw: 401/403 means a credential is needed.
+
+    A method that names a credential stands. "open" or "none" stands against a refused probe only when the
+    listing's owner stated it: from a directory it is that directory's reading, and the probe is ours
+    (15 listings on 2026-12-22 were "open" by PulseMCP or chiark and answered 401). db._access_case is this
+    rule in SQL.
+    """
     auth = row.get("auth_method")
-    if (auth and str(auth).strip().lower() not in ("null", "unknown")) \
-            or row.get("http_status") not in (401, 403):
+    stated = str(auth).strip().lower() if auth else ""
+    if (row.get("http_status") not in (401, 403)
+            or (stated not in _OPEN_AUTH and stated != "unknown")
+            or (stated in _STATED_OPEN and _owner_stated(row, "auth_method"))):
         return auth
     disc = row.get("auth_discovery")
     if disc is None and row.get("auth_discovery_json"):

@@ -234,7 +234,7 @@
           {%- set cat = r.category or (r.tags[0] if r.tags) or '—' -%}
           {%- if kind == 'x402' -%}{% set ax = 1 %}{% set au = none %}
           {%- elif kind == 'a2a' -%}{% set ax = r.x402_supported %}{% set au = r.auth_schemes %}{% set ao = r.anon_access == 'open' %}
-          {%- else -%}{% set ax = r.x402_supported %}{% set au = r.auth_method %}{%- endif -%}
+          {%- else -%}{% set ax = r.x402_supported %}{% set au = mcp_auth(r) %}{%- endif -%}
           <tr class="hover:bg-slate-50/60">
             <td class="pl-4 pr-1 py-0.5 text-slate-400 mono align-middle">{{ loop.index }}</td>
             <td class="px-1 py-0.5 align-middle min-w-0">

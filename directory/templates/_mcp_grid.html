@@ -17,7 +17,7 @@
           {% if m.description %}<div class="text-xs text-slate-500 line-clamp-1 max-w-md">{{ m.description }}</div>{% endif %}</td>
         <td class="px-2 py-2.5">{{ grade_badge(m.grade) }}</td>
         <td class="px-2 py-2.5">{{ score_pill(m.score) }}</td>
-        <td class="px-2 py-2.5 hidden sm:table-cell">{{ access_badge(m.x402_supported, m.auth_method) }}</td>
+        <td class="px-2 py-2.5 hidden sm:table-cell">{{ access_badge(m.x402_supported, mcp_auth(m)) }}</td>
         <td class="px-4 py-2.5 hidden md:table-cell text-xs {{ 'text-emerald-600' if m.health=='ok' else 'text-slate-400' }}">● {{ m.health or 'unknown' }}</td>
       </tr>
       {% endfor %}
@@ -53,9 +53,9 @@
     <div class="mt-4 flex flex-wrap items-center gap-2 text-xs">
       {% if m.safety %}{% if m.safety.verdict == "malicious" %}<span class="badge bg-rose-50 text-rose-700 ring-1 ring-rose-200" title="Static scan flagged a possible RCE/phishing payload — verify before use">⚠ flagged</span>{% elif m.safety.verdict == "suspicious" %}<span class="badge bg-amber-50 text-amber-700 ring-1 ring-amber-200" title="Static scan found suspicious patterns — review">⚠ review</span>{% endif %}{% endif %}
       {% if m.grade %}{{ grade_badge(m.grade) }}<span class="mono text-[11px] text-slate-400">{{ "%.1f"|format(m.score or 0) }}</span>{% endif %}
-      {{ access_badge(m.x402_supported, m.auth_method) }}
+      {{ access_badge(m.x402_supported, mcp_auth(m)) }}
       {% if m.transport %}<span class="badge bg-blue-50 text-blue-700 ring-1 ring-blue-100">{{ m.transport }}</span>{% endif %}
-      {% if m.auth_method %}<span class="badge bg-slate-50 text-slate-600 ring-1 ring-slate-200">{{ m.auth_method }}</span>{% endif %}
+      {% if m.auth_method and mcp_auth(m) == m.auth_method %}<span class="badge bg-slate-50 text-slate-600 ring-1 ring-slate-200">{{ m.auth_method }}</span>{% endif %}
       {% if m.github_stars %}<span class="ml-auto mono text-[12px] text-slate-700 bg-slate-50 ring-1 ring-slate-200 rounded-md px-2 py-1">★ {{ m.github_stars }}</span>{% endif %}
     </div>
   </li>

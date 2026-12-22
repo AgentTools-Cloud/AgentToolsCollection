@@ -4649,14 +4649,23 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
 def _access_case(alias, kind):
     """SQL CASE -> access tier: 'x402' (agent self-pays per call) / 'key'
     (a human must provision an API key/OAuth first) / 'open' (no credentials).
-    Encodes the directory's 'who provisions access' axis."""
+    Encodes the directory's 'who provisions access' axis.
+
+    For MCP this is resources._mcp_auth in SQL: a listing that names no credential is judged by its last
+    anonymous probe, and a server that answered 401 or 403 is not open unless its owner says it is. Until
+    2026-12-22 the "Open" filter, the counts and the badges of the HTML directory read the stated method
+    alone and filed 20,959 servers that refuse anonymous callers under "Open: no credentials" (23% of the
+    hosted listings); the unified API had applied the probe since 2026-11-26 to all but 15 of them.
+    """
     a = alias
     if kind == "mcp":
+        stated = f"lower(trim(COALESCE({a}.auth_method,'')))"
         return (
             f"CASE WHEN {a}.x402_supported=1 THEN 'x402' "
-            f"WHEN {a}.auth_method IS NOT NULL "
-            f"AND lower(trim({a}.auth_method)) NOT IN "
-            f"('','open','none','public','public-discovery') THEN 'key' "
+            f"WHEN {stated} NOT IN ('','open','none','public','public-discovery','[]','null') THEN 'key' "
+            f"WHEN {a}.http_status IN (401,403) AND NOT ("
+            f"{stated} IN ('open','none','public','public-discovery') "
+            f"AND COALESCE({a}.owner_edited,'') LIKE '%\"auth_method\"%') THEN 'key' "
             f"ELSE 'open' END"
         )
     return (

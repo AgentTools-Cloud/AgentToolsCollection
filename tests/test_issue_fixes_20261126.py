@@ -62,7 +62,10 @@ class McpAuthFromProbeTests(unittest.TestCase):
 
     def test_open_probe_and_owner_declaration_are_kept(self):
         self.assertEqual(self.access(auth_method=None, http_status=200)["access"]["model"], "open")
-        self.assertEqual(self.access(auth_method="none", http_status=401)["access"]["model"], "open")
+        self.assertEqual(self.access(auth_method="none", http_status=401,
+                                     owner_edited='["auth_method"]')["access"]["model"], "open")
+        # 2026-12-22: "none" from a directory is that directory's reading and yields to our probe.
+        self.assertEqual(self.access(auth_method="none", http_status=401)["access"]["auth"], "required")
         self.assertEqual(self.access(auth_method="api_key", http_status=401)["access"]["auth"], "api_key")
 
 
