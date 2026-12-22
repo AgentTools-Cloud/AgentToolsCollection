@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from directory import db as directory_db
 from directory import log_redact
+from directory import templating
 
 log_redact.install()
 # Requests write ahead of crawls and other jobs; see directory.db.writer.
@@ -29,7 +30,7 @@ from directory.routes import TEMPLATES, router as directory_router
 from directory.auth import router as auth_router
 from directory.articles import ArticleStore
 from directory.paid_verify_routes import router as paid_verify_router
-from directory.claim_invite_routes import router as claim_invite_router
+from directory.claim_invite_routes import TEMPLATES as CLAIM_INVITE_TEMPLATES, router as claim_invite_router
 from directory.mcp_app import discover_mcp, wrap_with_client_capture
 from metrics import PrometheusMiddleware, metrics_endpoint
 
@@ -62,6 +63,10 @@ async def lifespan(app: FastAPI):
         raise
     if ARTICLE_STORE is not None:
         ARTICLE_STORE.init()
+    # This process renders the templates it started with: a release changes the files under it before it
+    # is restarted (directory/templating.py).
+    templating.freeze(TEMPLATES)
+    templating.freeze(CLAIM_INVITE_TEMPLATES, ["claim_invitation_unsubscribe.html"])
     # FastMCP streamable-http needs its own session-manager lifespan.
     # Only the free directory-discovery MCP at /mcp-discovery is mounted now
     # (the paid /mcp mount was retired 2026-05-25).
