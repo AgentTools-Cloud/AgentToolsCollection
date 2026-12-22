@@ -633,6 +633,29 @@ class IngestionJobTests(TemporaryDatabaseTestCase):
         for row in rows[2:]:
             self.assert_no_listing_artifacts("mcp", row)
 
+    def test_registry_crawl_records_every_address_an_entry_declares(self):
+        # An entry with two remotes is listed at the first; both are recorded, so a copy another source lists
+        # at the second can be recognised (listing_folds.registry_remote_plan). One remote: nothing to record.
+        two = _row("mcp", "registry-two", source="mcp-registry", endpoint="https://two.example/v1/mcp",
+                   _updated_at="2026-12-22T00:00:01Z",
+                   _remotes=["https://two.example/v1/mcp", "https://two.example/mcp"])
+        one = _row("mcp", "registry-one", source="mcp-registry", _updated_at="2026-12-22T00:00:02Z",
+                   _remotes=["https://registry-one.example/mcp"])
+        self.crawl_registry(Mock(return_value=[two, one]))
+        recorded = lambda: {(r["source_id"], r["endpoint"]) for r in self.query("SELECT * FROM mcp_registry_remotes")}
+        self.assertEqual(recorded(), {(two["source_id"], "https://two.example/v1/mcp"),
+                                      (two["source_id"], "https://two.example/mcp")})
+        self.assertEqual(len(self.listings("mcp")), 2)
+        # The entry is published again with one remote, then deleted: its record goes each time.
+        self.crawl_registry(Mock(return_value=[dict(two, _updated_at="2026-12-22T00:00:03Z",
+                                                    _remotes=["https://two.example/v1/mcp"])]))
+        self.assertEqual(recorded(), set())
+        with db.writer() as conn:
+            db.set_mcp_registry_remotes(conn, two["source_id"], two["_remotes"])
+        self.crawl_registry(Mock(return_value=[{"source": "mcp-registry", "source_id": two["source_id"],
+                                                "_status": "deleted", "_updated_at": "2026-12-22T00:00:04Z"}]))
+        self.assertEqual(recorded(), set())
+
     def test_registry_watermark_retained_when_ingest_rows_reports_failure(self):
         old, new = "2026-10-01T00:00:00Z", "2026-10-12T00:00:00Z"
         self.set_watermark(old)

@@ -500,6 +500,14 @@ CREATE TABLE IF NOT EXISTS listing_folds (
   UNIQUE (kind, absorbed_slug, source, source_id)
 );
 CREATE INDEX IF NOT EXISTS idx_listing_folds_identity ON listing_folds(kind, source, source_id);
+-- Every address an official MCP Registry entry declares (its `remotes`). The crawler lists the first
+-- usable one; the others are the same server at another address, and other sources report them.
+CREATE TABLE IF NOT EXISTS mcp_registry_remotes (
+  source_id  TEXT NOT NULL,
+  endpoint   TEXT NOT NULL,
+  seen_at    INTEGER NOT NULL,
+  PRIMARY KEY (source_id, endpoint)
+);
 CREATE INDEX IF NOT EXISTS idx_listing_folds_url ON listing_folds(kind, absorbed_url);
 CREATE INDEX IF NOT EXISTS idx_listing_folds_survivor ON listing_folds(kind, survivor_id);
 
@@ -1711,19 +1719,30 @@ _FOLD_TABLES = {"a2a": "a2a_agents", "mcp": "mcp_servers"}
 
 
 def listing_fold_survivor(conn, kind: str, row: dict):
-    """The A2A/MCP listing a copy was folded into, when a source sends that copy again."""
+    """The A2A/MCP listing a copy was folded into, when a source sends that copy again.
+
+    Looked up by the identity the copy had; an address folded into a listing at another address (a second
+    remote of one registry entry, listing_folds.registry_remote_plan) is also found when a source that never
+    listed the copy sends it. The address lookup is limited to those folds: a same-address copy is found by
+    the ordinary endpoint match, and its address may since have gone to another listing.
+    """
+    lookups = []
     if row.get("source") and row.get("source_id"):
-        where, params = "source=? AND source_id=?", [str(row["source"]), str(row["source_id"])]
-    elif _exact_endpoint(row.get("endpoint_url") or ""):
-        where, params = "absorbed_url=?", [_exact_endpoint(row["endpoint_url"])]
-    else:
-        return None
-    for (survivor_id,) in conn.execute(
-            "SELECT survivor_id FROM listing_folds WHERE kind=? AND %s ORDER BY folded_at DESC" % where,
-            [kind, *params]).fetchall():
-        survivor = conn.execute("SELECT * FROM %s WHERE id=?" % _FOLD_TABLES[kind],
-                                (survivor_id,)).fetchone()
-        if survivor is not None:
+        lookups.append(("source=? AND source_id=?", [str(row["source"]), str(row["source_id"])], False))
+    endpoint = _exact_endpoint(row.get("endpoint_url") or "")
+    if endpoint:
+        variants = _slash_variants(endpoint) if lookups else [endpoint]
+        lookups.append(("absorbed_url IN (%s)" % ",".join("?" * len(variants)), variants, bool(lookups)))
+    for where, params, other_address_only in lookups:
+        for (survivor_id,) in conn.execute(
+                "SELECT survivor_id FROM listing_folds WHERE kind=? AND %s ORDER BY folded_at DESC" % where,
+                [kind, *params]).fetchall():
+            survivor = conn.execute("SELECT * FROM %s WHERE id=?" % _FOLD_TABLES[kind],
+                                    (survivor_id,)).fetchone()
+            if survivor is None:
+                continue
+            if other_address_only and same_listing_address(survivor["endpoint_url"] or "", endpoint):
+                continue
             return survivor
     return None
 
@@ -4431,6 +4450,16 @@ def delete_mcp_by_source(conn: sqlite3.Connection, source: str, source_id: str) 
         (source, source_id),
     )
     return cur.rowcount
+
+
+def set_mcp_registry_remotes(conn: sqlite3.Connection, source_id: str, urls) -> int:
+    """Replace the addresses recorded for one official MCP Registry entry; an empty list forgets the entry."""
+    endpoints = list(dict.fromkeys(e for e in (_exact_endpoint(u or "") for u in urls or ()) if e))
+    conn.execute("DELETE FROM mcp_registry_remotes WHERE source_id=?", (str(source_id),))
+    now = int(time.time())
+    conn.executemany("INSERT OR IGNORE INTO mcp_registry_remotes (source_id, endpoint, seen_at) VALUES (?,?,?)",
+                     [(str(source_id), e, now) for e in endpoints])
+    return len(endpoints)
 
 
 def mcp_source_ids(conn: sqlite3.Connection, source: str) -> list:

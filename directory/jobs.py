@@ -25,7 +25,7 @@ import httpx
 
 from . import a2a as a2a_mod
 from . import a2a_access, a2a_readiness, listing_readiness
-from . import crawlers, db, mailer, public_http
+from . import crawlers, db, listing_folds, mailer, public_http
 from . import ownership as ownership_mod
 from . import agenstry as agenstry_mod
 from . import botsrated as botsrated_mod
@@ -423,6 +423,13 @@ def cmd_crawl_mcp(only=None, *, probe_new=True) -> int:
                 deleted += db.with_retry(_del)
             items = [it for it in items
                      if not (it.get("_status") and it["_status"] != "active")]
+            declared = [(it["source_id"], it.get("_remotes") or []) for it in items] + [(sid, []) for sid in del_ids]
+            for chunk in db.write_batches(declared):
+                def _remotes(chunk=chunk):
+                    with db.writer() as c:
+                        for sid, urls in chunk:
+                            db.set_mcp_registry_remotes(c, sid, urls if len(urls) > 1 else [])
+                db.with_retry(_remotes)
         upsert = (lambda conn, row: _upsert_wellknown_listing(conn, 'mcp', row)) if name == 'wellknown' else db.upsert_mcp_server
         result = _ingest_rows('mcp', name, items, upsert)
         added, updated = result['added'], result['updated']
@@ -1848,6 +1855,21 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
     _maintain_down_since("mcp_servers")
     log.info("mcp health: ok=%d degraded=%d down=%d conformant=%d safety_flagged=%d",
              n_ok, n_deg, n_down, n_conf, n_flagged)
+    # After the pass every reachable listing has fresh tools: copies that are another address of one
+    # official MCP Registry entry and expose the same tools become one listing.
+    try:
+        with db.connect(read_only=True) as c:
+            plan, _left = listing_folds.registry_remote_plan(c)
+        folded = 0
+        for chunk in db.write_batches(plan, listing_folds.BATCH):
+            def fold(chunk=chunk):
+                with db.writer() as c:
+                    db.set_change_source(c, listing_folds.ACTOR)
+                    return listing_folds.fold_registry_remotes(c, chunk)["folded"]
+            folded += db.with_retry(fold)
+        log.info("mcp registry remotes: planned=%d folded=%d", len(plan), folded)
+    except Exception:  # noqa: BLE001 -- housekeeping must not fail the health job
+        log.exception("mcp registry remotes: fold failed")
     return 0
 
 

@@ -118,6 +118,73 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
                 self.upsert(kind, dict(old, description="fresh"))
                 self.assertEqual(self.row(kind, keep)[0]["description"], "fresh")
 
+    def test_another_remote_of_one_registry_entry_with_the_same_tools_is_one_listing(self):
+        # The official MCP Registry entry of Hidden Price declares /v1/mcp and /mcp. The registry crawler listed
+        # the first; another source reported the second as a server of its own (2026-12-21: 306 entries held as
+        # 673 listings). Same tools at both: one listing. Other tools or unreadable tools: listed apart.
+        import json
+        tools = json.dumps([{"name": "search", "description": "Search filings", "inputSchema": {"type": "object"}},
+                            {"name": "fetch", "description": "Fetch one filing"}])
+        reordered = json.dumps(list(reversed(json.loads(tools))))
+        other_data = tools.replace("filings", "patents").replace("one filing", "one patent")   # same tool names
+        entry = "site.example/server"
+        mine = dict(_row("mcp", "reg-first", endpoint="https://reg.example/v1/mcp", source="mcp-registry"),
+                    source_id=entry)
+        first = self.legacy("mcp", _row("mcp", "reg-older-copy", endpoint="https://reg.example/mcp", source="census"),
+                            tools_json=reordered)
+        keep = self.legacy("mcp", mine, tools_json=tools)
+        dataset = self.legacy("mcp", _row("mcp", "reg-dataset", endpoint="https://reg.example/s/patents/mcp",
+                                          source="census"), tools_json=other_data)
+        # Same tools at another resource path, and the same tools behind payment: neither is the same server.
+        resource = self.legacy("mcp", _row("mcp", "reg-resource", endpoint="https://reg.example/s/filings/mcp",
+                                           source="census"), tools_json=tools)
+        paid = self.legacy("mcp", _row("mcp", "reg-paid", endpoint="https://x402.reg.example/sse", source="census"),
+                           tools_json=tools, x402_supported=1)
+        gated = self.legacy("mcp", _row("mcp", "reg-gated", endpoint="https://reg.example/account", source="census"))
+        unrelated = self.legacy("mcp", _row("mcp", "reg-unrelated", endpoint="https://elsewhere.example/mcp",
+                                            source="census"), tools_json=tools)
+        with db.writer() as conn:
+            self.assertEqual(db.set_mcp_registry_remotes(conn, entry, [
+                "https://reg.example/v1/mcp", "https://reg.example/mcp/", "https://reg.example/s/patents/mcp",
+                "https://reg.example/account", "https://reg.example/s/filings/mcp", "https://x402.reg.example/sse"]), 6)
+            self.assertEqual(db.set_mcp_registry_remotes(conn, "one.example/single", ["https://elsewhere.example/mcp"]), 1)
+        with closing(db.connect(read_only=True)) as conn:
+            plan, left = listing_folds.registry_remote_plan(conn)
+        self.assertEqual((plan, left), ([(keep, first)], []))      # the registry's own listing survives the older copy
+        with db.writer(immediate=True) as conn:
+            self.assertEqual(listing_folds.fold_registry_remotes(conn, plan)["folded"], 1)
+        self.assertEqual([r["id"] for r in self.query("SELECT id FROM mcp_servers ORDER BY id")],
+                         sorted([keep, dataset, resource, paid, gated, unrelated]))
+        self.assertEqual(self.source_names("mcp", keep), {"mcp-registry", "census"})
+        with closing(db.connect(read_only=True)) as conn:
+            self.assertEqual(db.resolve_folded_slug(conn, "mcp", "reg-older-copy"), "reg-first")
+            self.assertEqual(listing_folds.registry_remote_plan(conn), ([], []))
+        # The source that listed the copy sends it again, and a source that never listed it sends the same address:
+        # both vouch for the survivor. The survivor keeps its own address.
+        again = _row("mcp", "reg-older-copy", endpoint="https://reg.example/mcp", source="census")
+        self.assertEqual(self.upsert("mcp", again), (False, keep))
+        third = _row("mcp", "reg-third", endpoint="https://reg.example/mcp/", source="registry-c")
+        self.assertEqual(self.upsert("mcp", third), (False, keep))
+        self.assertEqual(self.source_names("mcp", keep), {"mcp-registry", "census", "registry-c"})
+        self.assertEqual(self.row("mcp", keep)[0]["endpoint_url"], "https://reg.example/v1/mcp")
+        self.assertEqual(len(self.query("SELECT id FROM mcp_servers")), 6)
+        # A claimed copy is left alone; a copy whose tools changed since the plan is not folded.
+        with db.writer() as conn:
+            conn.execute("UPDATE mcp_servers SET tools_json=?, owner_verified=1, endpoint_url=? WHERE id=?",
+                         (tools, "https://reg.example/sse", gated))
+            db.set_mcp_registry_remotes(conn, entry, ["https://reg.example/v1/mcp", "https://reg.example/sse"])
+        with closing(db.connect(read_only=True)) as conn:
+            plan, left = listing_folds.registry_remote_plan(conn)
+        self.assertEqual((plan, left), ([(gated, keep)], []))      # the claimed one survives
+        with db.writer() as conn:
+            conn.execute("UPDATE mcp_servers SET tools_json=? WHERE id=?", (other_data, keep))
+        with db.writer(immediate=True) as conn:
+            self.assertEqual(listing_folds.fold_registry_remotes(conn, plan)["folded"], 0)
+        # The entry drops to one remote: nothing is recorded for it any more.
+        with db.writer() as conn:
+            db.set_mcp_registry_remotes(conn, entry, [])
+        self.assertEqual(self.query("SELECT count(*) AS n FROM mcp_registry_remotes WHERE source_id=?", (entry,)), [{"n": 0}])
+
     def test_claimed_listings_are_never_folded_and_only_gain_a_source(self):
         copy = self.legacy("a2a", _row("a2a", "claimed-copy", endpoint="https://claimed.example/a2a/",
                                        source="registry-b"))

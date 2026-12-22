@@ -3682,13 +3682,15 @@ def fetch_mcp_registry(updated_since: str | None = None,
                 # rather than represented as callable hosts.
                 from .ingestion import validate_endpoint
                 from .db import MetadataValidationError
+                usable = []
                 for candidate in remotes if isinstance(remotes, list) else []:
                     try:
                         validate_endpoint(candidate.get('url'))
                     except (MetadataValidationError, AttributeError):
                         continue
-                    remote = candidate
-                    break
+                    usable.append(candidate)
+                if usable:
+                    remote = usable[0]
                 endpoint = (remote.get("url") or "").strip() or None
                 if remote_only and not endpoint:
                     continue
@@ -3719,6 +3721,10 @@ def fetch_mcp_registry(updated_since: str | None = None,
                     "confidence": 0.55 if endpoint else 0.4,
                     "_status": status,
                     "_updated_at": updated_at,
+                    # Every address the entry declares. One is listed; the others are the same server
+                    # at another address (see listing_folds.registry_remote_plan).
+                    "_remotes": [u for u in dict.fromkeys(
+                        (c.get("url") or "").strip() for c in usable) if u],
                 }
                 if endpoint:
                     from .source_lifecycle import registry_observation

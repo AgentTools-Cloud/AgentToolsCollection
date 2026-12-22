@@ -16,6 +16,15 @@ of re-creating the copy.
 --retired does the same for copies retired as duplicates before folds existed: their sources are
 added to the listing the retirement names (or the one holding its address) and recorded as folds;
 the retirement stays on record.
+
+--registry-remotes (MCP) folds copies at different addresses: an official MCP Registry entry may declare
+several remotes, the registry crawler lists the first, and other sources report the others as servers of
+their own (306 entries were held as 673 listings on 2026-12-21). Listings at remotes of one entry whose
+tool definitions are identical, that agree on being paid, and whose addresses differ only in host or in
+transport segments (/mcp, /sse, /v1 ...) are one server and become one listing. Remotes with other tools
+(a tier of its own), with another resource in the path (one entry serves each dataset at its own path
+under the same two tools), or with no readable tools stay listed. The daily MCP health job runs this after
+its pass.
 """
 from __future__ import annotations
 
@@ -135,6 +144,114 @@ def fold_groups(conn, kind: str, id_groups=None) -> dict:
     return {"groups": len(groups), "folded": len(folded), "left_alone": left, "sample": folded[:5]}
 
 
+def _tool_definitions(raw) -> str:
+    """Canonical text of a listing's tools (name, description and input schema), or "" when it has none."""
+    try:
+        tools = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return ""
+    if not isinstance(tools, list):
+        return ""
+    tools = [t for t in tools if isinstance(t, dict) and t.get("name")]
+    if not tools:
+        return ""
+    return json.dumps(sorted(tools, key=lambda t: str(t["name"])), sort_keys=True, ensure_ascii=False)
+
+
+# Path segments that say how to talk to a server, not which resource it serves.
+_TRANSPORT_SEGMENTS = frozenset({"mcp", "sse", "rpc", "jsonrpc", "api", "http", "stream", "streamable",
+                                 "streamable-http", "message", "messages", "v1", "v2", "v3"})
+
+
+def _resource(url) -> tuple:
+    """What an address serves once host and transport segments are set aside: (path segments, query)."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(db._exact_endpoint(url or ""))
+    return (tuple(seg for seg in parts.path.lower().split("/") if seg and seg not in _TRANSPORT_SEGMENTS),
+            parts.query)
+
+
+def _same_server(row) -> tuple:
+    """Listings with equal keys are one server; None when the listing has no readable tools."""
+    tools = _tool_definitions(row["tools_json"])
+    return (tools, _resource(row["endpoint_url"]), bool(row["x402_supported"])) if tools else None
+
+
+def registry_remote_plan(conn, remotes=None) -> tuple:
+    """Read-only: ([(survivor_id, absorbed_id)], left_alone) for listings that are one registry entry.
+
+    `remotes` maps a registry entry to the addresses it declares; by default the recorded ones
+    (mcp_registry_remotes). Two listings are one server when both sit at remotes of the same entry, their
+    tool definitions are identical, both are paid or both are not, and their addresses differ only in host
+    or transport segments. Equal tools are not enough: on 2026-12-22 one entry served patents, filings and
+    technical reports at three paths with the same two tool definitions. The survivor is the oldest claimed
+    listing, else the registry's own listing, else as for same-address copies. A claimed copy is never folded.
+    """
+    if remotes is None:
+        remotes = defaultdict(list)
+        for source_id, endpoint in conn.execute("SELECT source_id, endpoint FROM mcp_registry_remotes"):
+            remotes[source_id].append(endpoint)
+    wanted = {}
+    for source_id, urls in remotes.items():
+        keys = {key for key in (db._exact_endpoint(u or "") for u in urls) if key}
+        if len(keys) > 1:
+            for key in keys:
+                for variant in db._slash_variants(key):
+                    wanted.setdefault(variant, set()).add(source_id)
+    if not wanted:
+        return [], []
+    members = defaultdict(dict)
+    for row in conn.execute("SELECT id, endpoint_url FROM mcp_servers WHERE COALESCE(endpoint_url,'')<>''"):
+        for source_id in wanted.get(db._exact_endpoint(row["endpoint_url"]), ()):
+            members[source_id][row["id"]] = None
+    plan, left, taken = [], [], set()
+    for source_id in sorted(members):
+        ids = [i for i in members[source_id] if i not in taken]
+        if len(ids) < 2:
+            continue
+        rows = conn.execute("SELECT %s, tools_json, x402_supported, source, source_id FROM mcp_servers "
+                            "WHERE id IN (%s) ORDER BY id" % (GROUP_COLUMNS, ",".join("?" * len(ids))), ids).fetchall()
+        same = defaultdict(list)
+        for row in rows:
+            key = _same_server(row)
+            if key:
+                same[key].append(row)
+        for group in same.values():
+            if len(group) < 2:
+                continue
+            if any(_claimed(r) for r in group):
+                keep = pick_survivor(conn, "mcp", group)
+            else:
+                own = [r for r in group if ("mcp-registry", source_id) in _identities(conn, "mcp", r)]
+                keep = pick_survivor(conn, "mcp", own or group)
+            for row in group:
+                if row["id"] == keep["id"]:
+                    continue
+                if _claimed(row):
+                    left.append((row["slug"], "claimed"))
+                    continue
+                plan.append((int(keep["id"]), int(row["id"])))
+                taken.add(row["id"])
+            taken.add(keep["id"])
+    return plan, left
+
+
+def fold_registry_remotes(conn, plan) -> dict:
+    """Fold a plan of registry_remote_plan; each pair is re-read and skipped if it no longer qualifies."""
+    folded = []
+    for survivor_id, absorbed_id in plan:
+        rows = {r["id"]: r for r in conn.execute(
+            "SELECT %s, tools_json, x402_supported FROM mcp_servers WHERE id IN (?,?)" % GROUP_COLUMNS,
+            (survivor_id, absorbed_id))}
+        keep, drop = rows.get(survivor_id), rows.get(absorbed_id)
+        if keep is None or drop is None or _claimed(drop):
+            continue
+        if _same_server(drop) is None or _same_server(drop) != _same_server(keep):
+            continue
+        folded.append(fold_into(conn, "mcp", survivor_id, absorbed_id))
+    return {"planned": len(plan), "folded": len(folded), "sample": folded[:5]}
+
+
 def _snapshot(retirement) -> dict:
     snap = retirement["snapshot"]
     return json.loads(snap) if isinstance(snap, str) else (snap or {})
@@ -210,9 +327,26 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--kind", choices=sorted(TABLES), required=True)
     ap.add_argument("--retired", action="store_true", help="fold copies already retired as duplicates")
+    ap.add_argument("--registry-remotes", action="store_true",
+                    help="fold MCP copies at other remotes of one official MCP Registry entry (same tools)")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
-    if a.retired:
+    if a.registry_remotes:
+        if a.kind != "mcp":
+            ap.error("--registry-remotes is for --kind mcp")
+        with closing(db.connect(read_only=True)) as ro:
+            plan, left = registry_remote_plan(ro)
+        out = {"planned": len(plan), "folded": 0, "left_alone": left, "sample": []}
+        for start in range(0, len(plan), BATCH):
+            with db.writer(immediate=True) as conn:
+                db.set_change_source(conn, ACTOR)
+                part = fold_registry_remotes(conn, plan[start:start + BATCH])
+                db._reset_change_source(conn)
+                if not a.apply:
+                    conn.rollback()
+            out["folded"] += part["folded"]
+            out["sample"] = (out["sample"] + part["sample"])[:5]
+    elif a.retired:
         with closing(db.connect(read_only=True)) as ro:
             plan = plan_retired_duplicates(ro, a.kind)
         with db.writer(immediate=True) as conn:
