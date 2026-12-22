@@ -69,6 +69,25 @@ class SigningTests(unittest.TestCase):
     def test_a2a_sdk_verifier_accepts(self):
         self._sdk_verify(self._signed())
 
+    def test_a_card_with_an_empty_member_is_also_signed_as_served(self):
+        # Most verifiers outside the SDK check RFC 8785 of the card as served (A2A 1.0 section 8.4). Our card
+        # publishes no empty value today, so that form and the cleaned one are the same bytes and it carries two
+        # signatures; the day it publishes one, a third must cover the card as served.
+        import base64
+        import json
+        import jwt
+        card = card_signing.sign_card(dict(a2a.own_agent_card(BASE), securitySchemes={}), BASE)
+        self.assertEqual(len(card["signatures"]), 3)
+        body = {k: v for k, v in card.items() if k != "signatures"}
+        served = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertNotEqual(served, a2a_readiness.canonical_card(card))
+        pub = jwt.PyJWK(card_signing.public_jwks()["keys"][0]).key
+        sig = card["signatures"][2]
+        enc = base64.urlsafe_b64encode(served).rstrip(b"=").decode()
+        jwt.PyJWS().decode_complete(f"{sig['protected']}.{enc}.{sig['signature']}", key=pub, algorithms=["ES256"])
+        self._sdk_verify(card)
+        self.assertTrue(self._raw_sig_ok(card))
+
     def test_raw_json_verifier_accepts(self):
         card = self._signed()
         jwks = card_signing.public_jwks()

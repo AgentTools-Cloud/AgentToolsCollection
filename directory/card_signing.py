@@ -4,13 +4,16 @@ The private key is an ES256 (P-256) PEM read from AGENT_TOOLS_A2A_SIGNING_KEY
 (default /etc/agent-tools/a2a-card-signing-es256.pem). It is never logged or
 served; only the public JWK is published at /.well-known/jwks.json.
 
-Verifiers disagree on what exactly gets canonicalised, so the card carries two
-detached signatures made with the same key over:
+Verifiers disagree on what exactly gets canonicalised, so the card carries a
+detached signature, made with the same key, over each of these that differs:
 
 1. the a2a-sdk canonical form (card parsed into the 1.0 AgentCard proto, then
    RFC 8785) - what `a2a.utils.signing.create_signature_verifier` checks;
 2. RFC 8785 of the raw served JSON minus `signatures` with empty values
-   removed - what raw-JSON verifiers (and our own readiness check) use.
+   removed;
+3. RFC 8785 of the raw served JSON minus `signatures`, nothing else removed -
+   A2A 1.0 section 8.4 as written, and what most verifiers outside the SDK
+   check. It is the same bytes as 2 while the card publishes no empty value.
 
 A2A verifiers accept a card when at least one signature verifies. If the key
 is missing or unusable the card is served unsigned rather than not at all.
@@ -34,7 +37,7 @@ JWKS_PATH = "/.well-known/jwks.json"
 
 _lock = threading.Lock()
 _state: dict[str, Any] = {"loaded": False, "key": None, "jwk": None, "kid": None}
-_sig_cache: dict[tuple[str, bytes, bytes | None], list[dict]] = {}
+_sig_cache: dict[tuple, list[dict]] = {}
 _SIG_CACHE_MAX = 64
 
 
@@ -90,14 +93,7 @@ def public_jwks() -> dict:
 def _payloads(card: dict) -> list[bytes]:
     from . import a2a_readiness
 
-    out: list[bytes] = []
-    sdk = a2a_readiness._sdk_canonical(card)
-    if sdk:
-        out.append(sdk)
-    raw = a2a_readiness.canonical_card(card)
-    if raw not in out:
-        out.append(raw)
-    return out
+    return a2a_readiness.canonical_variants(card)
 
 
 def sign_card(card: dict, base_url: str) -> dict:
@@ -111,7 +107,7 @@ def sign_card(card: dict, base_url: str) -> dict:
 
     jku = base_url.rstrip("/") + JWKS_PATH
     payloads = _payloads(unsigned)
-    cache_key = (jku, payloads[0], payloads[1] if len(payloads) > 1 else None)
+    cache_key = (jku, *payloads)
     sigs = _sig_cache.get(cache_key)
     if sigs is None:
         header = {"alg": ALG, "typ": "JOSE", "kid": kid, "jku": jku}

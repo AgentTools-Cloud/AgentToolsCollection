@@ -130,6 +130,122 @@ class SignatureTests(unittest.TestCase):
     def test_es256_round_trip_detached(self):
         self._round_trip(unencoded=False)
 
+    URL = "https://demo.example/.well-known/agent-card.json"
+
+    def _sign(self, card, payload, alg="ES256"):
+        """`card` with one JWS over `payload`, and a fetch that serves the signer's JWKS."""
+        import jwt
+        from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+        if alg == "EdDSA":
+            key = ed25519.Ed25519PrivateKey.generate()
+            jwk = json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key()))
+        else:
+            key = ec.generate_private_key(ec.SECP256K1() if alg == "ES256K" else ec.SECP256R1())
+            jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))
+        jwk["kid"] = "k1"
+        token = jwt.PyJWS().encode(payload, key, algorithm=alg, headers={"typ": "JOSE", "kid": "k1"})
+        protected, _, signature = token.split(".")
+        signed = dict(card, signatures=[{"protected": protected, "signature": signature}])
+        return signed, lambda url: {"keys": [jwk]} if url == "https://demo.example/.well-known/jwks.json" else None
+
+    def test_card_signed_as_served_verifies(self):
+        # GraphSheets, 2026-12-22: its card publishes a required member empty ("capabilities": {}) and is
+        # signed over RFC 8785 of the card as served, which is what A2A 1.0 section 8.4 says. Only the two
+        # forms that drop empty values were tried: "did not verify: InvalidSignatureError", for it and 131 more.
+        card = v1_card(capabilities={}, description="Größe — naïve")
+        served = json.dumps(card, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertNotEqual(served, R.canonical_card(card))
+        signed, fetch = self._sign(card, served)
+        ok = R.score_signature(signed, self.URL, fetch)
+        self.assertEqual((ok["points"], ok["status"]), (10, "pass"), ok["detail"])
+        self.assertNotIn("fix", ok)
+        signed["name"] = "Tampered"
+        bad = R.score_signature(signed, self.URL, fetch)
+        self.assertEqual(bad["detail"],
+                         "Signature present but did not verify: signature does not match the card as served.")
+        self.assertIn("RFC 8785", bad["fix"])
+        signed["signatures"] = signed["signatures"] * 2          # two that fail alike: one reason, said once
+        self.assertEqual(R.score_signature(signed, self.URL, fetch)["detail"], bad["detail"])
+
+    def test_rfc8785_serializer(self):
+        for value, text in ((1.0, "1"), (-0.0, "0"), (1e21, "1e+21"), (1e20, "100000000000000000000"),
+                            (1e-7, "1e-7"), (0.000001, "0.000001"), (1.5e-9, "1.5e-9"), (0.05, "0.05"),
+                            (123.456, "123.456"), (-4.5, "-4.5"), (5e-324, "5e-324"), (2 ** 53 - 1, "9007199254740991")):
+            self.assertEqual(R._jcs(value), text, value)
+        # Keys in UTF-16 code unit order: U+1F600 is the surrogates D83D DE00 and sorts before U+E000.
+        tricky = {"\ue000": 1, "\U0001f600": 2, "a": [None, True, False, "é\n\x01\"\\"], "b": {}}
+        self.assertEqual(R._jcs(tricky), '{"a":[null,true,false,"é\\n\\u0001\\"\\\\"],"b":{},"\U0001f600":2,"\ue000":1}')
+        deep = inner = {}
+        for _ in range(200):
+            inner["a"] = {}
+            inner = inner["a"]
+        for no_canonical_form in ({"a": float("nan")}, {"a": 2 ** 53}, {"a": "\ud800"}, {1: "x"}, deep):
+            self.assertIsNone(R.served_card(no_canonical_form))
+        try:
+            from a2a.utils._jcs import canonicalize
+        except ImportError:
+            return
+        for value in (tricky, v1_card(capabilities={}), [0.1, 1e16, 333333333.3333333, 1e-6, 2.5e-5, 1.7976931348623157e308]):
+            self.assertEqual(R._jcs(value), canonicalize(value))
+
+    def test_other_asymmetric_algorithms_verify(self):
+        card = v1_card()
+        for alg in ("ES256K", "EdDSA"):      # ES256K was "unsupported alg" until 2026-12-22
+            signed, fetch = self._sign(card, R.canonical_card(card), alg=alg)
+            res = R.score_signature(signed, self.URL, fetch)
+            self.assertEqual(res["points"], 10, (alg, res["detail"]))
+
+    def test_card_signed_by_an_older_sdk_verifies(self):
+        card = v1_card(description="Größe — naïve")
+        legacy = R._legacy_sdk_canonical(card)
+        if legacy is None:
+            self.skipTest("a2a-sdk not installed")
+        self.assertIn(b"\\u2014", legacy)                       # json.dumps escapes; RFC 8785 does not
+        self.assertNotIn(legacy, R.canonical_variants(card))    # our own card is not signed over it
+        signed, fetch = self._sign(card, legacy)
+        res = R.score_signature(signed, self.URL, fetch)
+        self.assertEqual(res["points"], 10, res["detail"])
+
+    def test_why_a_signature_did_not_count_and_what_to_do(self):
+        card = v1_card()
+        signed, fetch = self._sign(card, R.canonical_card(card))
+        entry = signed["signatures"][0]
+        b64 = lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")  # noqa: E731
+        elsewhere = {"alg": "ES256", "kid": "k1", "jku": "https://evil.example/jwks.json"}
+        for sig, jwks, reason, advice in (
+                ({"signature": "AA"}, fetch, "malformed signature entry", "as a JWS"),
+                # A header that is JSON but not an object used to raise AttributeError out of the check.
+                ({"protected": b64([1]), "signature": "AA"}, fetch, "unreadable protected header", "as a JWS"),
+                ({"protected": b64(elsewhere), "signature": "AA"}, fetch, "jku is not on the provider's site", "own site"),
+                ({"protected": b64({"alg": "HS256", "kid": "k1"}), "signature": "AA"}, fetch,
+                 "unsupported alg HS256", "asymmetric"),
+                (entry, lambda url: {"keys": []}, "signing key not found in JWKS", "Publish the signing key"),
+                (entry, lambda url: {"keys": [{"kid": "k1", "kty": "EC"}]},
+                 "signing key in the JWKS is not usable", "Publish the signing key")):
+            res = R.score_signature(dict(card, signatures=[sig]), self.URL, jwks)
+            self.assertEqual((res["points"], res["detail"]),
+                             (3, "Signature present but did not verify: %s." % reason))
+            self.assertIn(advice, res["fix"], reason)
+
+    def test_a_card_or_header_out_of_shape_is_a_reason_not_an_exception(self):
+        # Each of these raised out of the check until 2026-12-22. A probe that raises stores nothing for
+        # its listing that day (jobs.cmd_health_a2a logs it and moves on).
+        card = v1_card()
+        signed, fetch = self._sign(card, R.canonical_card(card))
+        b64 = lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")  # noqa: E731
+        for jku in (123, ["https://demo.example/jwks.json"], "https://[::1"):
+            sig = {"protected": b64({"alg": "ES256", "kid": "k1", "jku": jku}), "signature": "AA"}
+            res = R.score_signature(dict(card, signatures=[sig]), self.URL, fetch)
+            self.assertEqual(res["detail"],
+                             "Signature present but did not verify: jku is not on the provider's site.", jku)
+        nan = dict(json.loads('{"name": "x", "extra": NaN}'), signatures=signed["signatures"])
+        self.assertEqual(R.score_signature(nan, self.URL, fetch)["points"], 3)
+        lone = dict(json.loads('{"name": "\\ud800"}'), signatures=signed["signatures"])
+        res = R.score_signature(lone, self.URL, fetch)
+        self.assertEqual((res["points"], res["detail"]),
+                         (3, "Signature present but did not verify: the card has no canonical JSON form."))
+        self.assertIn("RFC 8785", res["fix"])
+
     def test_es256_round_trip_unencoded_payload(self):
         self._round_trip(unencoded=True)
 

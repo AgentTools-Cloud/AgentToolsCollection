@@ -331,14 +331,121 @@ def _sdk_canonical(card: dict) -> bytes | None:
         return None
 
 
-def canonical_variants(card: dict) -> list[bytes]:
-    out = []
-    sdk = _sdk_canonical(card)
-    if sdk:
-        out.append(sdk)
-    raw = canonical_card(card)
-    if raw not in out:
-        out.append(raw)
+_JCS_MAX_DEPTH = 128          # as the a2a-sdk: no plausible card nests this deep
+_JCS_SAFE_INT = 2 ** 53 - 1   # beyond it an integer has no interoperable JSON form
+
+
+def _jcs_number(x: float) -> str:
+    """A float as ECMAScript prints it (RFC 8785 section 3.2.2.3)."""
+    if x != x or x in (float("inf"), float("-inf")):
+        raise ValueError("not a JSON number")
+    if x == 0:
+        return "0"
+    sign = "-" if x < 0 else ""
+    mantissa, _, exponent = repr(abs(x)).partition("e")   # repr: the shortest digits that round-trip
+    whole, _, fraction = mantissa.partition(".")
+    digits = whole + fraction
+    point = len(whole) + (int(exponent) if exponent else 0)   # the value is 0.<digits> x 10^point
+    stripped = digits.lstrip("0")
+    point -= len(digits) - len(stripped)
+    digits = stripped.rstrip("0") or "0"
+    k = len(digits)
+    if k <= point <= 21:
+        return sign + digits + "0" * (point - k)
+    if 0 < point <= 21:
+        return sign + digits[:point] + "." + digits[point:]
+    if -6 < point <= 0:
+        return sign + "0." + "0" * (-point) + digits
+    e = point - 1
+    return (sign + digits[0] + ("." + digits[1:] if k > 1 else "")
+            + "e" + ("+" if e >= 0 else "-") + str(abs(e)))
+
+
+def _jcs(value: Any, depth: int = 1) -> str:
+    """RFC 8785 (JSON Canonicalization Scheme) of a parsed JSON value."""
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, int):
+        if abs(value) > _JCS_SAFE_INT:
+            raise ValueError("integer outside the range a JSON number represents exactly")
+        return str(value)
+    if isinstance(value, float):
+        return _jcs_number(value)
+    if depth > _JCS_MAX_DEPTH:
+        raise ValueError("nesting too deep")
+    if isinstance(value, list):
+        return "[" + ",".join(_jcs(v, depth + 1) for v in value) + "]"
+    if isinstance(value, dict):
+        # Keys in UTF-16 code unit order, which is not code point order above the BMP.
+        return "{" + ",".join(
+            json.dumps(k, ensure_ascii=False) + ":" + _jcs(v, depth + 1)
+            for k, v in sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))) + "}"
+    raise ValueError(f"{type(value).__name__} has no JSON form")
+
+
+def served_card(card: dict) -> bytes | None:
+    """RFC 8785 of the card exactly as served, minus `signatures`: A2A 1.0
+    section 8.4 as written (remove `signatures`, canonicalize, verify).
+
+    Nothing else is dropped, which is where it parts from the a2a-sdk form:
+    the SDK also removes empty values, so a card that publishes a required
+    member empty -- "capabilities": {} -- has two different signing inputs.
+    None when the card has no canonical form (unpaired surrogates, numbers
+    without one, nesting past the limit).
+    """
+    try:
+        return _jcs({k: v for k, v in card.items() if k != "signatures"}).encode("utf-8")
+    except Exception:  # noqa: BLE001 - also RecursionError on a hostile card
+        return None
+
+
+def _legacy_sdk_canonical(card: dict) -> bytes | None:
+    """What a2a-sdk releases signed before the SDK had an RFC 8785 serializer:
+    the same proto dict with empty values dropped, through json.dumps -- so
+    non-ASCII text as \\uXXXX escapes and numbers by repr. None without the SDK."""
+    logging.getLogger("a2a.utils.proto_utils").setLevel(logging.ERROR)
+    try:
+        from google.protobuf.json_format import MessageToDict, ParseDict
+        from a2a.types import AgentCard
+        from a2a.utils import signing
+        body = MessageToDict(ParseDict(card, AgentCard(), ignore_unknown_fields=True))
+        body.pop("signatures", None)
+        return json.dumps(signing._clean_empty(body), separators=(",", ":"),
+                          sort_keys=True).encode("ascii")
+    except Exception:  # noqa: BLE001 - SDK missing or card not representable
+        return None
+
+
+def canonical_variants(card: dict, legacy: bool = False) -> list[bytes]:
+    """The signing inputs a signer may have used. A signature counts when it
+    verifies over any of them: each is a function of the served card alone,
+    so accepting several lets no one sign who does not hold the key.
+
+    Until 2026-12-22 only the two that drop empty values were tried. Half of
+    the signed cards whose key we could find (132 of 265 failures, GraphSheets
+    among them) are signed over the card as served and were reported as
+    "did not verify: InvalidSignatureError".
+
+    `legacy` adds the form older a2a-sdk releases signed; our own card is not
+    signed over it (card_signing).
+    """
+    out: list[bytes] = []
+    try:
+        cleaned = canonical_card(card)
+    except Exception:  # noqa: BLE001 - NaN, unpaired surrogates: the card has no such form
+        cleaned = None
+    forms = [_sdk_canonical(card), cleaned, served_card(card)]
+    if legacy:
+        forms.append(_legacy_sdk_canonical(card))
+    for payload in forms:
+        if payload and payload not in out:
+            out.append(payload)
     return out
 
 
@@ -358,10 +465,40 @@ def _site(host: str) -> str:
 
 
 def _same_site(a: str, b: str) -> bool:
-    ha, hb = (urlsplit(a).hostname or "").lower(), (urlsplit(b).hostname or "").lower()
+    try:
+        ha, hb = (urlsplit(a).hostname or "").lower(), (urlsplit(b).hostname or "").lower()
+    except Exception:  # noqa: BLE001 - a `jku` that is a number, a list or no URL at all
+        return False
     if not ha or not hb:
         return False
     return ha == hb or _site(ha) == _site(hb)
+
+
+# Asymmetric JWS algorithms only: with a symmetric one the published "key"
+# would let anyone sign.
+_SIGNATURE_ALGS = ("ES256", "ES256K", "ES384", "ES512", "RS256", "RS384", "RS512",
+                   "PS256", "PS384", "PS512", "EdDSA")
+
+# Why a signature did not count, and what its publisher can do about it. The
+# page used to answer every one of them with "Sign the Agent Card (JWS)".
+_NOT_A_JWS = ("Publish each signature as a JWS: base64url `protected` and "
+              "`signature` members.")
+_PUBLISH_KEY = ("Publish the signing key in the JWKS under the kid the signature names "
+                "(`jku`, or /.well-known/jwks.json on the card's host).")
+_SIGNATURE_FIXES = {
+    "malformed signature entry": _NOT_A_JWS,
+    "unreadable protected header": _NOT_A_JWS,
+    "signature is not a readable JWS": _NOT_A_JWS,
+    "jku is not on the provider's site": "Serve the JWKS from the card's own site.",
+    "signing key not found in JWKS": _PUBLISH_KEY,
+    "signing key in the JWKS is not usable": _PUBLISH_KEY,
+    "signature does not match the card as served": (
+        "Sign the card as it is served: remove `signatures`, canonicalize with "
+        "RFC 8785, sign (A2A 1.0 section 8.4)."),
+}
+_UNSUPPORTED_ALG_FIX = "Sign with an asymmetric JWS algorithm such as ES256 or EdDSA."
+_NO_CANONICAL_FORM_FIX = ("Serve the card as JSON that RFC 8785 can canonicalize: no NaN or "
+                          "Infinity, no unpaired surrogates.")
 
 
 def score_signature(card: Any, card_url: str | None,
@@ -372,7 +509,11 @@ def score_signature(card: Any, card_url: str | None,
     if fetch_json is None or not card_url:
         return _crit("signature", 3, "partial", "Card carries a signature that was not verified.")
     import jwt  # PyJWT
-    payloads = canonical_variants(card)
+    payloads = canonical_variants(card, legacy=True)
+    if not payloads:
+        return _crit("signature", 3, "partial",
+                     "Signature present but did not verify: the card has no canonical JSON form.",
+                     fix=_NO_CANONICAL_FORM_FIX)
     reasons = []
     for sig in sigs[:3]:
         if not isinstance(sig, dict) or not sig.get("protected") or not sig.get("signature"):
@@ -380,13 +521,15 @@ def score_signature(card: Any, card_url: str | None,
         try:
             header = json.loads(_b64url_decode(sig["protected"]))
         except Exception:
+            header = None
+        if not isinstance(header, dict):
             reasons.append("unreadable protected header"); continue
         alg, kid = header.get("alg"), header.get("kid")
         jku = header.get("jku") or (
             f"{urlsplit(card_url).scheme}://{urlsplit(card_url).netloc}/.well-known/jwks.json")
         if not _same_site(jku, card_url):
             reasons.append("jku is not on the provider's site"); continue
-        if alg not in ("ES256", "ES384", "RS256", "PS256", "EdDSA"):
+        if alg not in _SIGNATURE_ALGS:
             reasons.append(f"unsupported alg {alg}"); continue
         try:
             jwks = fetch_json(jku)
@@ -395,9 +538,10 @@ def score_signature(card: Any, card_url: str | None,
             if key is None:
                 reasons.append("signing key not found in JWKS"); continue
             pub = jwt.PyJWK(key, algorithm=alg).key
-        except Exception as exc:  # noqa: BLE001
-            reasons.append(type(exc).__name__); continue
+        except Exception:  # noqa: BLE001
+            reasons.append("signing key in the JWKS is not usable"); continue
         unencoded = header.get("b64") is False  # RFC 7797
+        last = "signature is not a readable JWS"
         for payload in payloads:
             try:
                 if unencoded:
@@ -413,11 +557,15 @@ def score_signature(card: Any, card_url: str | None,
                         algorithms=[alg])
                 return _crit("signature", 10, "pass",
                              f"Signature verifies ({alg}, kid {kid or '-'}) against the provider JWKS.")
-            except Exception as exc:  # noqa: BLE001 - any failure is "not verified"
-                last = type(exc).__name__
+            except jwt.InvalidSignatureError:
+                last = "signature does not match the card as served"
+            except Exception:  # noqa: BLE001 - any failure is "not verified"
+                pass
         reasons.append(last)
+    shown = list(dict.fromkeys(reasons))  # two signatures that fail alike are one reason
+    fix = _SIGNATURE_FIXES.get(shown[0]) or _UNSUPPORTED_ALG_FIX
     return _crit("signature", 3, "partial",
-                 "Signature present but did not verify: " + ", ".join(reasons[:3]) + ".")
+                 "Signature present but did not verify: " + ", ".join(shown[:3]) + ".", fix=fix)
 
 
 # --------------------------------------------------------------------------
