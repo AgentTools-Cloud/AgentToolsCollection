@@ -4845,6 +4845,27 @@ def get_mcp_by_slug(conn, slug):
     return out
 
 
+def hosted_by_repository(conn) -> dict:
+    """GitHub repository ("owner/repo", lowercase) -> the hosted MCP listings that name it as their source
+    code, reachable ones first: [{"slug", "name"}].
+
+    For the code-only page of the same repository. A server with a hosted endpoint keeps two listings, the
+    hosted one and the code-only one (code_mcp.py); the code-only page said "no hosted endpoint, so you
+    install and run it yourself" for all of them (15,462 on 2026-12-22). There is no index on the repository
+    address, so callers read the whole map once and keep it (routes._hosted_for_repository).
+    """
+    from .popularity import github_repo
+    out: dict = {}
+    for r in conn.execute(
+            "SELECT slug, name, source_code_url FROM mcp_servers "
+            f"WHERE {mcp_scope_sql('remote')} AND source_code_url LIKE '%github.com/%' "
+            "ORDER BY (health IN ('ok','degraded')) DESC, COALESCE(quality_score,0) DESC, id"):
+        key = github_repo(r["source_code_url"])
+        if key:
+            out.setdefault(key, []).append({"slug": r["slug"], "name": r["name"]})
+    return out
+
+
 def mcp_stats(conn):
     """Counts for the remote MCP directory; `code_only` is the separate
     code-only sub-directory (never part of total/healthy/... )."""

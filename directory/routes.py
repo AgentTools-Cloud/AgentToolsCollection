@@ -1017,6 +1017,31 @@ def _code_view(row: dict) -> dict:
     return row
 
 
+# Hosted listings by the repository they name, for the code-only page (db.hosted_by_repository).
+# One read of the hosted listings per instance every half hour (same revision rule as the list counts);
+# a page view is then a dictionary lookup.
+_HOSTED_REPO_TTL = limits.env_int("AGENT_TOOLS_HOSTED_REPO_TTL", 1800)
+_hosted_repo_cache: dict = {"at": 0.0, "map": None, "revision": None}
+_hosted_repo_lock = threading.Lock()
+
+
+def _hosted_for_repository(conn, repository) -> list:
+    from .popularity import github_repo
+    key = github_repo(repository)
+    if not key:
+        return []
+    with _hosted_repo_lock:
+        now = time.time()
+        revision = (conn.execute("PRAGMA database_list").fetchone()[2],
+                    db.get_meta(conn, "owner_catalog_revision", ""))
+        cached = _hosted_repo_cache["map"]
+        if (cached is None or now - _hosted_repo_cache["at"] >= _HOSTED_REPO_TTL
+                or _hosted_repo_cache["revision"] != revision):
+            cached = db.hosted_by_repository(conn)
+            _hosted_repo_cache.update(at=now, map=cached, revision=revision)
+    return cached.get(key, [])
+
+
 def _code_indexable(m: dict) -> bool:
     """Index only code pages with substance: a description and a repository
     with some following; the rest stay reachable but noindex."""
@@ -1038,6 +1063,7 @@ def mcp_code_page(
 def mcp_code_detail(request: Request, slug: str):
     with _conn() as c:
         m = db.get_mcp_by_slug(c, slug)
+        hosted = _hosted_for_repository(c, m.get("source_code_url")) if m else []
     if not m:
         retired = _retired_response(request, "mcp", slug)
         if retired is not None:
@@ -1046,7 +1072,7 @@ def mcp_code_detail(request: Request, slug: str):
     if (m.get("endpoint_url") or "").strip():
         return Response(status_code=301, headers={"Location": f"/mcp/servers/{slug}"})
     return TEMPLATES.TemplateResponse(request, "mcp_code_server.html", {
-        "request": request, "m": _code_view(m),
+        "request": request, "m": _code_view(m), "hosted": hosted,
         "noindex": not _code_indexable(m)},
         headers=_owned_detail_headers(m))
 

@@ -22,8 +22,14 @@
     <span class="badge {{ m.maintenance.css }}" title="{{ m.maintenance.title }}">{{ m.maintenance.label }}</span>
   </div>
   {% if m.description %}<p class="text-slate-600 mt-3 max-w-3xl">{{ m.description }}</p>{% endif %}
+  {% if hosted %}
+  <p class="text-xs text-slate-500 mt-3 max-w-3xl" data-hosted>Code listing. {% if hosted|length == 1 %}A hosted endpoint names{% else %}{{ hosted|length|num }} hosted endpoints name{% endif %} this repository as {% if hosted|length == 1 %}its{% else %}their{% endif %} source code:
+    {% for h in hosted[:3] %}<a href="/mcp/servers/{{ h.slug }}" class="text-blue-600 hover:underline">{{ h.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% if hosted|length > 3 %} and {{ (hosted|length - 3)|num }} more{% endif %}.
+    {% if hosted|length == 1 %}It is{% else %}They are{% endif %} probed and graded on {% if hosted|length == 1 %}its own page{% else %}their own pages{% endif %}; this page is not, and is not counted in our reachability statistics.</p>
+  {% else %}
   <p class="text-xs text-slate-500 mt-3 max-w-3xl">Code-only MCP server: no hosted endpoint, so you install and run it yourself.
     It is not probed, graded or counted in our reachability statistics.</p>
+  {% endif %}
 </header>
 
 <section class="svc-card p-6 mb-6">
@@ -61,5 +67,7 @@
 {% with links=m.links %}{% include "_links.html" %}{% endwith %}
 {% with listings=m.known_listings %}{% include "_known_listings.html" %}{% endwith %}
 
+{% if not hosted %}
 <p class="text-sm text-slate-500">Run this server as a hosted endpoint? <a href="/submit?type=mcp" class="text-blue-600 hover:underline">Submit the endpoint</a> and it moves to the remote directory, where it is probed and graded.</p>
+{% endif %}
 {% endblock %}

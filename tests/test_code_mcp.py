@@ -1,5 +1,6 @@
 """Code-only MCP sub-directory (/mcp/code): crawler merge, scope split, pages,
 statistics. Offline: temporary database, no network."""
+import re
 import time
 from contextlib import closing
 from datetime import date
@@ -319,6 +320,34 @@ class ScopeTests(_TempDB):
         r = self.client.get("/mcp/code/weather-remote", follow_redirects=False)
         self.assertEqual((r.status_code, r.headers["location"]), (301, "/mcp/servers/weather-remote"))
         self.assertNotIn("weather-code-acme", self.client.get("/mcp").text)
+
+    def test_code_page_links_the_hosted_listings_that_name_its_repository(self):
+        # 2026-12-22: 15,462 code pages said "no hosted endpoint" while a hosted listing named the repository.
+        with db.writer() as c:
+            c.execute("UPDATE mcp_servers SET source_code_url='https://github.com/Acme/Weather-Code.git' "
+                      "WHERE slug='weather-remote'")
+            for n, health in enumerate(("down", "ok", "ok", "ok")):
+                db.upsert_mcp_server(c, {"slug": "mirror-%d" % n, "name": "Mirror %d" % n,
+                                         "endpoint_url": "https://m%d.example/mcp" % n, "health": health,
+                                         "source_code_url": "https://github.com/acme/tiny/tree/main/server",
+                                         "source": "fixture", "source_id": "m%d" % n})
+        one = self.client.get("/mcp/code/weather-code-acme").text
+        self.assertIn("A hosted endpoint names this repository as its source code:", one)
+        self.assertIn('<a href="/mcp/servers/weather-remote"', one)
+        many = self.client.get("/mcp/code/tiny-acme").text
+        self.assertIn("4 hosted endpoints name this repository as their source code:", many)
+        self.assertEqual(re.findall(r'href="/mcp/servers/(mirror-\d)"', many), ["mirror-1", "mirror-2", "mirror-3"])
+        self.assertIn("and 1 more.", many)
+        for page in (one, many):
+            self.assertNotIn("no hosted endpoint", page)
+            self.assertNotIn("Submit the endpoint", page)
+        with db.writer() as c:
+            rows, _ = code_mcp.merge([gh_item("acme/alone", stars=30)], [], (set(), set()))
+            db.upsert_mcp_server(c, dict(rows[0]))
+        alone = self.client.get("/mcp/code/alone-acme").text
+        self.assertIn("no hosted endpoint, so you install and run it yourself", alone)
+        self.assertIn("Submit the endpoint", alone)
+        self.assertNotIn("data-hosted", alone)
 
     def test_statistics_and_readiness_leave_code_only_out(self):
         with db.writer() as c:
