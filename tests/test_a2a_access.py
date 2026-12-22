@@ -209,6 +209,87 @@ class HealthRoundTests(unittest.TestCase):
                              (self.id,)).fetchall()
         self.assertEqual([tuple(r) for r in rows], [("ok", "wrong_shape")])  # one record: the repeat's
 
+    def test_latency_is_measured_one_listing_at_a_time(self):
+        # 2026-12-22: the whole probe ran inside the pool of 32 workers and the latencies seen there were stored.
+        # Cards that take 256 ms asked alone were stored at 498 ms by the daily pass and at 930 ms by a pass over
+        # 133 named listings. The pool now only sorts out what answers; what is stored is asked alone.
+        import threading
+        others = []
+        with db.writer() as c:
+            for n in range(6):
+                _, other_id = db.upsert_a2a_agent(c, {
+                    "slug": "agent-%d" % n, "name": "Agent %d" % n, "description": "x",
+                    "endpoint_url": "https://agent-%d.example/a2a" % n,
+                    "card_url": "https://agent-%d.example/.well-known/agent-card.json" % n,
+                    "source": "fixture", "source_id": "agent-%d" % n})
+                others.append(other_id)
+        dead, alive = others[-1], [self.id, *others[:-1]]
+        main, lock = threading.main_thread(), threading.Lock()
+        in_flight, peak, rpc_alone = [0], {"pool": 0, "alone": 0}, []
+
+        def card_probe(card_url, endpoint_url):
+            where = "alone" if threading.current_thread() is main else "pool"
+            with lock:
+                in_flight[0] += 1
+                peak[where] = max(peak[where], in_flight[0])
+            time.sleep(0.05)
+            with lock:
+                in_flight[0] -= 1
+            if "agent-5." in card_url:
+                return {"status": "down", "latency_ms": None, "http_status": None, "conformance": None,
+                        "card_url": None}
+            return {"status": "ok", "latency_ms": 250 if where == "alone" else 900, "http_status": 200,
+                    "conformance": "pass", "card_url": card_url, "card": card(url=endpoint_url),
+                    "callable": True, "endpoint": endpoint_url}
+
+        def reply(_client, _endpoint, _flavour):
+            rpc_alone.append(threading.current_thread() is main and in_flight[0] == 0)
+            return {"state": "live", "latency_ms": 120, "http_status": 200, "detail": ""}
+
+        with patch.object(jobs.a2a_mod, "probe_a2a_health", side_effect=card_probe), \
+                patch.object(jobs.a2a_readiness, "probe_jsonrpc", side_effect=reply), \
+                patch.object(jobs.a2a_access, "probe",
+                             MagicMock(return_value={"access": "unknown", "detail": ""})), \
+                patch.object(jobs.public_http, "client", MagicMock()):
+            jobs.cmd_health_a2a(ids=[self.id, *others])
+        self.assertGreater(peak["pool"], 1)   # the pool asked several at once
+        self.assertEqual(peak["alone"], 1)    # what is stored was asked with nothing else in flight
+        self.assertEqual(rpc_alone, [True] * len(alive))   # the JSON-RPC address: only of what answered, alone
+        with closing(db.connect(read_only=True)) as c:
+            stored = {r[0]: tuple(r[1:]) for r in c.execute("SELECT id, health, latency_ms FROM a2a_agents")}
+            history = {r[0]: tuple(r[1:]) for r in c.execute(
+                "SELECT agent_id, status, latency_ms FROM a2a_health_history")}
+        self.assertEqual({stored[i] for i in alive}, {("ok", 250)})
+        self.assertEqual({history[i] for i in alive}, {("ok", 250)})
+        self.assertEqual((stored[dead], history[dead]), (("degraded", None), ("down", None)))
+
+    def test_a_listing_that_answers_in_the_pass_and_not_alone_is_judged_on_the_answer_it_gave(self):
+        import threading
+        main = threading.main_thread()
+        with db.writer() as c:
+            c.execute("UPDATE a2a_agents SET latency_ms=310 WHERE id=?", (self.id,))   # the last one measured alone
+
+        def card_probe(card_url, endpoint_url):
+            if threading.current_thread() is main:
+                return {"status": "down", "latency_ms": None, "http_status": None, "conformance": None,
+                        "card_url": None}
+            return {"status": "ok", "latency_ms": 900, "http_status": 200, "conformance": "pass",
+                    "card_url": card_url, "card": card(), "callable": True, "endpoint": ENDPOINT}
+
+        with patch.object(jobs.a2a_mod, "probe_a2a_health", side_effect=card_probe), \
+                patch.object(jobs.a2a_readiness, "probe_jsonrpc",
+                             return_value={"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}), \
+                patch.object(jobs.a2a_access, "probe",
+                             MagicMock(return_value={"access": "unknown", "detail": ""})), \
+                patch.object(jobs.public_http, "client", MagicMock()):
+            jobs.cmd_health_a2a(ids=[self.id])
+        row = self.row()
+        self.assertEqual((row["health"], row["latency_ms"], row["down_since"]), ("ok", 310, None))
+        with closing(db.connect(read_only=True)) as c:
+            self.assertEqual([tuple(r) for r in c.execute(
+                "SELECT status, rpc_state, latency_ms FROM a2a_health_history WHERE agent_id=?", (self.id,))],
+                [("ok", "live", 310)])
+
     def test_a_claim_verified_during_the_pass_is_in_the_report_it_stores(self):
         # The pass reads the claim flags when it begins and stores its reports when it ends (36 minutes later on
         # 2026-12-21). A claim verified in between was stored as unclaimed until the next day's pass.

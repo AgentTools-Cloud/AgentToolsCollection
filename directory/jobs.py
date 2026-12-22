@@ -836,12 +836,16 @@ def _score_x402_listings(ids) -> None:
         db.with_retry(op)
 
 
-def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=None) -> int:
+def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=None,
+               a2a_beside_mcp: bool = False) -> int:
     """Probe the x402 listings. `ids`: just these listings, now, quarantined or not (a listing just
     approved, after a change to the probe, or when a status is reported wrong). Like the pass over
     new listings it leaves the A2A and MCP passes and the daily rollups to the daily run; unlike it,
     it does not re-check the ownership claims either, and it scores those listings alone: their
-    readiness from what the probe just recorded, then the quality score that reads it."""
+    readiness from what the probe just recorded, then the quality score that reads it.
+
+    `a2a_beside_mcp` (the daily run started by the timer): the A2A pass runs in a process of its own
+    next to the MCP pass instead of before it (_start_a2a_pass)."""
     n_ok = n_down = n_degraded = 0
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     if ids is not None:
@@ -1012,14 +1016,18 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
     log.info("health: ok=%d degraded=%d down=%d", n_ok, n_degraded, n_down)
     # The single agent-tools-health timer also refreshes A2A + MCP liveness.
     if not only_unknown and not quarantined_only and ids is None:
-        try:
-            cmd_health_a2a()
-        except Exception as e:
-            log.warning("a2a health failed: %r", e)
+        a2a_pass = _start_a2a_pass() if a2a_beside_mcp else None
+        if a2a_pass is None:
+            try:
+                cmd_health_a2a()
+            except Exception as e:
+                log.warning("a2a health failed: %r", e)
         try:
             cmd_health_mcp()
         except Exception as e:
             log.warning("mcp health failed: %r", e)
+        if a2a_pass is not None:
+            _wait_for_a2a_pass(a2a_pass)
         try:
             cmd_readiness()
         except Exception as e:
@@ -1045,6 +1053,46 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
         except Exception as e:
             log.warning("history rollup failed: %r", e)
     return 0
+
+
+A2A_PASS_WAIT = 2 * 3600  # seconds the daily run waits, once its MCP pass is over, for an A2A pass still going
+
+
+def _start_a2a_pass():
+    """Start the daily A2A pass as a process of its own (`python -m directory.jobs health-a2a`).
+    Returns the process, or None when it could not be started.
+
+    Since 2026-12-22 the A2A pass asks every listing that answers once more alone (cmd_health_a2a), which
+    takes about an hour for 4,300 listings where the pass used to take seven minutes. Before the MCP pass,
+    where it ran, that hour would be added to the daily run and to the time the host is busy. Next to the
+    MCP pass, three and a half hours long, it costs the run nothing. It has to be another process: a thread
+    here would share the interpreter with the 16 workers of the MCP pass, which is the very thing that made
+    the latencies wrong. Measured on 80 cards the same afternoon: asked alone in one process while another
+    asked 900 MCP servers with 16 threads, they read as they did with the host quiet (ratio 0.96; two quiet
+    asks of the same card differ by more).
+    """
+    import subprocess
+    try:
+        return subprocess.Popen([sys.executable, "-m", "directory.jobs", "health-a2a"],
+                                cwd=str(Path(__file__).resolve().parent.parent))
+    except Exception as e:  # noqa: BLE001 - the pass then runs in this process, as it used to
+        log.warning("a2a health: no process of its own (%r); the pass runs here", e)
+        return None
+
+
+def _wait_for_a2a_pass(proc) -> None:
+    """The pass stores what it found when it ends: one that is stopped has stored nothing."""
+    import subprocess
+    try:
+        code = proc.wait(timeout=A2A_PASS_WAIT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        log.warning("a2a health: the pass in its own process was still going %d s after the MCP pass; stopped",
+                    A2A_PASS_WAIT)
+        return
+    if code:
+        log.warning("a2a health: the pass in its own process ended with exit code %s", code)
 
 
 def _address_answer(method: str, url: str, body: str | None) -> int | None:
@@ -1270,6 +1318,7 @@ def cmd_readiness(kinds=("mcp", "x402")) -> int:
 
 
 A2A_ENDPOINT_RETRY_PAUSE = 2.0  # seconds before each repeat of an A2A probe whose endpoint gave no answer
+A2A_ROUND = 32  # listings whose cards are asked for together before each that answered is asked alone
 
 
 def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, ids=None) -> int:
@@ -1279,6 +1328,11 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
     answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed. A listing whose
     endpoint gave no answer is probed once more after the pass, one listing at a time, before it is judged.
 
+    Latency is measured one listing at a time. The worker pool only finds out, a round of listings at a time,
+    which of them answer at all, so that the dead ones and their timeouts are done with together; every
+    listing that answered is then asked again alone, and that probe is the one judged and stored (see the
+    note above the rounds).
+
     A listing follows its own card's address: when the card no longer names the stored address and the one it
     names now answers (JSON-RPC, or a demand for credentials), the listing moves there
     (db.follow_card_address). When it cannot move, the stored address is the one asked and judged, because
@@ -1287,7 +1341,8 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
     `ids`: only these listings, whatever their quarantine state."""
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     cols = ("SELECT id, card_url, endpoint_url, owner_verified, last_seen, "
-            "x402_supported, anon_access, anon_access_checked FROM a2a_agents ")
+            "x402_supported, anon_access, anon_access_checked, health, down_since, latency_ms "
+            "FROM a2a_agents ")
     owned_cols = ("id", "endpoint_url", "owner_edited") + db.OWNED_CARD_FIELDS
     if ids is not None:
         sql = cols + "WHERE id IN (%s)" % (",".join(str(int(i)) for i in ids) or "NULL")
@@ -1362,11 +1417,18 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
             return {"state": "unreachable", "latency_ms": None, "http_status": None,
                     "detail": type(exc).__name__, "no_answer": bool(endpoint)}
 
-    def _probe(r):
+    card_answers: dict[int, bool] = {}  # listing id -> whether anything answered for its card when last asked
+
+    def _answered(res) -> bool:
+        return res.get("status") in ("ok", "degraded")
+
+    def _probe(r, res=None):
+        """`res`: an answer for the card already in hand, judged instead of asking for the card again."""
         card_refresh.pop(r["id"], None)  # a repeat after the pass starts from nothing
         address_moves.pop(r["id"], None)
         silent = False
-        res = a2a_mod.probe_a2a_health(r["card_url"], r["endpoint_url"])
+        res = res or a2a_mod.probe_a2a_health(r["card_url"], r["endpoint_url"])
+        card_answers[r["id"]] = _answered(res)
         h = res["status"]
         card = db._exact_endpoint(res.get("card_url") or r["card_url"] or "")
         card = card or r["card_url"]
@@ -1450,16 +1512,60 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
             value = r["anon_access"]  # one failed check does not undo a recent answer
         return (value, now, str(got.get("detail") or "")[:200], r["id"])
 
+    # 2026-12-22: latency is measured one listing at a time. The whole probe used to run inside the pool and
+    # the latencies seen there were stored. With 32 workers on two cores, cards that take 256 ms when asked
+    # alone were stored at 498 ms by the daily pass, and at 930 ms by a pass over 133 named listings the same
+    # afternoon; the card latency is 20 of the 100 quality points, so the same agent scored differently
+    # according to how many others were asked at the same moment.
+    #
+    # The pool now asks for the card only, to sort out what answers. A listing nothing answers for is judged
+    # on that. Every other one is asked again alone, card and JSON-RPC address, and that probe is the one
+    # judged and stored. A service asked for the first time in a while answers slower than the second time
+    # (name lookup, a sleeping instance), by a quarter to a third on the cards measured, so the listings go
+    # through in rounds of A2A_ROUND: each is asked alone within a minute of its ask in the pool, and what is
+    # stored is every listing's second answer.
+    def _first(r):
+        res = a2a_mod.probe_a2a_health(r["card_url"], r["endpoint_url"])
+        return res, (None if _answered(res) else _probe(r, res))
+
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    workers = min(32, max(4, len(rows)))
     results: dict = {}
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_probe, r): r for r in rows}
-        for fut in as_completed(futs):
+    # Those that failed their last probe go first and together: their timeouts overlap in a few rounds
+    # instead of holding up one round each (about 200 of 4,300 listings; 7 to 38 a day fail for the first time).
+    order = sorted(rows, key=lambda r: (r["down_since"] is None and r["health"] in ("ok", "degraded"), r["id"]))
+    asked_alone = 0
+    rounds_started = time.monotonic()
+    for start in range(0, len(order), A2A_ROUND):
+        chunk = order[start:start + A2A_ROUND]
+        answered = []
+        with ThreadPoolExecutor(max_workers=min(32, max(4, len(chunk)))) as ex:
+            futs = {ex.submit(_first, r): r for r in chunk}
+            for fut in as_completed(futs):
+                r = futs[fut]
+                try:
+                    res, judged = fut.result()
+                except Exception:
+                    log.exception("a2a health probe failed")
+                    continue
+                if judged is None:
+                    answered.append((r, res))
+                else:
+                    results[r["id"]] = judged
+        for r, res in sorted(answered, key=lambda pair: pair[0]["id"]):
+            asked_alone += 1
             try:
-                results[futs[fut]["id"]] = fut.result()
+                judged = _probe(r)
+                if not card_answers.get(r["id"]):
+                    # It answered in the pool a moment ago and not now. One answer out of two is an answer:
+                    # judged on the card read then, with the latency of the last probe that was made alone.
+                    judged = _probe(r, dict(res, latency_ms=r["latency_ms"]))
+                results[r["id"]] = judged
             except Exception:
                 log.exception("a2a health probe failed")
+        done = start + len(chunk)
+        if done == len(order) or (done // A2A_ROUND) % 16 == 0:
+            log.info("a2a health progress: checked=%d/%d asked alone=%d (%.0f s)",
+                     done, len(order), asked_alone, time.monotonic() - rounds_started)
     # 2026-12-16: a listing whose endpoint gave no answer is probed once more here, after the pass and one
     # at a time. The repeat used to come two seconds later, inside the pass: 12 of one platform's 100
     # listings answered 5xx to both asks, and each of them answered when asked alone a few minutes later.
@@ -3278,7 +3384,7 @@ def main(argv=None) -> int:
     if args.cmd == "health":
         if args.ids is not None:
             return cmd_health(ids=[int(i) for i in args.ids.split(",") if i.strip()])
-        return cmd_health()
+        return cmd_health(a2a_beside_mcp=True)
     if args.cmd == "address-check":
         return cmd_address_check()
     if args.cmd == "health-quarantined":

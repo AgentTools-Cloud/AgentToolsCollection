@@ -164,7 +164,60 @@ class AddressCheck(_TempDB):
             self.assertEqual(jobs.main(["health", "--ids", "%d,%d" % tuple(ids)]), 0)
             run.assert_called_once_with(ids=ids)
             self.assertEqual(jobs.main(["health"]), 0)
-            self.assertEqual(run.call_args_list[-1].kwargs, {})
+            self.assertEqual(run.call_args_list[-1].kwargs, {"a2a_beside_mcp": True})   # the daily run
+
+    def test_the_daily_run_keeps_the_a2a_pass_in_a_process_of_its_own_next_to_the_mcp_pass(self):
+        # 2026-12-22: the A2A pass asks every listing that answers once more alone (latency is no longer taken
+        # inside the worker pool) and takes about an hour instead of seven minutes. Next to the MCP pass it adds
+        # nothing to the daily run; it is another process because a thread would share the interpreter with the
+        # MCP pass's workers, which is what made the latencies wrong.
+        import subprocess
+        self.add("known", A)
+        order = []
+
+        class Pass:
+            def __init__(self, hangs=False):
+                self.hangs = hangs
+
+            def wait(self, timeout=None):
+                if self.hangs and timeout is not None:
+                    raise subprocess.TimeoutExpired("health-a2a", timeout)
+                order.append("a2a process over")
+                return 0
+
+            def kill(self):
+                order.append("a2a process stopped")
+
+        def start(argv, **_kw):
+            order.append("a2a process started: " + " ".join(argv[1:]))
+            return Pass(hangs=hanging)
+
+        probe = {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True}
+        with patch.object(jobs.crawlers, "probe_health", return_value=probe), \
+                patch.object(jobs, "cmd_ownership_recheck"), patch.object(jobs, "cmd_rescore"), \
+                patch.object(jobs, "cmd_address_check"), patch.object(jobs, "cmd_readiness"), \
+                patch.object(jobs, "cmd_stats_snapshot"), patch.object(jobs, "cmd_history_rollup"), \
+                patch.object(jobs, "cmd_health_a2a", side_effect=lambda: order.append("a2a pass here")), \
+                patch.object(jobs, "cmd_health_mcp", side_effect=lambda: order.append("mcp pass")), \
+                patch("subprocess.Popen", side_effect=start) as popen:
+            hanging = False
+            self.assertEqual(jobs.cmd_health(a2a_beside_mcp=True), 0)
+            self.assertEqual(order, ["a2a process started: -m directory.jobs health-a2a", "mcp pass",
+                                     "a2a process over"])
+            # Not the daily run from the timer (a caller in this process, the tests): the pass runs here, first.
+            del order[:]
+            self.assertEqual(jobs.cmd_health(), 0)
+            self.assertEqual(order, ["a2a pass here", "mcp pass"])
+            # A pass still going long after the MCP pass is stopped, and the daily run goes on.
+            del order[:]
+            hanging = True
+            self.assertEqual(jobs.cmd_health(a2a_beside_mcp=True), 0)
+            self.assertEqual(order[1:], ["mcp pass", "a2a process stopped", "a2a process over"])
+            # No process to be had: the pass runs here.
+            del order[:]
+            popen.side_effect = OSError("cannot fork")
+            self.assertEqual(jobs.cmd_health(a2a_beside_mcp=True), 0)
+            self.assertEqual(order, ["a2a pass here", "mcp pass"])
 
 
 if __name__ == "__main__":
