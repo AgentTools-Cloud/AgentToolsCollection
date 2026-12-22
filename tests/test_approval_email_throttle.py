@@ -77,7 +77,7 @@ class ApprovalEmailThrottleTests(unittest.TestCase):
                         "url": "https://svc.example/" + path, "name": path,
                         "contact": "op@example.com", "category": "data"}))
             with patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}), \
-                    patch.object(jobs.crawlers, "check_health", return_value="ok"):
+                    patch.object(jobs, "cmd_health"):
                 r1 = jobs._approve(ids[0], verdict={"verified_url": "https://svc.example/v1/a"})
                 r2 = jobs._approve(ids[1], verdict={"verified_url": "https://svc.example/v1/b"})
         self.assertTrue(r1 and r2)
@@ -102,7 +102,7 @@ class ApprovalEmailThrottleTests(unittest.TestCase):
                         "url": "https://svc.example/v1/a", "name": "a",
                         "contact": "op@example.com", "category": "data"}))
             with patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}), \
-                    patch.object(jobs.crawlers, "check_health", return_value="ok"):
+                    patch.object(jobs, "cmd_health"):
                 jobs._approve(ids[0], verdict={"verified_url": "https://svc.example/v1/a"})
                 jobs._approve(ids[1], verdict={"verified_url": "https://svc.example/v1/a"})
         self.assertEqual(len(sent), 2)

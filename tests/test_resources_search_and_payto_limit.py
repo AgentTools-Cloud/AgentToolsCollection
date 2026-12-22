@@ -622,7 +622,7 @@ class PayToLimit(_TempDB):
                 patch.object(routes.directory_crawlers, "url_retired", lambda _u: False), \
                 patch.object(jobs.crawlers, "verify_x402", lambda *_a, **_k: verdict), \
                 patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}), \
-                patch.object(jobs.crawlers, "check_health", return_value="ok"), \
+                patch.object(jobs, "cmd_health"), \
                 patch.object(jobs.mailer, "send_approval_email", return_value=True), \
                 patch.object(jobs.mailer, "send_admin_notification", return_value=True), \
                 patch.object(routes.limits, "client_ip_from_request", lambda _r: ip):

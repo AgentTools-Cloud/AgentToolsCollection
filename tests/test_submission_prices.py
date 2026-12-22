@@ -96,7 +96,7 @@ class SubmissionPriceTests(unittest.TestCase):
                 "writer",
                 side_effect=lambda *_args, **_kwargs: real_writer(db_path),
             ),
-            patch.object(jobs.crawlers, "check_health", return_value="ok"),
+            patch.object(jobs, "cmd_health"),
             patch.object(jobs.mailer, "send_approval_email"),
         ):
             verdict = ({
@@ -193,7 +193,7 @@ class SubmissionPriceTests(unittest.TestCase):
                     db_path, immediate=kwargs.get("immediate", False)
                 ),
             ),
-            patch.object(jobs.crawlers, "check_health", return_value="ok"),
+            patch.object(jobs, "cmd_health"),
             patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}),
             patch.object(jobs.mailer, "send_approval_email"),
         ):

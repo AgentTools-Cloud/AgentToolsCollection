@@ -1415,7 +1415,7 @@ class X402SubmissionTests(GateTestCase):
                    "payment": {"max_amount_usdc": 0.01, "pay_to": "0xabc"}}
         with (patch.object(jobs.crawlers, "verify_x402", return_value=verdict),
               patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}),
-              patch.object(jobs.crawlers, "check_health", return_value="ok"),
+              patch.object(jobs, "cmd_health"),
               patch.object(jobs.mailer, "send_admin_notification"),
               patch.object(jobs.mailer, "send_approval_email") as approval):
             first = jobs.review_submission(sub_id, "auto-review (test)")

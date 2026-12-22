@@ -808,11 +808,40 @@ def _health_snapshot_matches(snapshot, current):
     return old_info.get('owner_declaration_revision') == fresh_info.get('owner_declaration_revision')
 
 
+def _score_x402_listings(ids) -> None:
+    """Readiness, then the quality score that reads it, of these x402 listings from what is stored
+    now. No network. The daily run does both for the whole directory (cmd_readiness, cmd_rescore)."""
+    ids = sorted({int(i) for i in ids})
+    now = int(time.time())
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        only = "id IN (%s)" % ",".join("?" * len(chunk))
+        ready = []
+        with closing(db.connect(read_only=True)) as c:
+            for row in c.execute(f"SELECT * FROM services WHERE {only}", chunk).fetchall():
+                try:
+                    report = listing_readiness.for_x402_row(c, dict(row), now)
+                except Exception:
+                    log.exception("x402 readiness failed for id=%s", row["id"])
+                    continue
+                ready.append((report["score"], report["grade"], now, row["id"]))
+
+        def op(chunk=chunk, only=only, ready=ready):
+            with db.writer() as c:
+                c.executemany("UPDATE services SET readiness_score=?, readiness_grade=?, "
+                              "readiness_checked=? WHERE id=?", ready)
+                rows = c.execute(f"SELECT * FROM services WHERE {only}", chunk).fetchall()
+                c.executemany("UPDATE services SET quality_score=? WHERE id=?",
+                              [(db._score_x402(dict(row)), row["id"]) for row in rows])
+        db.with_retry(op)
+
+
 def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=None) -> int:
-    """Probe the x402 listings. `ids`: just these listings, now, quarantined or not (after a change
-    to the probe, or when a status is reported wrong). Like the pass over new listings it leaves the
-    A2A and MCP passes and the daily rollups to the daily run; unlike it, it does not re-check the
-    ownership claims either."""
+    """Probe the x402 listings. `ids`: just these listings, now, quarantined or not (a listing just
+    approved, after a change to the probe, or when a status is reported wrong). Like the pass over
+    new listings it leaves the A2A and MCP passes and the daily rollups to the daily run; unlike it,
+    it does not re-check the ownership claims either, and it scores those listings alone: their
+    readiness from what the probe just recorded, then the quality score that reads it."""
     n_ok = n_down = n_degraded = 0
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     if ids is not None:
@@ -964,19 +993,20 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
     except Exception as e:  # noqa: BLE001 - the health job goes on without it
         log.warning("listing address check failed: %r", e)
 
-    # keep the time series bounded (90d window is plenty for uptime stats)
-    cutoff = int(time.time()) - 90 * 86400
-    def _prune():
-        with db.writer() as c:
-            c.execute("DELETE FROM health_history WHERE checked_at < ?", (cutoff,))
-    db.with_retry(_prune)
-
     if ids is None:
+        # keep the time series bounded (90d window is plenty for uptime stats)
+        cutoff = int(time.time()) - 90 * 86400
+        def _prune():
+            with db.writer() as c:
+                c.execute("DELETE FROM health_history WHERE checked_at < ?", (cutoff,))
+        db.with_retry(_prune)
         # Each run of it counts a claim whose proof is missing one step closer to being revoked
         # (ownership.MAX_FAILS). That count belongs to the scheduled passes, not to a look at a
         # few named listings.
         cmd_ownership_recheck()
-    cmd_rescore()
+        cmd_rescore()
+    else:
+        _score_x402_listings([r["id"] for r in rows])
 
     _maintain_down_since("services")
     log.info("health: ok=%d degraded=%d down=%d", n_ok, n_degraded, n_down)
@@ -1051,12 +1081,13 @@ def cmd_address_check(ids=None, quarantined_only: bool = False) -> int:
     wanted = None if ids is None else {int(i) for i in ids}
     cutoff = int(time.time()) - QUARANTINE_DAYS * 86400
     work = []
+    sql = "SELECT * FROM services"
+    if wanted is not None:
+        sql += " WHERE id IN (%s)" % ",".join(str(i) for i in sorted(wanted))
     with closing(db.connect(read_only=True)) as c:
-        for r in c.execute("SELECT * FROM services"):
-            if wanted is not None:
-                if r["id"] not in wanted:
-                    continue
-            elif (r["down_since"] is not None and r["down_since"] <= cutoff) != quarantined_only:
+        for r in c.execute(sql):
+            if wanted is None and (
+                    r["down_since"] is not None and r["down_since"] <= cutoff) != quarantined_only:
                 continue
             try:
                 request = cards.unconfirmed_address_request(db.row_to_dict(r))
@@ -2787,6 +2818,20 @@ def _approve(sub_id: int, note: str | None = None,
                     ((note + "; ") if note else "") + "intake review #%d" % held.candidate_id))
                 return {"held": held.candidate_id}
             db.mark_submission(wc, sub_id, "approved", note=note)
+            # What this approval itself saw goes on the row at that address: the verification got
+            # a valid 402 there, and the descriptor was read for the resource list above. Both
+            # waited for the next daily passes, and until then the page of a listing that had just
+            # passed verification said "we have not seen a 402 challenge" and "no descriptor on
+            # record" (2026-12-22).
+            seen = {}
+            if (verdict or {}).get("verified_url"):
+                seen["x402_ok"] = 1
+            if res_info.get("descriptor_observed"):
+                seen["descriptor_checked_at"] = int(time.time())
+            if seen and _sid:
+                wc.execute("UPDATE services SET %s WHERE id=? AND url=?"
+                           % ",".join(f"{field}=?" for field in seen),
+                           [*seen.values(), int(_sid), service["url"]])
             # upsert_service folds a submission into the row already holding
             # this endpoint without renaming it, so the "-subNNN" slug built
             # above may not exist. Link and probe the row that actually holds
@@ -2817,22 +2862,15 @@ def _approve(sub_id: int, note: str | None = None,
             log.warning("approve #%d: storing declared interface failed: %r", sub_id, e)
     log.info("approved submission #%d -> service slug=%s (%s)",
              sub_id, service["slug"], "new" if created else "updated")
-    # Probe once now so the new service is not stuck at health=unknown
-    # until the next 6h health timer fires.
+    # Probe now, the way the daily pass does, and score the listing on what that saw. Only the
+    # verdict of a probe used to be kept, with no status code, latency or history row, so a new
+    # listing was graded on having answered nothing: F, and "higher than 0% of peers", until the
+    # next daily pass (five listings on 2026-12-22, each mailed a link to that page).
     try:
-        h = crawlers.check_health(service["url"], service.get("well_known_url"))
-        def _probe():
-            now = int(time.time())
-            with db.writer() as wc:
-                # A failing probe starts the DOWN_AFTER_DAYS clock: degraded first, down later.
-                wc.execute(
-                    "UPDATE services SET health=?, health_checked=?, "
-                    "down_since=CASE WHEN ?='down' THEN COALESCE(down_since, ?) ELSE NULL END "
-                    "WHERE slug=?",
-                    ("degraded" if h == "down" else h, now, h, now, service["slug"]),
-                )
-        db.with_retry(_probe)
-        log.info("  health probe: %s", h)
+        with closing(db.connect(read_only=True)) as c:
+            listed = c.execute("SELECT id FROM services WHERE slug=?", (service["slug"],)).fetchone()
+        if listed is not None:
+            cmd_health(ids=[int(listed[0])])
     except Exception as e:
         log.warning("approve health probe failed: %r", e)
     # Notify the submitter that their service is now listed.

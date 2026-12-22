@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 import httpx
@@ -105,6 +106,60 @@ class HealthJob(_TempDB):
         row = self.run_health(ok)   # this time the challenge stated nothing
         self.assertEqual((row["x402_version"], row["challenge_description"]),
                          (2, "Read one page as Markdown"))
+
+
+class Approval(_TempDB):
+    """A listing starts with what its approval saw. 2026-12-22: only the verdict of the probe made
+    at approval was kept, so the page of a listing that had just passed verification said "we have
+    not seen a 402 challenge" and "no descriptor on record" and graded it F until the daily passes."""
+
+    def approve(self, probe, descriptor=True):
+        with db.writer() as c:
+            sub_id = db.create_submission(c, {"url": URL, "name": "Reader",
+                                              "contact": "op@pay.example.test"})
+        found = {"well_known_url": "https://pay.example.test/.well-known/x402",
+                 "descriptor_observed": descriptor, "resource_count": 1,
+                 "resource_samples": [{"url": URL, "kind": "x402-resource", "method": "GET"}]}
+        payment = {"scheme": "exact", "network": "eip155:8453", "asset": ACCEPT["asset"],
+                   "amount_raw": "2000", "max_amount_usdc": 0.002, "currency": "USDC",
+                   "pay_to": ACCEPT["payTo"]}
+        with patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value=found), \
+                patch.object(jobs.crawlers, "probe_health", return_value=probe), \
+                patch.object(jobs, "_address_answer", return_value=None), \
+                patch.object(jobs.mailer, "send_approval_email", return_value=True):
+            listed = jobs._approve(sub_id, verdict={"status": "verified", "verified_url": URL,
+                                                    "payment": payment})
+        self.assertTrue(listed["created"])
+        row = self.q("SELECT * FROM services")[0]
+        with closing(db.connect(read_only=True)) as c:
+            return row, L.for_x402_row(c, dict(row))
+
+    def test_a_new_listing_is_graded_on_the_probe_made_at_its_approval(self):
+        row, report = self.approve({"status": "ok", "latency_ms": 120, "http_status": 402,
+                                    "x402": True, "x402_version": 2,
+                                    "description": "Read one page as Markdown"})
+        self.assertEqual((row["health"], row["http_status"], row["x402_ok"], row["x402_version"],
+                          row["latency_ms"]), ("ok", 402, 1, 2, 120))
+        self.assertEqual(self.q("SELECT status, http_status, x402 FROM health_history"),
+                         [{"status": "ok", "http_status": 402, "x402": 1}])
+        k = by_key(report)
+        self.assertEqual((k["live"]["state"], k["protocol_version"]["points"],
+                          k["uptime"]["points"]), ("live", 10, 15))
+        # the descriptor read for the resource list is on record; nobody has claimed the listing
+        self.assertEqual(k["identity"]["points"], 5)
+        self.assertEqual((row["readiness_score"], row["readiness_grade"]),
+                         (report["score"], report["grade"]))
+        self.assertIn(row["readiness_grade"], ("A", "B"))
+        # the quality score reads that readiness: it is stored after it, not a day later
+        self.assertEqual(row["quality_score"], db._score_x402(row))
+        self.assertGreater(db._x402_ready(row), 0.8)
+
+    def test_a_probe_that_gets_no_402_leaves_what_the_verification_saw(self):
+        row, report = self.approve({"status": "ok", "latency_ms": 80, "http_status": 200,
+                                    "x402": False}, descriptor=False)
+        self.assertEqual((row["x402_ok"], row["descriptor_checked_at"]), (1, None))
+        k = by_key(report)
+        self.assertEqual((k["live"]["state"], k["identity"]["points"]), ("seen_before", 0))
 
 
 class Readiness(unittest.TestCase):

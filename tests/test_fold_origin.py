@@ -87,7 +87,7 @@ class FoldOnApprove(_TempDB):
             sid = db.create_submission(c, {"url": origin + path, "name": path,
                                             "contact": "op@seller.example"})
         with patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}), \
-                patch.object(jobs.crawlers, "check_health", return_value="ok"), \
+                patch.object(jobs, "cmd_health"), \
                 patch.object(jobs.mailer, "send_approval_email", return_value=True), \
                 patch.object(jobs, "_claim_approval_email", return_value=False):
             return jobs._approve(sid, verdict={"verified_url": origin + path,
@@ -147,7 +147,7 @@ class FoldOnApprove(_TempDB):
                                             "description": "Checks CSV files",
                                             "contact": "op@seller.example"})
         with patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}), \
-                patch.object(jobs.crawlers, "check_health", return_value="ok"), \
+                patch.object(jobs, "cmd_health"), \
                 patch.object(jobs.mailer, "send_approval_email", return_value=True) as mail, \
                 patch.object(jobs, "_claim_approval_email", return_value=True):
             jobs._approve(sid, verdict={"verified_url": ORIGIN + "/v1/pdf", "payment": payment()})

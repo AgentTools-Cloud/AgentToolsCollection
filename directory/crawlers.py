@@ -1191,11 +1191,6 @@ def probe_health(url, well_known=None, inspect_payment=True,
         return {"status": "down", "latency_ms": None, "http_status": None, "x402": False}
 
 
-def check_health(url, well_known=None, inspect_payment=True):
-    """Backward-compatible string verdict; see probe_health for full signal."""
-    return probe_health(url, well_known, inspect_payment=inspect_payment)["status"]
-
-
 # ---------------------------------------------------------------------------
 # Signal C: real on-chain demand. For each USDC payTo address we count incoming
 # USDC transfers + unique payers over a 30d window. Base, Optimism and Gnosis
