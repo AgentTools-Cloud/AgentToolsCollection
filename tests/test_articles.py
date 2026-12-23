@@ -882,6 +882,13 @@ class ArticleRenderingTests(unittest.TestCase):
         self.assertIn('rel="noopener noreferrer sponsored"', private_html(rendered, sponsored=True))
         self.assertEqual(outbound_link_count(rendered, "https://agent-tools.cloud"), 1)
 
+    def test_partner_links_are_marked_sponsored_in_any_article(self):
+        rendered = render_markdown("[tester](https://mcp-hunter.com/tools/mcp-connection-test) "
+                                   "[other](https://mcp-hunter.com.example.test/x) [safe](https://example.test)")["html"]
+        self.assertIn('href="https://mcp-hunter.com/tools/mcp-connection-test" rel="noopener noreferrer sponsored"', rendered)
+        self.assertEqual(rendered.count("sponsored"), 1)
+        self.assertEqual(private_html(rendered), rendered)
+
     def test_raw_html_and_dangerous_links_cannot_execute(self):
         rendered = render_markdown('<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n'
                                    '[bad](javascript:alert(1))\n\n[safe](https://example.test)')

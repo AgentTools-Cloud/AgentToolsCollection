@@ -13,6 +13,9 @@ from PIL import Image, UnidentifiedImageError
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MEDIA_PATH = re.compile(r"/articles/media/([0-9a-f]{32})\Z")
+# Links placed in exchange for advertising say so (rel="sponsored"), in any article.
+PARTNER_LINK = re.compile(
+    r'(<a href="https://(?:www\.)?mcp-hunter\.com(?:[/?#][^"]*)?"(?: title="[^"]*")? rel="noopener noreferrer)"')
 ALLOWED_TAGS = {
     "p", "br", "hr", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
     "a", "strong", "em", "blockquote", "pre", "code", "table", "thead", "tbody",
@@ -31,9 +34,10 @@ def _clean(html: str, private: bool = False, media_prefix: str = "/admin", spons
             return value if re.fullmatch(r"language-[a-zA-Z0-9_+-]{1,40}", value) else None
         return value
 
-    return nh3.clean(html, tags=ALLOWED_TAGS, attributes=ALLOWED_ATTRIBUTES,
-                     attribute_filter=attributes, url_schemes={"https", "http", "mailto"},
-                     link_rel="noopener noreferrer sponsored" if sponsored else "noopener noreferrer")
+    cleaned = nh3.clean(html, tags=ALLOWED_TAGS, attributes=ALLOWED_ATTRIBUTES,
+                        attribute_filter=attributes, url_schemes={"https", "http", "mailto"},
+                        link_rel="noopener noreferrer sponsored" if sponsored else "noopener noreferrer")
+    return PARTNER_LINK.sub(r'\1 sponsored"', cleaned)
 
 
 def render_markdown(markdown: str, *, sponsored: bool = False) -> dict:
