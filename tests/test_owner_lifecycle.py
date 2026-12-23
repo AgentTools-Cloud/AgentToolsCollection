@@ -455,6 +455,15 @@ class ScopedOwnershipTests(OwnershipFixture):
 
         return Connection, connections
 
+    def assert_all_closed(self, opened):
+        # A request still running when the session ends (the GET listener) closes its connection in its own
+        # thread, which can be after the probe has returned.
+        for _ in range(500):
+            if all(item.closed for item in opened):
+                break
+            threading.Event().wait(0.01)  # time.sleep is patched by the fixture
+        self.assertTrue(opened and all(item.closed for item in opened))
+
     def test_mcp_sse_notification_and_multiline_result_verify_and_close(self):
         calls = []
         connection, opened = self.mcp_sse_connection(self.token, calls)
@@ -462,19 +471,19 @@ class ScopedOwnershipTests(OwnershipFixture):
             ok, detail = ownership.probe_url('mcp_resource', 'https://platform.example/team/one/mcp', self.token)
         self.assertTrue(ok, detail)
         self.assertEqual(calls, ['initialize', 'notifications/initialized', 'resources/read'])
-        self.assertTrue(opened and all(item.closed for item in opened))
+        self.assert_all_closed(opened)
 
     def test_mcp_sse_wrong_response_id_is_rejected(self):
         connection, opened = self.mcp_sse_connection(self.token, [], wrong_id=True)
         with patch.object(ownership, '_public_addresses', return_value=['93.184.216.34']), patch.object(ownership, '_PinnedHTTPSConnection', connection), patch.object(ownership, '_READ_TIMEOUT', 0.2):
             self.assertFalse(ownership.probe_url('mcp_resource', 'https://platform.example/team/one/mcp', self.token)[0])
-        self.assertTrue(opened and all(item.closed for item in opened))
+        self.assert_all_closed(opened)
 
     def test_mcp_sse_notification_bytes_count_toward_response_limit(self):
         connection, opened = self.mcp_sse_connection(self.token, [], oversized=True)
         with patch.object(ownership, '_public_addresses', return_value=['93.184.216.34']), patch.object(ownership, '_PinnedHTTPSConnection', connection):
             self.assertFalse(ownership.probe_url('mcp_resource', 'https://platform.example/team/one/mcp', self.token)[0])
-        self.assertTrue(opened and all(item.closed for item in opened))
+        self.assert_all_closed(opened)
 
     GATEWAY_URL = "https://server.smithery.ai/acme/tool/mcp"
     GATEWAY_KEY = "fixture-gateway-key-0001"
