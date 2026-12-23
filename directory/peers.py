@@ -734,10 +734,10 @@ def fetch_x402lint(pause: float = 2.2, max_pages: int = 400) -> list[dict]:
 
 
 _brickblue_cache: tuple[float, list[dict]] | None = None
-# brick.blue builds each feed page on request: on 12-23 a page took 40 s to 2 min to start and a busy spell
-# answered 50x, so it gets more than the shared read timeout and a longer wait before the next try.
+# brick.blue builds each feed page on request: on 12-23 a page took 40 s to 2 min to start, and busy spells answered
+# 503 (Retry-After 2) for longer than a minute, so it gets more than the shared read timeout and longer waits.
 BRICKBLUE_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=10.0, pool=10.0)
-BRICKBLUE_RETRY_WAITS = (15, 60)
+BRICKBLUE_RETRY_WAITS = (15, 60, 180)
 
 
 def _brickblue_records(pause: float = 1.0) -> list[dict]:
@@ -750,7 +750,7 @@ def _brickblue_records(pause: float = 1.0) -> list[dict]:
     with httpx.Client(timeout=BRICKBLUE_TIMEOUT, follow_redirects=True,
                       headers={"User-Agent": UA, "Accept": "application/x-ndjson"}) as c:
         for _ in range(BRICKBLUE_MAX_PAGES):
-            for attempt in range(3):
+            for attempt in range(len(BRICKBLUE_RETRY_WAITS) + 1):
                 try:
                     with c.stream("GET", url) as r:
                         if r.status_code == 429 or r.status_code >= 500:
@@ -760,7 +760,7 @@ def _brickblue_records(pause: float = 1.0) -> list[dict]:
                     break
                 except (httpx.TransportError, httpx.HTTPStatusError) as e:
                     status = getattr(getattr(e, "response", None), "status_code", 0)
-                    if attempt == 2 or (status and status < 500 and status != 429):
+                    if attempt == len(BRICKBLUE_RETRY_WAITS) or (status and status < 500 and status != 429):
                         raise
                     time.sleep(BRICKBLUE_RETRY_WAITS[attempt])
             out.extend(page)

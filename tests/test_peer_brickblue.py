@@ -124,6 +124,23 @@ class BrickBlueFetchTests(unittest.TestCase):
         self.assertEqual([r["endpoint_url"] for r in rows], ["https://new-demo.io/mcp"])
         self.assertEqual(peers._PENDING.pop("brick-blue"), ("brick-blue-mcp", None))
 
+    def test_busy_spell_over_a_minute_is_waited_out(self):
+        answers, waits = [503, 503, 503, 200], []
+
+        def handler(request):
+            status = answers.pop(0)
+            if status != 200:
+                return httpx.Response(status, headers={"retry-after": "2"}, content=b"{}")
+            return httpx.Response(200, content=_page([_mcp("a1", "https://a-demo.io/mcp")]).encode())
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(peers.httpx, "Client", return_value=client), \
+                patch.object(peers.time, "sleep", side_effect=waits.append), \
+                patch.object(peers, "_brickblue_cache", None):
+            recs = peers._brickblue_records()
+        self.assertEqual([r["id"] for r in recs], ["a1"])
+        self.assertGreater(sum(waits), 75)
+
     def test_records_are_slimmed_to_pointers(self):
         rec = dict(_mcp("a1", "https://a-demo.io/mcp"), skills=["x"] * 50, description="long")
         recs, _ = peers.brickblue_page(_page([rec]))
