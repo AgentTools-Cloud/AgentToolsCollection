@@ -108,5 +108,13 @@ class SearchByAddressTests(TemporaryDatabaseTestCase):
                         self.assertEqual([item["slug"] for item in body[key]], ["mine"])
                         self.assertEqual(body["total_matched"], 1)
                         self.assertFalse([field for field in body[key][0] if field.startswith("_")])
-            self.assertIn("/mcp/servers/mine", client.get("/mcp", params={"q": "maker.com"}).text)
+            # Two servers of one name: the box that tells them apart is for a name, not above the address typed.
+            self.listing("mcp", "namesake", "https://elsewhere.example/mcp")
+            self.assertIn("Exact name matches", client.get("/mcp", params={"q": "Weather tools"}).text)
+            page = client.get("/mcp", params={"q": "maker.com"}).text
+            self.assertIn("/mcp/servers/mine", page)
+            self.assertNotIn("Exact name matches", page)
+            for n, url in enumerate(("https://twin.org/mcp", "https://elsewhere.example/twin")):
+                self.listing("mcp", "twin-%d" % n, url, name="twin.org")
+            self.assertIn("Exact name matches", client.get("/mcp", params={"q": "twin.org"}).text)
             self.assertIn("No matching MCP servers", client.get("/mcp", params={"q": "https://unlisted.com/mcp"}).text)

@@ -289,8 +289,11 @@ def _directory_page(request, kind, page, **filters):
             visible = [_code_view(row) for row in visible]
         else:
             visible = db.attach_ratings(kind, visible)
+            # The box above the results tells listings of one name apart. An address typed as the query says which one
+            # is meant; it then only counts as a name itself (several listings are called 2s.io).
+            at_address = any(item.get("search_priority") == db.AT_ADDRESS for item in visible)
             context["exact_name_groups"] = directory_resources.exact_name_groups(
-                conn, filters.get("q"), (item.get("name") for item in visible))
+                conn, filters.get("q"), () if at_address else (item.get("name") for item in visible))
             if not fragment:
                 context["leaders"] = db.top_rated(conn, kind, 20)
     if not fragment and page == 1 and not query.get("ref"):
