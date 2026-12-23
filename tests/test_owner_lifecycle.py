@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import replace
 import asyncio
+import gzip
 import io
 import json
 import sqlite3
@@ -2082,6 +2083,18 @@ class OwnerMergeTests(OwnershipFixture):
             self.assertEqual(page.status_code, 410, page.text)
             self.assertIn('href="/services/owned-lifecycle"', page.text)
             self.assertIn('href="/listings/x402/old-owned/manage"', page.text)
+
+    def test_compressed_reply_to_the_live_check_is_decoded_once(self):
+        body = {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+        def handler(request):
+            return httpx.Response(200, headers={"content-encoding": "gzip"},
+                                  stream=httpx.ByteStream(gzip.compress(json.dumps(body).encode())))
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            response = lifecycle._protocol_response(client, "https://owned.example/mcp",
+                                                    time.monotonic() + 5, {"id": 1})
+        self.assertEqual(response.json(), body)
 
     def test_manage_page_lists_only_owned_merge_targets(self):
         app = FastAPI()

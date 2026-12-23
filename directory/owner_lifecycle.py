@@ -438,8 +438,11 @@ def _protocol_response(client, target, deadline, payload=None):
             content.extend(chunk)
             if len(content) > 512 * 1024 or time.monotonic() >= deadline:
                 raise LifecycleBlocked("service_unverified")
+        # iter_bytes() already decoded the body; keeping these headers would decode it twice.
+        headers = [(k, v) for k, v in response.headers.multi_items()
+                   if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
         return httpx.Response(response.status_code, content=bytes(content),
-                              headers=response.headers, request=response.request)
+                              headers=headers, request=response.request)
 
 
 def observe_restore(kind, row):
