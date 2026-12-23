@@ -734,6 +734,10 @@ def fetch_x402lint(pause: float = 2.2, max_pages: int = 400) -> list[dict]:
 
 
 _brickblue_cache: tuple[float, list[dict]] | None = None
+# brick.blue builds each feed page on request: on 12-23 a page took 40 s to 2 min to start and a busy spell
+# answered 50x, so it gets more than the shared read timeout and a longer wait before the next try.
+BRICKBLUE_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=10.0, pool=10.0)
+BRICKBLUE_RETRY_WAITS = (15, 60)
 
 
 def _brickblue_records(pause: float = 1.0) -> list[dict]:
@@ -743,7 +747,7 @@ def _brickblue_records(pause: float = 1.0) -> list[dict]:
         return _brickblue_cache[1]
     out: list[dict] = []
     url: str | None = BRICKBLUE_FEED
-    with httpx.Client(timeout=TIMEOUT, follow_redirects=True,
+    with httpx.Client(timeout=BRICKBLUE_TIMEOUT, follow_redirects=True,
                       headers={"User-Agent": UA, "Accept": "application/x-ndjson"}) as c:
         for _ in range(BRICKBLUE_MAX_PAGES):
             for attempt in range(3):
@@ -758,7 +762,7 @@ def _brickblue_records(pause: float = 1.0) -> list[dict]:
                     status = getattr(getattr(e, "response", None), "status_code", 0)
                     if attempt == 2 or (status and status < 500 and status != 429):
                         raise
-                    time.sleep(2 ** attempt * 2)
+                    time.sleep(BRICKBLUE_RETRY_WAITS[attempt])
             out.extend(page)
             url = nxt
             if not url:

@@ -79,6 +79,31 @@ class CapkeyTests(unittest.TestCase):
         self.assertEqual({row["source_id"] for row in rows}, {"1", "2", "3"})
         self.assertTrue(all(row.get("_partial_metadata") for row in rows))
 
+    def test_body_that_stops_after_200_is_asked_again(self):
+        asked = []
+
+        class Stalls(capkey.httpx.SyncByteStream):
+            def __iter__(self):
+                yield b'{"total":1,'
+                raise capkey.httpx.ReadTimeout("The read operation timed out")
+
+        def handler(request):
+            asked.append(int(request.url.params["page"]))
+            if len(asked) == 1:
+                return capkey.httpx.Response(200, stream=Stalls())
+            return capkey.httpx.Response(200, json={
+                "total": 1, "page": 1, "pageSize": 2, "totalPages": 1,
+                "items": [{"id": 1, "kind": "MCP", "badge": "live", "isTemplate": False,
+                           "name": "Fixture", "url": "https://api.example/1/mcp"}],
+            })
+
+        client = capkey.httpx.Client(transport=capkey.httpx.MockTransport(handler))
+        with patch.object(capkey.httpx, "Client", return_value=client), \
+                patch.object(capkey, "PAGE_LIMIT", 2), patch.object(capkey.time, "sleep"):
+            rows = capkey.fetch_capkey_mcp()
+        self.assertEqual(asked, [1, 1])
+        self.assertEqual([row["source_id"] for row in rows], ["1"])
+
     def test_partial_capkey_metadata_preserves_existing_fields(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = str(Path(temporary) / "test.db")

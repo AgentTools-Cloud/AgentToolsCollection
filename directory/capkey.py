@@ -114,8 +114,10 @@ def _request_page(client, page: int, deadline: float, sort: str = "score") -> di
             if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
                 raise RuntimeError("Capkey search response has no items list")
             return payload
-        except httpx.HTTPError:
-            status = response.status_code if response is not None else 0
+        except httpx.HTTPError as exc:
+            # Only a status the server answered with is a refusal. A 200 whose body stops arriving is a
+            # transport failure, retried like a failed connect.
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
             if attempt == 2 or (status and status != 429 and status < 500):
                 raise
             delay = float(2 ** attempt)
