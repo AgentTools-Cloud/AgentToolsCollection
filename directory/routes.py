@@ -87,6 +87,11 @@ SEARCH_SORT_DOC = (
     "break ties; falls back to default without q), quality, newest, or name."
 )
 
+SEARCH_Q_DOC = (
+    "Free-text query, or a web address or host name: the listings at that address, "
+    "or on that host and below it, come first."
+)
+
 HEALTH_DOC = (
     "Filter by liveness from our daily probe. One of: "
     "`ok` — the endpoint answered a live probe. For MCP, a successful "
@@ -1114,7 +1119,7 @@ def a2a_detail(request: Request, slug: str):
 @router.get("/api/v1/search", tags=["directory"])
 def api_search(
     request: Request,
-    q: str | None = Query(default=None, description="Free-text query."),
+    q: str | None = Query(default=None, description=SEARCH_Q_DOC),
     category: str | None = None,
     chain: str | None = Query(default=None, description='e.g. "base", "solana"'),
     region: str | None = None,
@@ -1286,7 +1291,7 @@ def api_categories():
 @router.get("/api/v1/a2a/search", tags=["a2a"])
 def api_a2a_search(
     request: Request,
-    q: str | None = Query(default=None, max_length=800),
+    q: str | None = Query(default=None, max_length=800, description=SEARCH_Q_DOC),
     health: str | None = Query(default=None, description=HEALTH_DOC),
     x402_only: bool = Query(default=False),
     sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN,
@@ -1339,7 +1344,7 @@ def api_a2a_stats():
 @router.get("/api/v1/mcp/search", tags=["mcp"])
 def api_mcp_search(
     request: Request,
-    q: str | None = Query(default=None, max_length=800),
+    q: str | None = Query(default=None, max_length=800, description=SEARCH_Q_DOC),
     chain: str | None = Query(default=None),
     health: str | None = Query(default=None, description=HEALTH_DOC),
     sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN,
@@ -1461,7 +1466,7 @@ def api_mcp_server(slug: str):
 @router.get("/api/v1/resources/search", tags=["directory"])
 def api_resources_search(
     request: Request,
-    q: str | None = Query(default=None, max_length=800),
+    q: str | None = Query(default=None, max_length=800, description=SEARCH_Q_DOC),
     protocol: str | None = Query(default=None, pattern="^(x402|mcp|a2a)$"),
     chain: str | None = Query(default=None),
     health: str | None = Query(default=None, description=HEALTH_DOC),

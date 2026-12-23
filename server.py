@@ -212,7 +212,7 @@ _LLMS_TXT = """# agent-tools.cloud
 
 ## Discovery
 
-- Search all types: GET /api/v1/resources/search?q=...
+- Search all types: GET /api/v1/resources/search?q=words|address|host
 - MCP: GET /api/v1/mcp/search?scope=remote|code|all and /api/v1/mcp/servers/{slug}
 - A2A: GET /api/v1/a2a/search, /api/v1/a2a/agents/{slug}; analyst: POST /a2a
 - x402 card: GET /api/v1/services/{slug}

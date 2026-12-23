@@ -554,6 +554,8 @@ def sort_resources(items: list[dict], sort: str, query: str | None = None) -> No
             item.get("slug") or ""))
     else:
         raise ValueError("unsupported search sort: %s" % sort)
+    # In every order the listings at the web address typed as the query come before the text matches.
+    items.sort(key=lambda item: item.get("_search_priority") != db.AT_ADDRESS)
 
 def strip_sort_metadata(items: list[dict]) -> None:
     for item in items:

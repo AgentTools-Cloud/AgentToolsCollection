@@ -14,7 +14,7 @@
   <p class="mt-2 text-slate-600">{{ intros[directory] }}</p>
 </header>
 {% if directory in ('mcp','code') %}{% include '_mcp_tabs.html' %}{% endif %}
-{% set placeholders = {'x402':'Weather, payments, data…','mcp':'GitHub, browser, Postgres…','code':'Postgres, browser, filesystem…','a2a':'Research, coding, travel…'} %}
+{% set placeholders = {'x402':'Weather, payments, or an API address…','mcp':'GitHub, browser, or a server address…','code':'Postgres, browser, or a GitHub link…','a2a':'Research, coding, or an agent address…'} %}
 <form id="directory-filters" action="{{ path }}" method="get" role="search" aria-label="Search {{ names[directory] }}" class="space-y-3 mb-4" hx-history="false"
       hx-get="{{ partial_path }}" hx-trigger="submit, change from:select, change from:input[type=radio], input changed delay:350ms from:input[name=q]" hx-target="#results" hx-sync="this:replace">
   <div class="search-shell"><input type="search" name="q" value="{{ q }}" aria-label="Search {{ names[directory] }}" placeholder="{{ placeholders[directory] }}" class="flex-1 min-w-0 bg-transparent">

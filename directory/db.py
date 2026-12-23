@@ -2386,6 +2386,115 @@ def _search_priority_sql(fts_table: str, alias: str) -> str:
             "ELSE 2 END" % (alias, fts_table, fts_table, alias, fts_table, fts_table))
 
 
+# ---- a web address typed as a query
+# The text index holds names, descriptions, tags and tools, no addresses. On 2026-12-23 none of 20 listed MCP
+# servers was found by its own address ("No matching MCP servers ... submit a server"), and 3 by their host.
+AT_ADDRESS = -1  # search_priority of a listing found by the address typed; the text matches have 0, 1 and 2
+_ADDRESS_HOST = re.compile(r"(?:[a-z0-9_-]+\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]+)\Z|\d{1,3}(?:\.\d{1,3}){3}\Z")
+_ADDRESS_COLUMNS = {"x402": ("url", "mcp_url"), "mcp": ("endpoint_url",), "a2a": ("endpoint_url", "card_url")}
+# Past these a host, or a site, is a platform: its other listings are other people's and no answer to the address typed.
+_HOST_LISTINGS, _SITE_HOSTS = 50, 5
+
+
+def _typed_address(q: str | None) -> str:
+    """The address when a query is one web address or a host name alone, else ""."""
+    text = (q or "").strip(" \t\r\n<>\"'`,")
+    if not text or any(ch.isspace() for ch in text) or "@" in re.split(r"[/?#]", text.split("//", 1)[-1])[0]:
+        return ""
+    address = _exact_endpoint(text)
+    return address if _ADDRESS_HOST.match(_url_host(address)) else ""
+
+
+def _plain_host(host: str) -> str:
+    return host[4:] if host.startswith("www.") and "." in host[4:] else host
+
+
+def listed_at(conn, kind: str, q: str | None) -> dict[int, float]:
+    """{listing id: distance} when a query is a web address: under 1 the listing at it (0 as typed, more with another
+    scheme, www. or trailing slash), 1 another one on its host, 2 one below that host, 3 one elsewhere on the site.
+    Empty for any other query, and when we list nothing there.
+
+    A full address finds the listing at it. Without one, and for a host alone, it finds what the host has: people
+    look themselves up by their domain, and the server at mcp.example.com/mcp is theirs whether they type
+    example.com, docs.example.com or /sse in place of /mcp. A code-only server is found by its repository.
+    """
+    address = _typed_address(q)
+    if not address:
+        return {}
+    host, rest = _plain_host(_url_host(address)), _plain_host(address.split("://", 1)[1])
+    whole_host = rest.partition("/")[2] == ""
+    places = [("id", column, _KIND_TABLE[kind], "%s > ''" % column) for column in _ADDRESS_COLUMNS[kind]]
+    folded = (("survivor_id", "absorbed_url", "listing_folds", "kind='%s'" % kind) if kind in _FOLD_TABLES
+              else ("survivor_id", "absorbed_url", "service_folds", "absorbed_url > ''"))
+    typed = address[:len(address) - len(rest)]  # "https://" or "https://www."
+    same = [variant.lower() for start in dict.fromkeys((typed, "https://", "https://www.", "http://", "http://www."))
+            for variant in _slash_variants(start + rest)]
+    found: dict[int, float] = {}
+
+    def look_up(lid, column, table, where):
+        for listing, url in conn.execute("SELECT %s, lower(%s) FROM %s WHERE %s AND lower(%s) IN (%s)" % (
+                lid, column, table, where, column, ",".join("?" * len(same))), same):
+            found[listing] = min(found.get(listing, 1), same.index(url) / len(same))
+
+    for place in places:
+        look_up(*place)
+    if not found:  # nobody has the address now; it may have been folded into a listing at another one
+        look_up(*folded)
+    if found and not whole_host:
+        return found
+    from .popularity import github_repo
+    if repository := github_repo(address):
+        return {row[0]: 0 for row in conn.execute("SELECT id FROM mcp_servers WHERE source='github' "
+                                                  "AND lower(source_id)=?", (repository,))} if kind == "mcp" else {}
+    from .a2a_readiness import _site
+    site, elsewhere, other_hosts = _site(host), {}, set()
+    for lid, column, table, where in (*places, folded):
+        for listing, url in conn.execute("SELECT %s, %s FROM %s WHERE %s AND %s LIKE ?" % (
+                lid, column, table, where, column), ("%" + site + "%",)):
+            there = _plain_host(_url_host(url))
+            if there == host or there.endswith("." + host):
+                found[listing] = min(found.get(listing, 2), 1 if there == host else 2)
+            elif there == site or there.endswith("." + site):
+                elsewhere[listing] = 3
+                other_hosts.add(there)
+    if found:
+        return found if whole_host or len(found) <= _HOST_LISTINGS else {}
+    return elsewhere if len(other_hosts) <= _SITE_HOSTS else {}
+
+
+def _listed_anywhere(conn, q: str | None) -> bool:
+    """Whether an address typed as a query is one we list. Its words are then not relaxed into a wider search:
+    "https", "com" and "mcp" alone match thousands of listings."""
+    return any(listed_at(conn, kind, q) for kind in _ADDRESS_COLUMNS)
+
+
+def _address_first(conn, kind: str, alias: str, q, sort: str, default_order: str, filters: list, params: list,
+                   limit: int, offset: int, by_text) -> list:
+    """One page of a search: the listings at the address typed as the query, then what its words match.
+
+    `by_text(filters, params, limit, offset)` runs the text search; for any other query it is all that runs.
+    """
+    found = listed_at(conn, kind, q)
+    if not found:
+        return by_text(filters, params, limit, offset)
+    table = _KIND_TABLE[kind]
+    ids = [row[0] for row in conn.execute(
+        "SELECT %s.id FROM %s %s WHERE %s ORDER BY %s" % (
+            alias, table, alias, " AND ".join(["%s.id IN (SELECT value FROM json_each(?))" % alias, *filters]),
+            _search_order(sort, alias, default_order)), [json.dumps(list(found)), *params])]
+    if sort == "relevance":
+        ids.sort(key=found.get)
+    page = ids[offset:offset + limit]
+    by_id = {row["id"]: dict(row) for row in conn.execute(
+        "SELECT * FROM %s WHERE id IN (SELECT value FROM json_each(?))" % table, (json.dumps(page),))}
+    rows = [dict(by_id[listing], search_priority=AT_ADDRESS, search_rank=found[listing] * 1e6 + place)
+            for place, listing in enumerate(page, offset) if listing in by_id]
+    if len(rows) < limit:
+        rows += by_text([*filters, "%s.id NOT IN (SELECT value FROM json_each(?))" % alias],
+                        [*params, json.dumps(ids)], limit - len(rows), max(0, offset - len(ids)))
+    return rows
+
+
 def _fts_literal(value: str, prefix: bool = False) -> str:
     """A literal FTS5 phrase; punctuation must never become query syntax."""
     escaped = str(value).replace('"', '""')
@@ -2462,6 +2571,8 @@ def _match_reason(row: dict, q: str | None) -> list[str]:
     snip = row.get("match_snippet")
     if snip:
         reasons.append(f"matched: {snip}")
+    elif row.get("search_priority") == AT_ADDRESS:
+        reasons.append("listed at this address")
     elif q:
         # No FTS hit (shouldn't happen when q is set & joined) — still show
         # the user-issued query for debugging.
@@ -2683,6 +2794,7 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
         fts_query = _expand_fts_query(q)
 
     service_rank = "bm25(services_fts, 10.0, 5.0, 1.0, 1.0, 2.0, 2.0)"
+    match: list[str] = []
     if fts_query is not None:
         # Use snippet() with a moderate token window — column -1 = any column.
         select_cols.append(
@@ -2692,7 +2804,7 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
             select_cols.append(_search_priority_sql("services_fts", "s") + " AS search_priority")
             select_cols.append(service_rank + " AS search_rank")
         source += " JOIN services_fts f ON f.rowid = s.id"
-        where.append("services_fts MATCH ?")
+        match.append("services_fts MATCH ?")
 
     if category:
         where.append("s.category=?"); params.append(category)
@@ -2711,8 +2823,6 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
     if declared_method:
         where.append("s.declared LIKE ?")
         params.append('%"method": "' + str(declared_method).upper() + '"%')
-    if where:
-        source += " WHERE " + " AND ".join(where)
     # Quality-aware ordering (P1-4):
     #   1. healthy AND has real 30-day traffic — the strongest "this thing
     #      actually works" signal we have. Bumped above bare health=ok so
@@ -2736,23 +2846,31 @@ def search(conn, q=None, category=None, chain=None, region=None, health=None,
         sort, "s", service_default_order,
         service_rank if fts_query is not None else None,
         "search_priority" if sort == "relevance" and fts_query is not None else None)
-    page_sql = "SELECT " + ", ".join(select_cols) + source + " ORDER BY " + order + " LIMIT ? OFFSET ?"
 
-    def fetch_page(expression):
-        bindings = []
-        if expression is not None:
-            if sort == "relevance":
-                bindings.extend(["{name name_zh} : (" + expression + ")",
-                                 "{description description_zh} : (" + expression + ")"])
-            bindings.append(expression)
-        return conn.execute(page_sql, [*bindings, *params, limit, offset]).fetchall()
+    def by_text(filters, params, limit, offset):
+        conditions = [*match, *filters]
+        matched = source + (" WHERE " + " AND ".join(conditions) if conditions else "")
+        page_sql = "SELECT " + ", ".join(select_cols) + matched + " ORDER BY " + order + " LIMIT ? OFFSET ?"
 
-    rows = fetch_page(fts_query)
-    if not rows and q and fts_query is not None:
-        relaxed = _expand_fts_query_relaxed(q)
-        if relaxed and (not offset or not conn.execute(
-                "SELECT 1" + source + " LIMIT 1", [fts_query, *params]).fetchone()):
-            rows = fetch_page(relaxed)
+        def fetch_page(expression):
+            bindings = []
+            if expression is not None:
+                if sort == "relevance":
+                    bindings.extend(["{name name_zh} : (" + expression + ")",
+                                     "{description description_zh} : (" + expression + ")"])
+                bindings.append(expression)
+            return conn.execute(page_sql, [*bindings, *params, limit, offset]).fetchall()
+
+        rows = fetch_page(fts_query)
+        if not rows and q and fts_query is not None:
+            relaxed = _expand_fts_query_relaxed(q)
+            if relaxed and (not offset or not conn.execute(
+                    "SELECT 1" + matched + " LIMIT 1", [fts_query, *params]).fetchone()) \
+                    and not _listed_anywhere(conn, q):
+                rows = fetch_page(relaxed)
+        return rows
+
+    rows = _address_first(conn, "x402", "s", q, sort, service_default_order, where, params, limit, offset, by_text)
     out: list[dict] = []
     for r in rows:
         d = row_to_dict(r)
@@ -4165,6 +4283,9 @@ def search_a2a(conn, q=None, health=None, x402_only=False,
     """Search A2A agents. Ranks healthy + x402-capable + confident first."""
     sort = effective_search_sort(q, sort)
     select_cols = ["a.*"]
+    source = " FROM a2a_agents a"
+    match: list[str] = []
+    text_params: list = []
     where: list[str] = []
     params: list = []
     fts_query = _expand_fts_query(q) if q else None
@@ -4177,14 +4298,11 @@ def search_a2a(conn, q=None, health=None, x402_only=False,
         if sort == "relevance":
             select_cols.append(_search_priority_sql("a2a_fts", "a") + " AS search_priority")
             select_cols.append(a2a_rank + " AS search_rank")
-            params.extend(["name : (" + fts_query + ")",
-                           "description : (" + fts_query + ")"])
-        sql = ["SELECT " + ", ".join(select_cols) + " FROM a2a_agents a"]
-        sql.append("JOIN a2a_fts f ON f.rowid = a.id")
-        where.append("a2a_fts MATCH ?")
-        params.append(fts_query)
-    else:
-        sql = ["SELECT " + ", ".join(select_cols) + " FROM a2a_agents a"]
+            text_params.extend(["name : (" + fts_query + ")",
+                                "description : (" + fts_query + ")"])
+        source += " JOIN a2a_fts f ON f.rowid = a.id"
+        match.append("a2a_fts MATCH ?")
+        text_params.append(fts_query)
 
     if health:
         where.append("a.health=?"); params.append(health)
@@ -4192,8 +4310,6 @@ def search_a2a(conn, q=None, health=None, x402_only=False,
         where.append("a.x402_supported=1")
     if access in ("open", "key", "x402"):
         where.append(_access_case("a", "a2a") + "=?"); params.append(access)
-    if where:
-        sql.append("WHERE " + " AND ".join(where))
     a2a_default_order = (
         "CASE a.health WHEN 'ok' THEN 0 WHEN 'degraded' THEN 1 "
         "WHEN 'unknown' THEN 2 WHEN 'down' THEN 3 ELSE 4 END ASC, "
@@ -4202,13 +4318,19 @@ def search_a2a(conn, q=None, health=None, x402_only=False,
         "a.confidence DESC, "
         "a.updated_at DESC"
     )
-    sql.append("ORDER BY " + _search_order(
+    order = _search_order(
         sort, "a", a2a_default_order,
         a2a_rank if fts_query is not None else None,
-        "search_priority" if sort == "relevance" and fts_query is not None else None))
-    sql.append("LIMIT ? OFFSET ?")
-    params.extend([limit, offset])
-    rows = conn.execute(" ".join(sql), params).fetchall()
+        "search_priority" if sort == "relevance" and fts_query is not None else None)
+
+    def by_text(filters, params, limit, offset):
+        conditions = [*match, *filters]
+        return conn.execute(
+            "SELECT " + ", ".join(select_cols) + source
+            + (" WHERE " + " AND ".join(conditions) if conditions else "")
+            + " ORDER BY " + order + " LIMIT ? OFFSET ?", [*text_params, *params, limit, offset]).fetchall()
+
+    rows = _address_first(conn, "a2a", "a", q, sort, a2a_default_order, where, params, limit, offset, by_text)
     out: list[dict] = []
     for r in rows:
         d = a2a_row_to_dict(r)
@@ -4707,6 +4829,9 @@ def search_mcp(conn, q=None, health=None, x402_only=False, kind=None,
     `scope` picks the sub-directory: remote (default), code or all."""
     sort = "default" if scope == "code" and sort == "stars" else effective_search_sort(q, sort)
     select_cols = ["m.*"]
+    source = " FROM mcp_servers m"
+    match: list[str] = []
+    text_params: list = []
     where: list[str] = []
     params: list = []
     fts_query = _expand_fts_query(q) if q else None
@@ -4717,14 +4842,11 @@ def search_mcp(conn, q=None, health=None, x402_only=False, kind=None,
         if sort == "relevance":
             select_cols.append(_search_priority_sql("mcp_fts", "m") + " AS search_priority")
             select_cols.append(mcp_rank + " AS search_rank")
-            params.extend(["name : (" + fts_query + ")",
-                           "description : (" + fts_query + ")"])
-        sql = ["SELECT " + ", ".join(select_cols) + " FROM mcp_servers m"]
-        sql.append("JOIN mcp_fts f ON f.rowid = m.id")
-        where.append("mcp_fts MATCH ?")
-        params.append(fts_query)
-    else:
-        sql = ["SELECT " + ", ".join(select_cols) + " FROM mcp_servers m"]
+            text_params.extend(["name : (" + fts_query + ")",
+                                "description : (" + fts_query + ")"])
+        source += " JOIN mcp_fts f ON f.rowid = m.id"
+        match.append("mcp_fts MATCH ?")
+        text_params.append(fts_query)
 
     if health:
         where.append("m.health=?"); params.append(health)
@@ -4737,8 +4859,6 @@ def search_mcp(conn, q=None, health=None, x402_only=False, kind=None,
     scope_sql = mcp_scope_sql(scope, "m")
     if scope_sql:
         where.append(scope_sql)
-    if where:
-        sql.append("WHERE " + " AND ".join(where))
     if scope == "code":
         # No probe, grade or endpoint to rank on: popularity, then freshness.
         mcp_default_order = (
@@ -4756,13 +4876,19 @@ def search_mcp(conn, q=None, health=None, x402_only=False, kind=None,
         "(m.github_stars IS NOT NULL) DESC, m.github_stars DESC, "
         "m.updated_at DESC"
     )
-    sql.append("ORDER BY " + _search_order(
+    order = _search_order(
         sort, "m", mcp_default_order,
         mcp_rank if fts_query is not None else None,
-        "search_priority" if sort == "relevance" and fts_query is not None else None))
-    sql.append("LIMIT ? OFFSET ?")
-    params.extend([limit, offset])
-    rows = conn.execute(" ".join(sql), params).fetchall()
+        "search_priority" if sort == "relevance" and fts_query is not None else None)
+
+    def by_text(filters, params, limit, offset):
+        conditions = [*match, *filters]
+        return conn.execute(
+            "SELECT " + ", ".join(select_cols) + source
+            + (" WHERE " + " AND ".join(conditions) if conditions else "")
+            + " ORDER BY " + order + " LIMIT ? OFFSET ?", [*text_params, *params, limit, offset]).fetchall()
+
+    rows = _address_first(conn, "mcp", "m", q, sort, mcp_default_order, where, params, limit, offset, by_text)
     out: list[dict] = []
     for r in rows:
         d = mcp_row_to_dict(r)
@@ -4776,33 +4902,41 @@ def mcp_search_keys(conn, q=None, chain=None, health=None,
                     scope: str = "remote") -> tuple[set[str], set[str]]:
     """Complete per-source MCP identities, without loading tool descriptions."""
     fts_query = _expand_fts_query(q) if q else None
-    mcp_sql = "SELECT m.endpoint_url, m.slug FROM mcp_servers m"
-    mcp_where = []
-    mcp_params = []
-    scope_sql = mcp_scope_sql(scope, "m")
-    if scope_sql:
-        mcp_where.append(scope_sql)
-    if fts_query is not None:
-        # Full-text match first (CROSS JOIN fixes the order). With health= the
-        # planner otherwise walks idx_mcp_health and probes mcp_fts once per
-        # row: 15 s for any term on the production catalogue.
-        mcp_sql = ("SELECT m.endpoint_url, m.slug FROM mcp_fts "
-                   "CROSS JOIN mcp_servers m ON m.id = mcp_fts.rowid")
-        mcp_where.append("mcp_fts MATCH ?")
-        mcp_params.append(fts_query)
-    if health:
-        mcp_where.append("m.health=?")
-        mcp_params.append(health)
-    if mcp_where:
-        mcp_sql += " WHERE " + " AND ".join(mcp_where)
-    keys = {(row["endpoint_url"] or row["slug"] or "").lower()
-            for row in conn.execute(mcp_sql, mcp_params)}
 
-    def service_keys(match_query):
+    def mcp_keys(match_query=None, at_address=None):
+        sql = "SELECT m.endpoint_url, m.slug FROM mcp_servers m"
+        where = []
+        params = []
+        scope_sql = mcp_scope_sql(scope, "m")
+        if scope_sql:
+            where.append(scope_sql)
+        if at_address:
+            where.append("m.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(at_address)))
+        elif match_query is not None:
+            # Full-text match first (CROSS JOIN fixes the order). With health= the
+            # planner otherwise walks idx_mcp_health and probes mcp_fts once per
+            # row: 15 s for any term on the production catalogue.
+            sql = ("SELECT m.endpoint_url, m.slug FROM mcp_fts "
+                   "CROSS JOIN mcp_servers m ON m.id = mcp_fts.rowid")
+            where.append("mcp_fts MATCH ?")
+            params.append(match_query)
+        if health:
+            where.append("m.health=?")
+            params.append(health)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        return {(row["endpoint_url"] or row["slug"] or "").lower()
+                for row in conn.execute(sql, params)}
+
+    def service_keys(match_query=None, at_address=None):
         sql = "SELECT s.mcp_url, s.url, s.slug FROM services s"
         where = ["s.mcp_url IS NOT NULL AND s.mcp_url != ''"]
         params = []
-        if match_query is not None:
+        if at_address:
+            where.append("s.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(at_address)))
+        elif match_query is not None:
             sql = ("SELECT s.mcp_url, s.url, s.slug FROM services_fts "
                    "CROSS JOIN services s ON s.id = services_fts.rowid")
             where.append("services_fts MATCH ?")
@@ -4815,13 +4949,18 @@ def mcp_search_keys(conn, q=None, chain=None, health=None,
         return {((row["mcp_url"] or "").strip() or row["url"] or row["slug"] or "").lower()
                 for row in conn.execute(sql, params)}
 
+    keys = mcp_keys(fts_query)
+    if at_address := listed_at(conn, "mcp", q):
+        keys |= mcp_keys(at_address=at_address)
     if scope == "code":
         # x402 services that expose an mcp_url are remote by definition.
         return keys, set()
     matched_services = service_keys(fts_query)
+    if at_address := listed_at(conn, "x402", q):
+        matched_services |= service_keys(at_address=at_address)
     if not matched_services and fts_query is not None:
         relaxed = _expand_fts_query_relaxed(q)
-        if relaxed:
+        if relaxed and not _listed_anywhere(conn, q):
             matched_services = service_keys(relaxed)
     return keys, matched_services
 
