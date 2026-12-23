@@ -75,10 +75,13 @@ def fingerprint(value):
                                     default=str).encode()).hexdigest()
 
 
-def _host(row, kind):
+def _address(row, kind):
     column = db._PRIMARY_ENDPOINT[kind]
-    value = row.get(column) or (row.get("card_url") if kind == "a2a" else "")
-    return ownership.normalize_host(urlsplit(value).hostname or "")
+    return str(row.get(column) or (row.get("card_url") if kind == "a2a" else "") or "")
+
+
+def _host(row, kind):
+    return ownership.normalize_host(urlsplit(_address(row, kind)).hostname or "")
 
 
 def _load(conn, kind, slug, user_id):
@@ -117,10 +120,11 @@ def state(conn, kind, slug, user_id):
                     continue
                 if not target_retired:
                     targets.append({"slug": target["slug"], "name": target["name"],
-                                    "version": fingerprint(target)})
+                                    "address": _address(target, kind), "version": fingerprint(target)})
                 if len(targets) >= 100:
                     break
     return {"kind": kind, "slug": slug, "name": row["name"], "host": _host(row, kind),
+            "address": _address(row, kind),
             "version": version, "status": "retired" if retired else "active",
             "requests": requests, "merge_targets": targets,
             "operations_enabled": db.get_meta(conn, "owner_lifecycle_enabled") == "1"}
@@ -151,14 +155,14 @@ def managed_listings(conn, user_id):
                 entry = state(conn, kind, row["slug"], user_id)
             except (LifecycleBlocked, ownership.OwnershipBlocked, ValueError):
                 continue
-            rows.append({key: entry[key] for key in ("kind", "slug", "name", "status")})
+            rows.append({key: entry[key] for key in ("kind", "slug", "name", "address", "status")})
     for retired in conn.execute("SELECT kind,slug FROM retired_listings WHERE status='active' AND "
                                 "retired_by=? ORDER BY retired_at DESC LIMIT 100", ("owner:%s" % user_id,)):
         try:
             entry = state(conn, retired["kind"], retired["slug"], user_id)
         except (LifecycleBlocked, ownership.OwnershipBlocked, ValueError):
             continue
-        rows.append({key: entry[key] for key in ("kind", "slug", "name", "status")})
+        rows.append({key: entry[key] for key in ("kind", "slug", "name", "address", "status")})
     return ([entry for entry in rows if entry["status"] == "retired"][:100]
             + [entry for entry in rows if entry["status"] == "active"][:100])
 

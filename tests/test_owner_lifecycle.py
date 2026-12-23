@@ -2093,6 +2093,11 @@ class OwnerMergeTests(OwnershipFixture):
             self.assertEqual(page.status_code, 200, page.text)
             self.assertIn('name="merge_target"', page.text)
             self.assertIn('value="owned-lifecycle:', page.text)
+            with closing(db.connect(read_only=True)) as conn:
+                address = lifecycle.state(conn, "x402", "owned-lifecycle", self.uid)["address"]
+            self.assertIn("— %s</option>" % address, page.text)
+            self.assertIn("https://old.example/", page.text.split("</h1>")[1].split("</p>")[0])
+            self.assertIn(address, client.get("/account").text)
 
     def test_restore_undoes_merge_without_touching_primary(self):
         self.merge()

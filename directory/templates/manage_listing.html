@@ -5,7 +5,7 @@
 <div class="max-w-2xl min-w-0">
   <a href="{{ back_url }}" class="text-sm text-slate-500 hover:text-slate-800">&larr; Listing</a>
   <h1 class="text-xl font-semibold mt-3 break-words">{{ state.name }}</h1>
-  <p class="text-sm text-slate-500 mt-2 break-all">{{ state.host }} &middot; {{ state.status|capitalize }}</p>
+  <p class="text-sm text-slate-500 mt-2 break-all">{{ state.address or state.host }} &middot; {{ state.status|capitalize }}</p>
   {% if error %}<p role="alert" class="text-sm text-red-700 mt-4 break-words">{{ error }}</p>{% endif %}
   {% if not state.operations_enabled %}<p role="status" class="text-sm text-slate-600 mt-4">Listing management is temporarily unavailable.</p>{% endif %}
 
@@ -40,7 +40,7 @@
         <select name="merge_target" required class="w-full min-w-0 rounded border border-slate-300 px-3 py-2 text-sm">
           <option value="">Select a listing</option>
           {% for target in state.merge_targets %}
-          <option value="{{ target.slug }}:{{ target.version }}">{{ target.name }}</option>
+          <option value="{{ target.slug }}:{{ target.version }}">{{ target.name }} — {{ target.address }}</option>
           {% endfor %}
         </select>
       </label>

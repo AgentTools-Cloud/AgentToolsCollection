@@ -149,6 +149,7 @@
       <li class="py-3 flex flex-wrap items-center gap-3">
         <a href="/listings/{{ entry.kind }}/{{ entry.slug }}/manage" class="text-blue-600 hover:underline break-words min-w-0">{{ entry.name }}</a>
         <span class="text-xs text-slate-500">{{ entry.kind|upper }} &middot; {{ entry.status|capitalize }}</span>
+        <span class="w-full text-xs text-slate-500 break-all">{{ entry.address }}</span>
       </li>
       {% endfor %}
     </ul>
