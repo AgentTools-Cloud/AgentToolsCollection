@@ -472,7 +472,7 @@ def assess_mcp(row: dict, *, uptime_ok: int = 0, uptime_total: int = 0,
     if tools is None:
         tools = _json(d.get("tools_json"))
     tools = [t for t in tools if isinstance(t, dict) and t.get("name")] if isinstance(tools, list) else []
-    n = len(tools) or int(d.get("tool_count") or 0)
+    n = max(len(tools), int(d.get("tool_count") or 0))   # the stored list holds the first 100
     if n == 0 and gate:
         skills = _crit("mcp", "skills", 0, "info",
                        f"{gate}: our anonymous probe could not call tools/list, "
@@ -483,8 +483,9 @@ def assess_mcp(row: dict, *, uptime_ok: int = 0, uptime_total: int = 0,
         pts = 10 if n >= 3 else 5
         bare = [t for t in tools if not str(t.get("description") or "").strip()]
         if bare and pts > 8:
+            among = f" of the first {len(tools)}" if n > len(tools) else ""
             skills = _crit("mcp", "skills", 8, "partial",
-                           f"{n} tools; {len(bare)} lack a description.")
+                           f"{n} tools; {len(bare)}{among} lack a description.")
         else:
             skills = _crit("mcp", "skills", pts, "pass" if pts == 10 else "partial",
                            f"Lists {n} tool(s) with descriptions.")

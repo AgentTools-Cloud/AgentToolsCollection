@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from unittest.mock import patch
 
 from directory import bot_traffic, crawlers, db, jobs, stats_insights as S
 from test_ingestion_pipeline import TemporaryDatabaseTestCase
@@ -85,13 +86,43 @@ class ToolChangeTests(TemporaryDatabaseTestCase):
                                               "source": "smithery", "source_id": "m"})
             c.execute("UPDATE mcp_servers SET tools_json=?, tools_text=? WHERE id=?",
                       (json.dumps([{"name": "a"}, {"name": "b"}]), "a x b y", sid))
-            jobs._record_tool_changes(c, [(sid, ["a", "c"], "a x c z")], 10)
-            jobs._record_tool_changes(c, [(sid, ["a", "b"], "a CHANGED b y")], 11)
+            jobs._record_tool_changes(c, [(sid, ["a", "c"], "a x c z", None)], 10)
+            jobs._record_tool_changes(c, [(sid, ["a", "b"], "a CHANGED b y", None)], 11)
         with closing(db.connect(read_only=True)) as c:
             rows = [(r["field"], r["old"], r["new"]) for r in db.listing_changes(c, "mcp", sid, 10)
                     if r["field"].startswith("tool")]
         self.assertIn(("tools", "removed: b", "added: c"), rows)
         self.assertTrue(any(f == "tool_descriptions" for f, _o, _n in rows))
+
+    def test_reading_past_the_first_page_is_not_a_change_and_a_failed_page_loses_nothing(self):
+        # 2026-12-23: the probe follows tools/list to its last page. What it now reads beyond the first page of a
+        # list captured before was not added by the server.
+        def listed(names, count, complete=True, first_page=None):
+            return {"status": "ok", "latency_ms": 5, "http_status": 200, "conformance": "pass", "tool_count": count,
+                    "tools": [{"name": n, "description": "d"} for n in names], "tools_complete": complete,
+                    "tools_first_page": first_page, "protocol_version": "2025-11-25"}
+
+        def probe(res):
+            with patch.object(jobs.crawlers, "probe_mcp_health", return_value=res), patch.object(jobs, "_wait_for_host"):
+                jobs.cmd_health_mcp(ids=[sid])
+            with closing(db.connect(read_only=True)) as c:
+                row = c.execute("SELECT tool_count, tools_json, health FROM mcp_servers WHERE id=?", (sid,)).fetchone()
+                changes = [(r["old"], r["new"]) for r in db.listing_changes(c, "mcp", sid, 10) if r["field"] == "tools"]
+            return row["tool_count"], [t["name"] for t in json.loads(row["tools_json"])], row["health"], changes
+
+        with db.writer() as c:
+            _, sid = db.upsert_mcp_server(c, {"slug": "paged", "name": "Paged", "endpoint_url": "https://p.example/mcp",
+                                              "source": "smithery", "source_id": "paged"})
+            c.execute("UPDATE mcp_servers SET tools_json=?, tools_text='a d b d', tool_count=2, health_checked=? WHERE id=?",
+                      (json.dumps([{"name": "a", "description": "d"}, {"name": "b", "description": "d"}]),
+                       jobs._ONE_PAGE_CAPTURES_UNTIL - 3600, sid))
+        self.assertEqual(probe(listed("abcde", 5, first_page=["a", "b"])), (5, list("abcde"), "ok", []))
+        # The third page fails today: the list read to the end before stays, and nothing was removed.
+        self.assertEqual(probe(listed("abcd", 4, complete=False, first_page=["a", "b"])), (5, list("abcde"), "ok", []))
+        # A tool the server really adds is still recorded, also when it starts a second page.
+        with db.writer() as c:
+            c.execute("UPDATE mcp_servers SET health_checked=? WHERE id=?", (jobs._ONE_PAGE_CAPTURES_UNTIL + 3600, sid))
+        self.assertEqual(probe(listed("abcdef", 6, first_page=list("abcde"))), (6, list("abcdef"), "ok", [(None, "added: f")]))
 
 
 class HostingTests(unittest.TestCase):

@@ -149,6 +149,16 @@ class McpReadiness(unittest.TestCase):
         self.assertEqual(broken["skills"]["detail"], "No tools listed by tools/list.")
         self.assertNotIn("auth_gated", broken["protocol_version"])
 
+    def test_the_tool_count_is_the_servers_not_that_of_the_stored_list(self):
+        # The first 100 tools are stored; the page heads the list with the full count and the report has to agree.
+        tools = [{"name": f"t{n}", "description": "d"} for n in range(100)]
+        row = mcp_row(tools_json=json.dumps(tools), tool_count=1253)
+        self.assertEqual(by_key(L.assess_mcp(row, now=NOW))["skills"]["detail"], "Lists 1253 tool(s) with descriptions.")
+        tools[7]["description"] = ""
+        row = mcp_row(tools_json=json.dumps(tools), tool_count=1253)
+        self.assertEqual(by_key(L.assess_mcp(row, now=NOW))["skills"]["detail"],
+                         "1253 tools; 1 of the first 100 lack a description.")
+
     def test_auth_discovery_scores_what_an_anonymous_client_can_check(self):
         gated = dict(conformance="fail", http_status=401, tools_json=None, tool_count=None,
                      protocol_version=None, auth_method=None)

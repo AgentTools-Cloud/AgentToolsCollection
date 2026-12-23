@@ -143,5 +143,71 @@ class McpModernRevisionTests(unittest.TestCase):
         self.assertNotIn("server/discover", [m for m, _ in seen])
 
 
+class McpPagedToolsTests(unittest.TestCase):
+    """tools/list may come in pages. Until 2026-12-23 the probe read the first one only: a server with 1,253
+    tools on 32 pages was shown with 40."""
+
+    PAGES = {None: (["a", "b"], "p2"), "p2": (["c", "d"], "p3"), "p3": (["e"], None)}
+
+    def probe(self, answer, modern=False):
+        asked = []
+
+        def handle(request):
+            body = json.loads(request.content)
+            if body["method"] == "initialize":
+                if modern:
+                    return httpx.Response(200, request=request, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32022, "message": "no"}})
+                return httpx.Response(200, request=request, headers={"mcp-session-id": "s1"}, json={
+                    "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}})
+            if body["method"] == "server/discover":
+                return httpx.Response(200, request=request, json={
+                    "jsonrpc": "2.0", "id": 3, "result": {"supportedVersions": ["2026-07-28"]}})
+            if body["method"] == "tools/list":
+                asked.append((body["id"], body["params"], request.headers.get("mcp-session-id"), request.headers.get("mcp-method")))
+                got = answer(body["params"].get("cursor"))
+                if isinstance(got, int):
+                    return httpx.Response(got, request=request)
+                names, cursor = got
+                return httpx.Response(200, request=request, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "tools": [{"name": n, "description": "does " + n} for n in names], **({"nextCursor": cursor} if cursor else {})}})
+            return httpx.Response(202, request=request)
+
+        with patch.object(public_http, "client", side_effect=lambda **kw: httpx.Client(transport=httpx.MockTransport(handle), **kw)):
+            return crawlers.probe_mcp_health("https://mcp.example.test/mcp"), asked
+
+    def test_the_list_is_read_to_its_last_page(self):
+        res, asked = self.probe(self.PAGES.get)
+        self.assertEqual((res["conformance"], res["tool_count"], res["tools_complete"]), ("pass", 5, True))
+        self.assertEqual([t["name"] for t in res["tools"]], ["a", "b", "c", "d", "e"])
+        self.assertEqual(res["tools_first_page"], ["a", "b"])
+        self.assertEqual([(i, p, s) for i, p, s, _m in asked],
+                         [(2, {}, "s1"), (3, {"cursor": "p2"}, "s1"), (4, {"cursor": "p3"}, "s1")])
+        # The stateless revision: every page carries _meta and the routing header.
+        res, asked = self.probe(self.PAGES.get, modern=True)
+        self.assertEqual((res["tool_count"], res["tools_complete"]), (5, True))
+        self.assertEqual([(sorted(p), m) for _i, p, _s, m in asked],
+                         [(["_meta"], "tools/list"), (["_meta", "cursor"], "tools/list"), (["_meta", "cursor"], "tools/list")])
+        # One page: nothing more is asked, and there is no first page to tell apart.
+        res, asked = self.probe(lambda _cursor: (["a", "b"], None))
+        self.assertEqual((res["tool_count"], res["tools_complete"], res["tools_first_page"], len(asked)), (2, True, None, 1))
+
+    def test_a_long_list_is_counted_in_full_and_kept_to_the_first_hundred(self):
+        pages = {None: ([f"t{n}" for n in range(60)], "2"), "2": ([f"t{n}" for n in range(60, 120)], "3"),
+                 "3": ([f"t{n}" for n in range(120, 180)], None)}
+        res, _asked = self.probe(pages.get)
+        self.assertEqual((res["tool_count"], [t["name"] for t in res["tools"]]), (180, [f"t{n}" for n in range(100)]))
+
+    def test_a_list_that_cannot_be_read_to_the_end_says_so(self):
+        for name, answer, count, requests in (
+                ("a later page fails", lambda cursor: 503 if cursor == "p3" else self.PAGES[cursor], 4, 3),
+                ("the cursor is ignored", lambda _cursor: (["a", "b"], "p2"), 2, 2)):
+            res, asked = self.probe(answer)
+            self.assertEqual((res["status"], res["conformance"], res["tool_count"], res["tools_complete"], len(asked)),
+                             ("ok", "pass", count, False, requests), name)
+        with patch.object(crawlers, "_MCP_TOOL_PAGES", 4):      # a list without an end
+            res, asked = self.probe(lambda cursor: ([f"t{cursor}"], str(int(cursor or 0) + 1)))
+        self.assertEqual((res["tool_count"], res["tools_complete"], len(asked)), (4, False, 4))
+
+
 if __name__ == "__main__":
     unittest.main()

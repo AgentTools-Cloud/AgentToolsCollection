@@ -1796,12 +1796,17 @@ def _apply_mcp_official(c, official, now) -> None:
             db.mark_official(c, "mcp_servers", sid, values)
 
 
+# Lists captured before this moment (2026-12-24 00:00 Beijing) stopped after the first page of tools/list.
+_ONE_PAGE_CAPTURES_UNTIL = 1798041600
+
+
 def _record_tool_changes(c, tool_sets, now) -> None:
     """History rows when a server's advertised tools change (names, or their
-    descriptions under the same names), before the new list is written."""
+    descriptions under the same names), before the new list is written.
+    `tool_sets`: (listing id, names, text, names on the first page of a paged list or None)."""
     import hashlib
-    for sid, names, text in tool_sets:
-        row = c.execute("SELECT tools_json, tools_text FROM mcp_servers WHERE id=?", (sid,)).fetchone()
+    for sid, names, text, first_page in tool_sets:
+        row = c.execute("SELECT tools_json, tools_text, health_checked FROM mcp_servers WHERE id=?", (sid,)).fetchone()
         if row is None or not row["tools_json"]:
             continue                      # first capture: nothing to compare with
         try:
@@ -1809,6 +1814,8 @@ def _record_tool_changes(c, tool_sets, now) -> None:
                           if isinstance(t, dict)})
         except (TypeError, ValueError):
             continue
+        if old == first_page and (row["health_checked"] or 0) < _ONE_PAGE_CAPTURES_UNTIL:
+            continue                      # we read further than before; the server changed nothing
         if old != names:
             added = [n for n in names if n not in old]
             removed = [n for n in old if n not in names]
@@ -1831,7 +1838,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
     `ids` checks only those listings, quarantined or not (a fresh submission).
     """
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
-    sql = ("SELECT id, endpoint_url, name, description, tools_text, auth_discovery_checked, "
+    sql = ("SELECT id, endpoint_url, name, description, tools_text, tool_count, auth_discovery_checked, "
            "protocol_version FROM mcp_servers WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
     params: list = []
     if ids is not None:
@@ -1864,6 +1871,10 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
         conf = res.get("conformance")
         last_ok = now if h == "ok" else None
         tools = res.get("tools")
+        if (isinstance(tools, list) and not res.get("tools_complete", True)
+                and (r["tool_count"] or 0) > (res.get("tool_count") or 0)):
+            # A later page of tools/list failed: the longer list read before stays.
+            tools, res = None, dict(res, tool_count=r["tool_count"])
         # Only overwrite tool data when we actually got a list back (a failed
         # tools/list returns None and must not wipe a prior good capture).
         if isinstance(tools, list):
@@ -1905,7 +1916,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
         names = sorted({str(t.get("name") or "") for t in tools if isinstance(t, dict)}) \
             if isinstance(tools, list) else None
         return r["id"], h, conf, (res["latency_ms"], res["http_status"]), scan, upd, \
-            (_mcp_official(res), names, tools_text)
+            (_mcp_official(res), names, tools_text, res.get("tools_first_page"))
 
     # Concurrent probes (network-I/O bound). 16 workers keeps this VPS — which
     # is shared with other sites — responsive; sqlite writes stay single-thread.
@@ -1918,12 +1929,12 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
         official = []
         tool_sets = []
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for sid, h, conf, (lat, sc), scan, upd, (off, names, ttext) in ex.map(_probe, batch):
+            for sid, h, conf, (lat, sc), scan, upd, (off, names, ttext, page1) in ex.map(_probe, batch):
                 updates.append(upd)
                 if off:
                     official.append((sid, off))
                 if names is not None:
-                    tool_sets.append((sid, names, ttext))
+                    tool_sets.append((sid, names, ttext, page1))
                 hist.append((sid, now, h, lat, sc))
                 n_ok += h == "ok"; n_deg += h == "degraded"; n_down += h == "down"
                 n_conf += conf == "pass"

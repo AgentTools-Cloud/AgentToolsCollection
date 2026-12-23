@@ -3988,6 +3988,47 @@ def _summarize_tools(tools: list) -> list:
     return out
 
 
+# tools/list may come in pages (nextCursor). These only stop a list that never ends: of the 48,000 servers
+# that answered on 2026-12-23 the longest took 107 pages and 33 seconds, and 32 pages took over a minute
+# from a server that was busy.
+_MCP_TOOL_PAGES = 300
+_MCP_TOOL_PAGES_SECONDS = 120.0
+
+
+def _mcp_all_tools(client, endpoint: str, headers: dict, params: dict, result: dict) -> tuple:
+    """Follow tools/list to its last page, from the result of the first.
+
+    Returns (the tools to summarize, how many there are, whether the last page was reached). Only the first
+    _MAX_TOOLS are kept; the rest are counted. Until 2026-12-23 reading stopped after the first page, and a
+    paged server was shown with that page's count: 40 tools for one with 1,253.
+    """
+    kept, total = list(result["tools"][:_MAX_TOOLS]), len(result["tools"])
+    names = {t.get("name") for t in result["tools"] if isinstance(t, dict)}
+    cursor, followed, began = result.get("nextCursor"), set(), time.monotonic()
+    while cursor:
+        if (not isinstance(cursor, str) or cursor in followed or len(followed) + 1 >= _MCP_TOOL_PAGES
+                or time.monotonic() - began > _MCP_TOOL_PAGES_SECONDS):
+            return kept, total, False
+        followed.add(cursor)
+        try:
+            r = client.post(endpoint, headers=headers, json={
+                "jsonrpc": "2.0", "id": 2 + len(followed), "method": "tools/list",
+                "params": {**params, "cursor": cursor}})
+            page = (_mcp_parse_response(r) or {}).get("result") if r.status_code < 300 else None
+        except public_http.UnsafeURL:
+            raise
+        except Exception:  # noqa: BLE001 - what was read so far still counts
+            page = None
+        if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
+            return kept, total, False
+        fresh = [t for t in page["tools"] if isinstance(t, dict) and t.get("name") not in names]
+        names.update(t.get("name") for t in fresh)
+        total += len(fresh)
+        kept += fresh[:_MAX_TOOLS - len(kept)] if len(kept) < _MAX_TOOLS else []
+        cursor = page.get("nextCursor")
+    return kept, total, True
+
+
 MCP_LATEST_REVISION = "2026-07-28"
 _MCP_REVISION_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -4038,8 +4079,10 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
 
     Does the `initialize` handshake and, when it succeeds, a follow-up
     `tools/list` (Tier-2 conformance: the server really exposes the tools it
-    advertises). Returns {status, latency_ms, http_status, conformance,
-    tool_count}. ``conformance`` is 'pass' (tools/list returned a tools array),
+    advertises), read to its last page. Returns {status, latency_ms, http_status,
+    conformance, tool_count, tools, tools_complete, tools_first_page}: the last two
+    say whether the last page was reached and, for a paged list only, which names
+    the first page held. ``conformance`` is 'pass' (tools/list returned a tools array),
     'partial' (initialize ok but tools/list failed/errored), 'fail' (initialize
     reachable but not a clean 2xx) or None (not probed). Auth challenges
     (401/402/403) mean the remote MCP server is reachable and intentionally
@@ -4136,25 +4179,28 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
                 raise
             except Exception:
                 pass
-            tool_list = None
+            tool_list = first_page = None
+            complete = True
             try:
                 if modern:
-                    rt = c.post(endpoint, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list",
-                                                "params": {"_meta": _mcp_meta(modern)}},
-                                headers={**headers, "MCP-Protocol-Version": modern,
-                                         "Mcp-Method": "tools/list"})
+                    list_params = {"_meta": _mcp_meta(modern)}
+                    list_headers = {**headers, "MCP-Protocol-Version": modern,
+                                    "Mcp-Method": "tools/list"}
                 else:
-                    rt = c.post(endpoint, json={"jsonrpc": "2.0", "id": 2,
-                                                "method": "tools/list", "params": {}},
-                                headers=h2)
+                    list_params, list_headers = {}, h2
+                rt = c.post(endpoint, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                                            "params": list_params}, headers=list_headers)
                 if rt.status_code < 300:
                     parsed = _mcp_parse_response(rt)
                     if isinstance(parsed, dict) and not parsed.get("error"):
-                        tools = (parsed.get("result") or {}).get("tools")
-                        if isinstance(tools, list):
+                        result = parsed.get("result") or {}
+                        if isinstance(result.get("tools"), list):
                             conformance = "pass"
-                            tool_count = len(tools)
+                            tools, tool_count, complete = _mcp_all_tools(
+                                c, endpoint, list_headers, list_params, result)
                             tool_list = _summarize_tools(tools)
+                            if result.get("nextCursor"):
+                                first_page = sorted({t["name"] for t in _summarize_tools(result["tools"])})
             except public_http.UnsafeURL:
                 raise
             except Exception:
@@ -4166,7 +4212,8 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
                            if isinstance(info, dict) else None)
             return {"status": "ok", "latency_ms": dt, "http_status": sc,
                     "conformance": conformance, "tool_count": tool_count,
-                    "tools": tool_list, "protocol_version": server_rev,
+                    "tools": tool_list, "tools_complete": complete, "tools_first_page": first_page,
+                    "protocol_version": server_rev,
                     "protocol_discovered": discovered, "server_info": server_info}
     except public_http.UnsafeURL as exc:
         return {**base, "status": "down", "unsafe_url": str(exc)}
