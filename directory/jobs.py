@@ -1045,6 +1045,11 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
         except Exception as e:
             log.warning("bot traffic rollup failed: %r", e)
         try:
+            from . import buyers
+            log.info("buyer labels: %s", buyers.label_sellers())
+        except Exception as e:
+            log.warning("buyer labels failed: %r", e)
+        try:
             cmd_stats_snapshot()
         except Exception as e:
             log.warning("stats snapshot failed: %r", e)
@@ -3284,6 +3289,7 @@ def main(argv=None) -> int:
     sub.add_parser("readiness")
     sub.add_parser("stats-snapshot")
     sub.add_parser("bot-traffic")
+    sub.add_parser("buyer-labels")
     sub.add_parser("stats-backfill")
     p_hist = sub.add_parser("history-rollup")
     p_hist.add_argument("--backfill", action="store_true")
@@ -3428,6 +3434,10 @@ def main(argv=None) -> int:
     if args.cmd == "bot-traffic":
         from . import bot_traffic
         print(json.dumps(bot_traffic.cmd_bot_traffic(db.writer)))
+        return 0
+    if args.cmd == "buyer-labels":
+        from . import buyers
+        print(json.dumps(buyers.label_sellers()))
         return 0
     if args.cmd == "stats-backfill":
         return cmd_stats_backfill()

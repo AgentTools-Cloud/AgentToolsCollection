@@ -72,11 +72,16 @@ class OnchainStatsTests(TemporaryDatabaseTestCase):
             kinds=list(stats.KINDS), kind_label=stats.KIND_LABEL)
 
     def test_page_renders_the_card(self):
+        with db.writer() as c:
+            c.execute("UPDATE services SET health='ok'")
+            for address in ("0xaa", "0xbb"):
+                c.execute("INSERT INTO seller_buyers VALUES('base',?,'builder','h','m',?)", (address, self.now))
         with db.connect() as c:
             snap = stats.compute(c, self.now)
         html = self.render(snap)
         self.assertIn('id="onchain"', html)
         self.assertIn("1 Solana addresses are not measured", html)
+        self.assertIn("Who would buy what paid sellers sell", html)
 
     def test_sellers_are_not_counted_while_base_is_mostly_unmeasured(self):
         with db.writer() as c:

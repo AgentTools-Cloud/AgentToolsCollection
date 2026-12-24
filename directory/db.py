@@ -342,6 +342,18 @@ CREATE TABLE IF NOT EXISTS payto_activity (
     PRIMARY KEY (chain, address)
 );
 
+-- Who would buy what each paid seller wallet sells (directory/buyers.py), as a
+-- model read it from the listings behind it. text_hash is of what it was shown.
+CREATE TABLE IF NOT EXISTS seller_buyers (
+    chain       TEXT    NOT NULL,
+    address     TEXT    NOT NULL,
+    label       TEXT    NOT NULL,
+    text_hash   TEXT    NOT NULL,
+    model       TEXT    NOT NULL,
+    labelled_at INTEGER NOT NULL,
+    PRIMARY KEY (chain, address)
+);
+
 CREATE TABLE IF NOT EXISTS health_history (
   id          INTEGER PRIMARY KEY,
   service_id  INTEGER NOT NULL,

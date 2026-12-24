@@ -8,7 +8,9 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
-from directory import bot_traffic, crawlers, db, jobs, stats_insights as S
+import httpx
+
+from directory import bot_traffic, buyers, crawlers, db, jobs, stats_insights as S
 from test_ingestion_pipeline import TemporaryDatabaseTestCase
 
 
@@ -45,6 +47,46 @@ class EarnersTests(TemporaryDatabaseTestCase):
         from directory import stats
         snap = {"earners": {"top": [{"name": str(i)} for i in range(25)]}}
         self.assertEqual(len(stats.public_snapshot(snap)["earners"]["top"]), S.EARNERS_PUBLIC)
+
+    def buyers_section(self):
+        with closing(db.connect(read_only=True)) as c:
+            return S.x402_earners(c, self.now)["buyers"]
+
+    def test_sellers_are_grouped_by_buyer_once_nearly_all_are_labelled(self):
+        def label(address, value):
+            with db.writer() as c:
+                c.execute("INSERT INTO seller_buyers VALUES('base',?,?,'h','m',?)", (address, value, self.now))
+        label("0xaa", "builder")
+        label("0xgone", "work")                       # no longer a paid seller
+        self.assertEqual(self.buyers_section()["available"], False)
+        label("0xbb", "personal")
+        out = self.buyers_section()
+        self.assertEqual((out["available"], out["labelled"]), (True, 2))
+        self.assertEqual([(r["count"], r["pct"]) for r in out["rows"]], [(1, 50.0), (0, 0.0), (1, 50.0), (0, 0.0)])
+
+    def test_a_seller_is_asked_about_once_until_its_texts_change(self):
+        asked = []
+
+        def handler(request):
+            sellers = json.loads(json.loads(request.content)["messages"][1]["content"].split("\nSellers:\n")[1])
+            asked.append(len(sellers))
+            answer = {"items": [{"p": s["p"], "label": "work"} for s in sellers]}
+            return httpx.Response(200, json={"choices": [{"message": {"content": "```json\n%s\n```" % json.dumps(answer)}}]})
+
+        real = httpx.Client
+        model = {"AGENT_TOOLS_SAFETY_BASE_URL": "http://model.invalid", "AGENT_TOOLS_SAFETY_API_KEY": "k",
+                 "AGENT_TOOLS_SAFETY_MODEL": "m"}
+        with patch.dict(os.environ, {**model, "AGENT_TOOLS_SAFETY_MODEL": ""}):
+            self.assertEqual(buyers.label_sellers(now=self.now), {"configured": False})
+        with patch.dict(os.environ, model), patch.object(
+                buyers.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw)):
+            self.assertEqual(buyers.label_sellers(now=self.now)["labelled"], 2)
+            self.assertEqual(buyers.label_sellers(now=self.now)["to_label"], 0)
+            with db.writer() as c:
+                c.execute("UPDATE services SET description='now sells shirts' WHERE id=3")
+            self.assertEqual(buyers.label_sellers(now=self.now)["labelled"], 1)
+        self.assertEqual(asked, [2, 1])
+        self.assertEqual(self.buyers_section()["rows"][1]["count"], 2)
 
 
 class PatternTests(TemporaryDatabaseTestCase):

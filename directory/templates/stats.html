@@ -686,6 +686,11 @@
       <div class="svc-card p-5">{{ bar_table(e.payer_bands, 'Paying wallets per seller', '#059669') }}
         <p class="text-xs text-slate-500 mt-3">Count wallets, not payments: a few wallets can send many payments, and some heavy APIs look like load tests or a seller paying itself.</p></div>
     </div>
+    {% set b = e.buyers or {} %}
+    {% if b.available %}
+    <div class="svc-card p-5 mt-4">{{ bar_table(b.rows, 'Who would buy what paid sellers sell', '#7c3aed', count_head='Sellers') }}
+      <p class="text-xs text-slate-500 mt-3">What is sold, not who paid: a payer is only a wallet. The first two groups overlap, since many work results are sold as APIs.</p></div>
+    {% endif %}
     {% elif e.reason == 'base_incomplete' %}{{ base_incomplete() }}
     {% else %}{{ collecting(e, 'No paid x402 API measured yet.') }}{% endif %}
     {{ card_foot('On-chain job and latest 402 challenge.', 'earners') }}
@@ -809,7 +814,7 @@
       <p id="method-sources"><strong>Sources.</strong> Duplicates across sources are merged by endpoint; each source a listing came from is kept.</p>
       <p id="method-protocols"><strong>Protocols.</strong> Versions are what the listing reports or declares; we do not infer them from behaviour. A2A signatures are verified against the key the card points to on its own site.</p>
       <p id="method-readiness"><strong>Readiness.</strong> Criteria and weights are on the <a href="/about#readiness" class="text-blue-600 hover:underline">About page</a>. Points earned from live probes decay after 30 days without a fresh one.</p>
-      <p id="method-earners"><strong>Who gets paid.</strong> Paying wallets and payments come from the on-chain job: USDC transfers into the listing's payTo addresses that carry an EIP-3009 authorization, last 30 days. Revenue floor = payments &times; the cheapest call price from the latest 402 challenge; real revenue is higher when calls cost more than the cheapest one. Solana is not measured.</p>
+      <p id="method-earners"><strong>Who gets paid.</strong> Paying wallets and payments come from the on-chain job: USDC transfers into the listing's payTo addresses that carry an EIP-3009 authorization, last 30 days. Revenue floor = payments &times; the cheapest call price from the latest 402 challenge; real revenue is higher when calls cost more than the cheapest one. Solana is not measured. A model also reads the names and descriptions of the listings behind each paid wallet and groups it by who would want what is sold.</p>
       <p id="method-pricing"><strong>Price by topic.</strong> Topic words are matched in the name and description as in the Topics section; an API can count under several topics, and descriptions that list more than five topics are left out.</p>
       <p id="method-peers"><strong>Compare peers.</strong> Uptime is the share of OK probes over 30 days for listings with at least five probes; probes a host refused (429, or a 403 we were not let through) are left out.</p>
       <p id="method-hosting"><strong>Hosting.</strong> Platform from the endpoint host suffix only; we do not resolve DNS or look behind a CDN.</p>

@@ -24,6 +24,12 @@ log = logging.getLogger(__name__)
 
 EARNERS_STORED = 25        # signed-in callers see all of these
 EARNERS_PUBLIC = 5         # shown without an account
+# Who would buy what a paid seller sells (directory/buyers.py labels them).
+BUYER_GROUPS = (("builder", "Tools for agent or software builders"),
+                ("work", "Results for someone's job"),
+                ("personal", "Things for a person's own life"),
+                ("unclear", "Cannot tell"))
+BUYERS_MIN_LABELLED = 0.9
 PEER_MIN_LISTINGS = 20     # a topic x protocol cell needs this many reachable listings
 
 
@@ -76,6 +82,28 @@ def _uptime_query(conn, kind, now):
 # 14 · x402 earners and pricing by topic
 # ---------------------------------------------------------------------------
 
+def paid_sellers(conn, now):
+    """{(chain, payTo): (payments, paying wallets, listings)} for each wallet paid in the last 30 days.
+
+    listings: the live listings that advertise it, best score first, each
+    (score, id, slug, name, cheapest call in USD, description).
+    """
+    listings = defaultdict(list)
+    for chain, addr, sid, slug, name, payment, price_min, q, desc in _q(conn, """
+            SELECT p.chain, p.address, s.id, s.slug, s.name, s.payment, s.price_min,
+                   COALESCE(s.quality_score, 0), s.description
+            FROM service_paytos p JOIN services s ON s.id = p.service_id
+            WHERE p.last_seen >= ? AND s.health IN ('ok','degraded') AND s.down_since IS NULL""", (now - 30 * 86400,)):
+        listings[(chain, addr)].append((q, sid, slug, name, _price(payment, price_min), desc))
+    sellers = {}
+    for chain, addr, tx, payers in _q(conn, """
+            SELECT chain, address, tx_30d, payers_30d FROM payto_activity
+            WHERE measured=1 AND tx_30d > 0 AND checked_at >= ?""", (now - 7 * 86400,)):
+        if (chain, addr) in listings:
+            sellers[(chain, addr)] = (tx, payers, sorted(listings[(chain, addr)], key=lambda r: (-r[0], r[1])))
+    return sellers
+
+
 def x402_earners(conn, now=None):
     """Paid x402 sellers, one row per payTo wallet, ranked by distinct paying wallets.
 
@@ -85,20 +113,9 @@ def x402_earners(conn, now=None):
     Revenue is a floor: payments times the cheapest call price among them.
     """
     now = int(now or time.time())
-    listings = defaultdict(list)
-    for chain, addr, sid, slug, name, payment, price_min, q in _q(conn, """
-            SELECT p.chain, p.address, s.id, s.slug, s.name, s.payment, s.price_min,
-                   COALESCE(s.quality_score, 0)
-            FROM service_paytos p JOIN services s ON s.id = p.service_id
-            WHERE p.last_seen >= ? AND s.health IN ('ok','degraded') AND s.down_since IS NULL""", (now - 30 * 86400,)):
-        listings[(chain, addr)].append((q, sid, slug, name, _price(payment, price_min)))
+    sellers = paid_sellers(conn, now)
     ranked = []
-    for chain, addr, tx, payers in _q(conn, """
-            SELECT chain, address, tx_30d, payers_30d FROM payto_activity
-            WHERE measured=1 AND tx_30d > 0 AND checked_at >= ?""", (now - 7 * 86400,)):
-        ls = sorted(listings.get((chain, addr)) or [], key=lambda r: (-r[0], r[1]))
-        if not ls:
-            continue
+    for (chain, _addr), (tx, payers, ls) in sellers.items():
         prices = [r[4] for r in ls if r[4]]
         price = min(prices) if prices else None
         ranked.append({
@@ -126,8 +143,19 @@ def x402_earners(conn, now=None):
         "revenue_floor_top10_pct": _pct(sum(floors[:10]), total_floor) if total_floor else None,
         "payer_bands": _rows([(k, bands.get(k, 0)) for k in
                               ("1 payer", "2–9", "10–99", "100–999", "1,000 or more")]),
+        "buyers": _by_buyer(conn, sellers),
         "top": ranked[:EARNERS_STORED],
     }
+
+
+def _by_buyer(conn, sellers):
+    """Paid sellers by who would buy what they sell; shown once nearly all carry a label."""
+    labels = {(c, a): label for c, a, label in _q(conn, "SELECT chain, address, label FROM seller_buyers")}
+    counted = Counter(labels[key] for key in sellers if key in labels)
+    labelled = sum(counted.values())
+    return {"available": bool(sellers) and labelled >= BUYERS_MIN_LABELLED * len(sellers),
+            "labelled": labelled,
+            "rows": _rows([(name, counted.get(key, 0)) for key, name in BUYER_GROUPS])}
 
 
 def pricing_by_topic(conn):
