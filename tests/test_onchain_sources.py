@@ -346,6 +346,28 @@ class IncrementalWriteTests(TemporaryDatabaseTestCase):
         etherscan.assert_not_called()
         self.assertEqual(statistics(), before)
 
+    def test_a_failed_read_keeps_the_listing_as_it_was_even_beside_solana(self):
+        import json
+        sid = self.ids["on-base"]
+        with db.writer() as conn:
+            conn.execute(
+                "UPDATE services SET payment=?, payto_checked=1, payto_tx_30d=17, payto_payers_30d=3, tx_30d=17 "
+                "WHERE id=?",
+                (json.dumps({"accepts": [{"network": "eip155:8453", "pay_to": "0x" + "2" * 40},
+                                         {"network": "solana:mainnet",
+                                          "pay_to": "So11111111111111111111111111111111111111112"}]}), sid))
+
+        def answer(pt, chain="base"):
+            if chain == "solana":
+                return {"tx": 0, "payers": 0, "ok": True, "capped": False, "unmeasured": True}
+            return {"tx": 0, "payers": 0, "ok": False, "capped": False}
+
+        with patch.object(jobs.crawlers, "BULK_LOG_CHAINS", {}), \
+                patch.object(jobs.crawlers, "fetch_payto_activity", side_effect=answer), \
+                patch.object(jobs.time, "sleep"), patch.object(jobs, "cmd_rescore"):
+            jobs.cmd_onchain()
+        self.assertEqual(self._demand(sid), (1, 17, 3, 17))     # still due, figures kept
+
     def _stale_without_readable_payto(self, payment):
         import json
         sid = self.ids["on-base"]

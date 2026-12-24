@@ -2306,6 +2306,10 @@ class OnchainApplier:
             if sid in self.written or not all(k in results for k in keys):
                 continue
             self.written.add(sid)
+            # A read that failed must not become a figure: the listing keeps what
+            # it had and stays due. (Sui has no indexer, so it never counts.)
+            if any(k[0] in crawlers.EVM_USDC_INDEXERS and not (results[k] and results[k].get("ok")) for k in keys):
+                continue
             accs = [results[k] for k in keys if results[k] and results[k].get("ok")]
             if not accs:
                 continue  # every query failed -> skip, avoid false zero
