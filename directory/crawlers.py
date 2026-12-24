@@ -1608,6 +1608,11 @@ class _Pacer:
         if at > now:
             time.sleep(at - now)
 
+    def due(self) -> float:
+        """Seconds until this pace allows the next call."""
+        with self.lock:
+            return max(0.0, self.next_at - time.monotonic())
+
     def throttled(self):
         with self.lock:
             self.interval = min(self.interval * 2, 10.0)
@@ -1803,9 +1808,10 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
             def get_logs(topics, lo, hi):
                 """All logs for [lo, hi]; halves oversized ranges. None on failure.
 
-                Every call waits for its node's shared pacer, so N workers
-                together keep that pace. A refused call is repeated on the next
-                node; a 429 slows the node's pacer and never splits the range.
+                Each call goes to the node whose pace allows it soonest, in turn
+                when several do, so a throttled node cools down without holding a
+                worker. A refused call moves on to another node; a 429 slows the
+                node's pacer and never splits the range.
                 """
                 stack, out = [(lo, hi)], []
                 while stack:
@@ -1815,9 +1821,11 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                     logs = None
                     err = None
                     throttles = errors = 0
-                    node = next(turn)
+                    first, refused = next(turn), None
                     while errors < 6 and throttles < BULK_LOG_THROTTLE_TRIES:
-                        url, pacer = nodes[node % len(nodes)]
+                        node = min((i for i in range(len(nodes)) if i != refused or len(nodes) == 1),
+                                   key=lambda i: (nodes[i][1].due(), (i - first) % len(nodes)))
+                        url, pacer = nodes[node]
                         pacer.wait()
                         try:
                             logs = _rpc(c, url, "eth_getLogs", params)
@@ -1827,7 +1835,7 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                             err = e
                             if _oversized_range(e):
                                 break
-                            node += 1
+                            refused = node
                             resp = getattr(e, "response", None)
                             # back off only once every node has refused
                             if resp is not None and resp.status_code == 429:

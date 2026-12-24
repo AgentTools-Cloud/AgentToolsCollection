@@ -200,14 +200,14 @@ class SpareNodeTests(unittest.TestCase):
 
     FIRST = 9999 - 4320  # start of the first window of the sweep below
 
-    def run_bulk(self, refuse):
+    def run_bulk(self, refuse, head=9999, days=0.1, clock=None):
         import json
         calls = []
 
         def handler(request):
             body = json.loads(request.content)
             if body["method"] == "eth_blockNumber":
-                return httpx.Response(200, json={"result": hex(9999)})
+                return httpx.Response(200, json={"result": hex(head)})
             if body["method"] == "eth_getBlockByNumber":
                 return httpx.Response(200, json={"result": {"timestamp": "0x0"}})
             lo = int(body["params"][0]["fromBlock"], 16)
@@ -218,13 +218,15 @@ class SpareNodeTests(unittest.TestCase):
                 {"topics": [crawlers._TRANSFER_TOPIC, crawlers._topic_addr("0x%040x" % lo),
                             crawlers._topic_addr(PAYTO)]}]})
 
+        sleep, monotonic = clock or (None, crawlers.time.monotonic)
         cfg = {"base": ("https://rpc.invalid", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 2.0, 1000, 4000)}
         with patch.object(crawlers, "BULK_LOG_CHAINS", cfg), \
                 patch.dict(crawlers.BULK_LOG_SPARE_RPCS, {"base": ("https://spare.invalid",)}), \
                 patch.dict(crawlers.BULK_LOG_WORKERS, {"base": 1}), \
-                patch.object(crawlers.time, "sleep"), \
+                patch.object(crawlers.time, "sleep", sleep or (lambda _s: None)), \
+                patch.object(crawlers.time, "monotonic", monotonic), \
                 patch.object(crawlers.httpx, "Client", side_effect=_client_with(handler)):
-            results, ok = crawlers.fetch_chain_activity_bulk([PAYTO], chain="base", days=0.1)
+            results, ok = crawlers.fetch_chain_activity_bulk([PAYTO], chain="base", days=days)
         return results, ok, calls
 
     def test_a_throttled_node_is_covered_by_the_other(self):
@@ -232,6 +234,15 @@ class SpareNodeTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(results[PAYTO.lower()]["tx"], 5)
         self.assertEqual({lo for host, lo in calls if host == "spare.invalid"}, {lo for _h, lo in calls})
+
+    def test_a_node_that_keeps_refusing_is_left_to_cool_down(self):
+        results, ok, calls = self.run_bulk(lambda host, lo, n: host == "rpc.invalid",
+                                           head=99999, days=50000 * 2.0 / 86400, clock=_fake_clock())
+        self.assertTrue(ok)
+        windows = results[PAYTO.lower()]["tx"]
+        self.assertGreaterEqual(windows, 50)
+        # asked now and then, not for every other window
+        self.assertLess(sum(1 for host, _lo in calls if host == "rpc.invalid"), windows // 5)
 
     def test_a_window_refused_everywhere_is_read_again_after_the_batch(self):
         tries = crawlers.BULK_LOG_THROTTLE_TRIES
