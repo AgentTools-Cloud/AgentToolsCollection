@@ -105,7 +105,8 @@
   <p class="text-xs text-slate-500 mb-3">
     Pay this endpoint once from your own wallet (Base USDC, up to $1.00) and we call it and record what came back.
     Your wallet pays the listed recipient directly; Agent Tools never holds funds. Sponsored checks prove delivery; they do not count as demand.
-    A metered price first needs a one-time Permit2 approval transaction (gas in ETH on Base).
+    A metered price first needs a Permit2 approval for the quoted amount, sent as its own transaction
+    (gas in ETH on Base), unless your wallet already allows that much.
   </p>
   <button type="button" id="pv-start" data-slug="{{ svc.slug }}"
           class="rounded bg-slate-900 text-white px-3 py-1.5 text-sm">Verify with my wallet</button>
