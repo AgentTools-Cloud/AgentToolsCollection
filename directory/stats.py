@@ -1155,6 +1155,10 @@ def compute(conn, now: int | None = None) -> dict:
         snap["adoption"] = {"available": False}
     from . import stats_insights
     snap.update(stats_insights.compute_all(conn, now))
+    # An unfinished Base read leaves too few paid addresses to count anything from.
+    if snap["onchain"].get("reason") == "base_incomplete":
+        for key in ("earners", "payment_patterns"):
+            snap[key] = {"available": False, "reason": "base_incomplete"}
     kpis = headline_kpis(f, snap["readiness"])
     snap["ready_beyond_funnel"] = {kind: kpis[kind]["ready"] - f[kind][4]["count"] for kind in KINDS}
     try:

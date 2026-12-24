@@ -2193,6 +2193,10 @@ def onchain_plan(limit=None, stale_days=3, refresh_all=False, now=None) -> dict:
             "orphaned": len(orphaned)}
 
 
+# Addresses in a row an indexer may refuse before the rest of its chain is skipped.
+ONCHAIN_REFUSAL_LIMIT = 50
+
+
 def onchain_measure(work, rate=1.2, after_chain=None) -> dict:
     """Query every (chain, payTo) in `work`; {(chain, address): result}.
 
@@ -2208,10 +2212,18 @@ def onchain_measure(work, rate=1.2, after_chain=None) -> dict:
              len(work), len(by_chain), by_chain)
 
     def per_address(keys, label):
-        done = 0
+        done = refused = 0
         for key in keys:
             ch, pt = key
+            if refused >= ONCHAIN_REFUSAL_LIMIT:
+                # The indexer turns everything away; the rest fail the same way.
+                results[key] = {"tx": 0, "payers": 0, "ok": False, "capped": False}
+                continue
             results[key] = crawlers.fetch_payto_activity(pt, chain=ch)
+            refused = 0 if results[key].get("ok") else refused + 1
+            if refused == ONCHAIN_REFUSAL_LIMIT:
+                log.warning("onchain: %s refused %d addresses in a row, not asking about the rest of %d",
+                            label, refused, len(keys))
             done += 1
             if done % 50 == 0:
                 log.info("onchain progress (%s): %d/%d addresses", label, done, len(keys))

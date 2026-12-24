@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import logging
 import random
@@ -1534,6 +1535,15 @@ BULK_LOG_CHAINS = {
     "arc": ("https://rpc.mainnet.arc.io",
             "0x3600000000000000000000000000000000000000", 0.5, 10000, 400),
 }
+# Nodes used besides the one above: calls rotate over them, each at its own pace,
+# and a refused call goes to the next. Tenderly alone throttled the whole Base
+# sweep of 12-22 and 12-23 before it finished; publicnode returned the same logs
+# over 24 windows and took 900 calls without a 429 (2026-12-24).
+BULK_LOG_SPARE_RPCS = {"base": ("https://base-rpc.publicnode.com",)}
+# A window refused after all its tries is read once more when the batch is done;
+# more than this many means the nodes are down and the sweep stops at once.
+BULK_LOG_MAX_FAILED = 20
+BULK_LOG_RETRY_PAUSE = 600
 # Minimum seconds between eth_getLogs calls for nodes that throttle bursts.
 BULK_LOG_MIN_INTERVAL = {"arc": 2.0, "hyperevm": 1.0, "base": 0.35}
 # eth_getLogs calls in flight per chain. Tenderly's public Base gateway served
@@ -1720,14 +1730,28 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
         with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=60.0,
                                                 write=10.0, pool=10.0),
                           headers={"User-Agent": UA}) as c:
-            head = (int(block_range[1]) if block_range else
-                    int(_rpc(c, rpc_url, "eth_blockNumber", []), 16))
+            urls = [rpc_url, *BULK_LOG_SPARE_RPCS.get(chain, ())]
+            if block_range:
+                head = int(block_range[1])
+            else:
+                heads = {}
+                for url in urls:
+                    try:
+                        heads[url] = int(_rpc(c, url, "eth_blockNumber", []), 16)
+                    except Exception as e:
+                        log.warning("onchain bulk %s: %s does not answer: %r", chain, urlparse(url).hostname, e)
+                if not heads:
+                    raise RuntimeError("no node answers")
+                # End at a block every node has; one more than 10 minutes behind is left out.
+                lag = int(600 / block_secs)
+                urls = [u for u in heads if heads[u] >= max(heads.values()) - lag]
+                head = min(heads[u] for u in urls)
             # Measure the chain's real block time; a stale constant would skew the 30-day window.
             t_head = time.time()
             try:
                 probe = min(head, 100000)
-                t_head = int(_rpc(c, rpc_url, "eth_getBlockByNumber", [hex(head), False])["timestamp"], 16)
-                t_old = int(_rpc(c, rpc_url, "eth_getBlockByNumber", [hex(head - probe), False])["timestamp"], 16)
+                t_head = int(_rpc(c, urls[0], "eth_getBlockByNumber", [hex(head), False])["timestamp"], 16)
+                t_old = int(_rpc(c, urls[0], "eth_getBlockByNumber", [hex(head - probe), False])["timestamp"], 16)
                 if probe and t_head > t_old:
                     block_secs = (t_head - t_old) / probe
             except Exception as e:
@@ -1744,7 +1768,8 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
             log.info("onchain bulk %s: %d addresses, %d windows, %d calls",
                      chain, len(wanted), len(windows), total)
 
-            pacer = _Pacer(rate)
+            nodes = [(url, _Pacer(rate)) for url in urls]
+            turn = itertools.count()
 
             def fetch_window(topics, lo, hi):
                 """Transfers for [lo, hi], each marked authorized or not.
@@ -1778,9 +1803,9 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
             def get_logs(topics, lo, hi):
                 """All logs for [lo, hi]; halves oversized ranges. None on failure.
 
-                Every call waits for the shared pacer, so N workers together
-                keep the chain's pace. A 429 slows the pacer and retries the
-                same range; only other failures split it.
+                Every call waits for its node's shared pacer, so N workers
+                together keep that pace. A refused call is repeated on the next
+                node; a 429 slows the node's pacer and never splits the range.
                 """
                 stack, out = [(lo, hi)], []
                 while stack:
@@ -1790,24 +1815,30 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                     logs = None
                     err = None
                     throttles = errors = 0
+                    node = next(turn)
                     while errors < 6 and throttles < BULK_LOG_THROTTLE_TRIES:
+                        url, pacer = nodes[node % len(nodes)]
                         pacer.wait()
                         try:
-                            logs = _rpc(c, rpc_url, "eth_getLogs", params)
+                            logs = _rpc(c, url, "eth_getLogs", params)
                             pacer.ok()
                             break
                         except Exception as e:
                             err = e
                             if _oversized_range(e):
                                 break
+                            node += 1
                             resp = getattr(e, "response", None)
+                            # back off only once every node has refused
                             if resp is not None and resp.status_code == 429:
                                 pacer.throttled()
-                                time.sleep(min(120.0, 5.0 * (2 ** throttles)))
                                 throttles += 1
+                                if throttles % len(nodes) == 0:
+                                    time.sleep(min(120.0, 5.0 * (2 ** (throttles // len(nodes) - 1))))
                             else:
-                                time.sleep(min(30.0, 2 ** errors))
                                 errors += 1
+                                if errors % len(nodes) == 0:
+                                    time.sleep(min(30.0, 2 ** (errors // len(nodes) - 1)))
                     if logs is None:
                         resp = getattr(err, "response", None)
                         if resp is not None and resp.status_code == 429:
@@ -1828,71 +1859,87 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                     out.extend(logs)
                 return out
 
+            def fold(logs):
+                for entry, authorized in logs:
+                    tp = entry.get("topics") or []
+                    if len(tp) < 3:
+                        continue
+                    addr = topic_to_addr.get(tp[2].lower())
+                    if addr is None:
+                        continue
+                    counts[addr]["raw"] += 1
+                    if authorized:
+                        counts[addr]["tx"] += 1
+                        counts[addr]["payers"].add(tp[1].lower())
+                        try:
+                            blk = int(entry.get("blockNumber") or "0x0", 16)
+                            amt = int(entry.get("data") or "0x0", 16)
+                        except (TypeError, ValueError):
+                            continue
+                        day = time.strftime("%Y-%m-%d", time.gmtime(
+                            t_head - (head - blk) * block_secs))
+                        days_ctr[addr][day] += 1
+                        window_ctr[(addr, (blk - start) // block_window)] += 1
+                        amount_sum[addr] += amt
+                        a_ctr = amounts[addr]
+                        if amt in a_ctr or len(a_ctr) < _AMOUNT_KINDS:
+                            a_ctr[amt] += 1
+                        else:
+                            a_ctr[-1] += 1
+                        if blk and (addr not in first_block or blk < first_block[addr]):
+                            first_block[addr] = blk
+
             done = 0
             for batch in batches:
                 topics = [_TRANSFER_TOPIC, None,
                           [_topic_addr(a) for a in batch]]
                 spans = iter([(lo, min(lo + block_window - 1, head))
                               for lo in windows])
+                failed = []
                 # Windows are independent; a few in flight hide node latency.
                 # Results are folded in on this thread only. Submission is
                 # bounded: a completed future holds its whole log list, so
                 # queueing every window at once kept all 13k results alive and
                 # the 2026-11-13 run was OOM-killed at 2.6 GB.
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    pending: set = set()
+                    pending: dict = {}
 
                     def fill():
                         while len(pending) < workers * 2:
                             nxt = next(spans, None)
                             if nxt is None:
                                 return
-                            pending.add(pool.submit(fetch_window, topics, *nxt))
+                            pending[pool.submit(fetch_window, topics, *nxt)] = nxt
 
                     fill()
                     while pending:
-                        finished, rest = wait(pending, return_when=FIRST_COMPLETED)
-                        pending.clear()
-                        pending.update(rest)
+                        finished, _rest = wait(pending, return_when=FIRST_COMPLETED)
                         for fut in finished:
+                            span = pending.pop(fut)
                             logs = fut.result()
                             if logs is None:
-                                for f in pending:
-                                    f.cancel()
-                                return {}, False
-                            for entry, authorized in logs:
-                                tp = entry.get("topics") or []
-                                if len(tp) < 3:
-                                    continue
-                                addr = topic_to_addr.get(tp[2].lower())
-                                if addr is None:
-                                    continue
-                                counts[addr]["raw"] += 1
-                                if authorized:
-                                    counts[addr]["tx"] += 1
-                                    counts[addr]["payers"].add(tp[1].lower())
-                                    try:
-                                        blk = int(entry.get("blockNumber") or "0x0", 16)
-                                        amt = int(entry.get("data") or "0x0", 16)
-                                    except (TypeError, ValueError):
-                                        continue
-                                    day = time.strftime("%Y-%m-%d", time.gmtime(
-                                        t_head - (head - blk) * block_secs))
-                                    days_ctr[addr][day] += 1
-                                    window_ctr[(addr, (blk - start) // block_window)] += 1
-                                    amount_sum[addr] += amt
-                                    a_ctr = amounts[addr]
-                                    if amt in a_ctr or len(a_ctr) < _AMOUNT_KINDS:
-                                        a_ctr[amt] += 1
-                                    else:
-                                        a_ctr[-1] += 1
-                                    if blk and (addr not in first_block or blk < first_block[addr]):
-                                        first_block[addr] = blk
+                                failed.append(span)
+                                if len(failed) > BULK_LOG_MAX_FAILED:
+                                    for f in pending:
+                                        f.cancel()
+                                    return {}, False
+                                continue
+                            fold(logs)
                             done += 1
                             if done % 200 == 0:
                                 log.info("onchain bulk %s: %d/%d windows",
                                          chain, done, total)
                         fill()
+                if failed:
+                    log.warning("onchain bulk %s: %d windows refused, reading them again in %ds",
+                                chain, len(failed), BULK_LOG_RETRY_PAUSE)
+                    time.sleep(BULK_LOG_RETRY_PAUSE)
+                    for span in failed:
+                        logs = fetch_window(topics, *span)
+                        if logs is None:
+                            return {}, False
+                        fold(logs)
+                        done += 1
     except Exception as e:
         log.warning("onchain bulk %s sweep failed: %r", chain, e)
         return {}, False

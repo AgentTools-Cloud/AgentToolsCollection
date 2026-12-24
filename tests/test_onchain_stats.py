@@ -52,7 +52,7 @@ class OnchainStatsTests(TemporaryDatabaseTestCase):
             later = self.now + 8 * 86400
             self.assertEqual(stats.onchain_demand(c, later), {"available": False})
 
-    def test_page_renders_the_card(self):
+    def render(self, snap):
         from pathlib import Path
         from jinja2 import Environment, FileSystemLoader
         root = Path(__file__).resolve().parent.parent
@@ -60,20 +60,34 @@ class OnchainStatsTests(TemporaryDatabaseTestCase):
         env.globals.update(build_version="t", current_user=lambda r: None,
                            may_edit_listing=lambda *a: False, url_host=lambda u: u)
         env.filters["num"] = lambda v: f"{v:,}" if isinstance(v, int) else v
-        with db.connect() as c:
-            snap = stats.compute(c, self.now)
 
         class Req:
             class url:
                 path = "/stats"
         kpis = {m: {"value": snap["kpis"]["all"][m], "series": [], "delta": None}
                 for m in ("indexed", "reachable", "verified", "ready")}
-        html = env.get_template("stats.html").render(
+        return env.get_template("stats.html").render(
             request=Req, snap=snap, view="all", period=30, kpis=kpis,
             headlines=stats.headlines(snap, "all"), history_days=1, first_day=None,
             kinds=list(stats.KINDS), kind_label=stats.KIND_LABEL)
+
+    def test_page_renders_the_card(self):
+        with db.connect() as c:
+            snap = stats.compute(c, self.now)
+        html = self.render(snap)
         self.assertIn('id="onchain"', html)
         self.assertIn("1 Solana addresses are not measured", html)
+
+    def test_sellers_are_not_counted_while_base_is_mostly_unmeasured(self):
+        with db.writer() as c:
+            for i in range(30):
+                c.execute("INSERT INTO service_paytos VALUES(?,?,?,?,?)",
+                          (3, "base", f"0xun{i}", self.now, self.now))
+        with db.connect() as c:
+            snap = stats.compute(c, self.now)
+        for key in ("earners", "payment_patterns"):
+            self.assertEqual(snap[key], {"available": False, "reason": "base_incomplete"}, key)
+        self.assertEqual(self.render(snap).count("the Base on-chain read has not completed"), 2)
 
     def test_card_is_withheld_while_base_is_mostly_unmeasured(self):
         with db.writer() as c:

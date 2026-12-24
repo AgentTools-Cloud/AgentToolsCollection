@@ -195,6 +195,72 @@ class BulkSweepThrottleTests(unittest.TestCase):
         self.assertEqual(results[PAYTO.lower()]["tx"], 1)
 
 
+class SpareNodeTests(unittest.TestCase):
+    """Base has a second node: a refused call goes there, and a window both refused is read again."""
+
+    FIRST = 9999 - 4320  # start of the first window of the sweep below
+
+    def run_bulk(self, refuse):
+        import json
+        calls = []
+
+        def handler(request):
+            body = json.loads(request.content)
+            if body["method"] == "eth_blockNumber":
+                return httpx.Response(200, json={"result": hex(9999)})
+            if body["method"] == "eth_getBlockByNumber":
+                return httpx.Response(200, json={"result": {"timestamp": "0x0"}})
+            lo = int(body["params"][0]["fromBlock"], 16)
+            calls.append((request.url.host, lo))
+            if refuse(request.url.host, lo, sum(1 for _h, seen in calls if seen == lo)):
+                return httpx.Response(429, json={})
+            return httpx.Response(200, json={"result": [
+                {"topics": [crawlers._TRANSFER_TOPIC, crawlers._topic_addr("0x%040x" % lo),
+                            crawlers._topic_addr(PAYTO)]}]})
+
+        cfg = {"base": ("https://rpc.invalid", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 2.0, 1000, 4000)}
+        with patch.object(crawlers, "BULK_LOG_CHAINS", cfg), \
+                patch.dict(crawlers.BULK_LOG_SPARE_RPCS, {"base": ("https://spare.invalid",)}), \
+                patch.dict(crawlers.BULK_LOG_WORKERS, {"base": 1}), \
+                patch.object(crawlers.time, "sleep"), \
+                patch.object(crawlers.httpx, "Client", side_effect=_client_with(handler)):
+            results, ok = crawlers.fetch_chain_activity_bulk([PAYTO], chain="base", days=0.1)
+        return results, ok, calls
+
+    def test_a_throttled_node_is_covered_by_the_other(self):
+        results, ok, calls = self.run_bulk(lambda host, lo, n: host == "rpc.invalid")
+        self.assertTrue(ok)
+        self.assertEqual(results[PAYTO.lower()]["tx"], 5)
+        self.assertEqual({lo for host, lo in calls if host == "spare.invalid"}, {lo for _h, lo in calls})
+
+    def test_a_window_refused_everywhere_is_read_again_after_the_batch(self):
+        tries = crawlers.BULK_LOG_THROTTLE_TRIES
+        results, ok, calls = self.run_bulk(lambda host, lo, n: lo == self.FIRST and n <= tries)
+        self.assertTrue(ok)
+        self.assertEqual(results[PAYTO.lower()]["tx"], 5)
+        self.assertEqual(calls[-1][1], self.FIRST)
+        self.assertEqual(sum(1 for _h, lo in calls if lo == self.FIRST), tries + 1)
+
+
+class RefusingIndexerTests(unittest.TestCase):
+    def measure(self, answer):
+        work = [("polygon", "0x%040x" % i) for i in range(120)]
+        with patch.object(jobs.crawlers, "BULK_LOG_CHAINS", {}), \
+                patch.object(jobs.crawlers, "fetch_payto_activity", side_effect=answer) as asked, \
+                patch.object(jobs.time, "sleep"):
+            results = jobs.onchain_measure(work)
+        return asked.call_count, results
+
+    def test_a_chain_that_refuses_everything_is_not_asked_about_every_address(self):
+        calls, results = self.measure(lambda pt, chain: {"tx": 0, "payers": 0, "ok": False, "capped": False})
+        self.assertEqual(calls, jobs.ONCHAIN_REFUSAL_LIMIT)
+        self.assertEqual(len(results), 120)
+        self.assertFalse(any(r["ok"] for r in results.values()))
+        # an answer now and then keeps every address asked
+        calls, _results = self.measure(lambda pt, chain: {"tx": 0, "payers": 0, "ok": pt.endswith("0"), "capped": False})
+        self.assertEqual(calls, 120)
+
+
 class IncrementalWriteTests(TemporaryDatabaseTestCase):
     def setUp(self):
         super().setUp()
@@ -572,7 +638,8 @@ class ThrottleNoSplitTests(unittest.TestCase):
                 patch.object(crawlers.httpx, "Client", side_effect=_client_with(handler)):
             _results, ok = crawlers.fetch_chain_activity_bulk([PAYTO], chain="base", days=500 / 86400)
         self.assertFalse(ok)
-        self.assertEqual(len(ranges), crawlers.BULK_LOG_THROTTLE_TRIES)
+        # its tries during the sweep, and as many again when it is read once more
+        self.assertEqual(len(ranges), 2 * crawlers.BULK_LOG_THROTTLE_TRIES)
         self.assertEqual(len(set(ranges)), 1)          # same window every time
 
     def test_pacer_is_shared_and_backs_off(self):
