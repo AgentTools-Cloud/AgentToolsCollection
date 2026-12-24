@@ -1545,13 +1545,11 @@ BULK_LOG_SPARE_RPCS = {"base": ("https://base-rpc.publicnode.com",)}
 BULK_LOG_MAX_FAILED = 20
 BULK_LOG_RETRY_PAUSE = 600
 # Minimum seconds between eth_getLogs calls for nodes that throttle bursts.
-BULK_LOG_MIN_INTERVAL = {"arc": 2.0, "hyperevm": 1.0, "base": 0.35}
-# eth_getLogs calls in flight per chain. Tenderly's public Base gateway served
-# 4 concurrent calls at ~4.3/s without a 429 on 2026-11-13, but the 11-13 and
-# 11-14 production runs still hit sustained 429s and abandoned the sweep; the
-# request rate is now paced by one limiter shared by all workers (see
-# _Pacer), and 2 workers are enough to hide node latency at that pace.
-BULK_LOG_WORKERS = {"base": 2}
+BULK_LOG_MIN_INTERVAL = {"arc": 2.0, "hyperevm": 1.0, "base": 0.2}
+# eth_getLogs calls in flight per chain. Each node has its own pace (see _Pacer),
+# which widens on 429. publicnode took 1,000 Base calls at 5/s with 4 in flight
+# on top of a running sweep (2026-12-24).
+BULK_LOG_WORKERS = {"base": 4}
 # Attempts per window when the node answers 429 (each waits longer); a 429 is
 # never answered by splitting the range, which would only add requests.
 BULK_LOG_THROTTLE_TRIES = 10
