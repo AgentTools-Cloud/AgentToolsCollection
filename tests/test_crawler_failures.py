@@ -764,6 +764,50 @@ class CrawlerFailureTests(unittest.TestCase):
             result = crawlers.probe_health(endpoint, inspect_payment=False)
         self.assertEqual((result["status"], result["http_status"]), ("down", 404))
 
+    def test_probe_health_input_error_asks_the_way_the_seller_publishes(self):
+        endpoint = "https://api.example.test/v1/quote"
+        quote, example = self._QUOTE, {"table": "sku\n001", "format": "csv"}
+        paid = {"paths": {"/v1/quote": {"post": {"responses": {"402": {}}, "requestBody": {"content": {
+            "application/json": {"example": example}}}}}}}
+        unpaid = {"paths": {"/v1/quote": {"post": {"responses": {"200": {}}, "requestBody": {"content": {
+            "application/json": {"example": example}}}}}}}
+        cases = (  # GET answer, /openapi.json -> verdict, bodies POSTed
+            (402, None, ("ok", 402), [{}]),
+            (405, paid, ("ok", 402), [{}, example]),
+            # a route that is not declared as paid is never sent the example
+            (405, unpaid, ("degraded", 400), [{}]),
+        )
+        for get_answer, document, expected, posted in cases:
+            with self.subTest(get=get_answer, paid=document is paid):
+                crawlers._WK_CACHE.clear()
+                sent = []
+
+                class Client:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_args):
+                        return False
+
+                    def head(self, _url):
+                        return _Response(405)
+
+                    def get(self, url):
+                        if url.endswith("/openapi.json"):
+                            return _Response(200, document) if document else _Response(404)
+                        if url == endpoint:
+                            return _Response(get_answer, quote if get_answer == 402 else None)
+                        return _Response(404)
+
+                    def post(self, _url, json):
+                        sent.append(json)
+                        return _Response(402, quote) if json == example else _Response(400, {"error": "missing fields"})
+
+                with patch.object(crawlers.httpx, "Client", return_value=Client()):
+                    result = crawlers.probe_health(endpoint, method_hint="POST")
+                self.assertEqual((result["status"], result["http_status"]), expected)
+                self.assertEqual(sent, posted)
+
     def test_probe_health_input_required_is_degraded_not_down(self):
         for code in (400, 422):
             endpoint = "https://api.example.test/ask"

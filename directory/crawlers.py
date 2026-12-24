@@ -963,6 +963,55 @@ def _quote_by_get(c, url):
     return (r, started) if r.status_code == 402 else None
 
 
+def _openapi_example(client, url: str, origin: str) -> dict | None:
+    """The request example /openapi.json publishes for this POST route, where it declares the route as paid."""
+    status, doc = fetch_well_known(client, origin + "/openapi.json", expected_origin=origin)
+    if status != 200 or not isinstance(doc, dict):
+        return None
+
+    def node_at(node) -> dict:
+        for _ in range(5):
+            if not (isinstance(node, dict) and str(node.get("$ref") or "").startswith("#/")):
+                break
+            target = doc
+            for part in str(node["$ref"])[2:].split("/"):
+                target = target.get(part) if isinstance(target, dict) else None
+            node = target
+        return node if isinstance(node, dict) else {}
+
+    op = node_at(node_at(node_at(doc.get("paths")).get(urlparse(url).path or "/")).get("post"))
+    # Only a route declared as paid is sent an example: on a free one the request would be carried out.
+    if not (op.get("x-payment-info") or "402" in node_at(op.get("responses"))):
+        return None
+    media = node_at(node_at(node_at(op.get("requestBody")).get("content")).get("application/json"))
+    examples = media.get("examples")
+    named = [node_at(e).get("value") for e in examples.values()] if isinstance(examples, dict) else []
+    for body in [media.get("example"), *named, node_at(media.get("schema")).get("example")]:
+        if isinstance(body, dict) and body and len(json.dumps(body)) <= 16 * 1024:
+            return body
+    return None
+
+
+def _quote_after_input_error(client, url: str, origin: str) -> dict | None:
+    """A POST route that checks its input before it quotes answered a bare POST with an input error. Ask it the
+    other ways its seller publishes: an unpaid GET, then the request example of /openapi.json. Only a usable 402
+    counts; None leaves the first answer standing (Nexus Data Tools, 2026-12-24)."""
+    started = time.monotonic()
+    try:
+        r = _request_same_origin(client, "GET", url, origin)
+        if not (r.status_code == 402 and _valid_payment(_challenge_payment(r, url))):
+            body = _openapi_example(client, url, origin)
+            if body is None:
+                return None
+            started = time.monotonic()
+            r = _request_same_origin(client, "POST", url, origin, json_body=body)
+            if not (r.status_code == 402 and _valid_payment(_challenge_payment(r, url))):
+                return None
+    except Exception:  # noqa: BLE001 - no answer changes nothing
+        return None
+    return _health_ok(r, int((time.monotonic() - started) * 1000))
+
+
 def probe_health(url, well_known=None, inspect_payment=True,
                  method_hint: str | None = None,
                  post_body: dict | list | None = None):
@@ -992,7 +1041,10 @@ def probe_health(url, well_known=None, inspect_payment=True,
         except Exception:
             return None
         if rp.status_code < 400 or rp.status_code == 402 or _input_error(rp):
-            return _post_health(rp, url, int((time.monotonic() - t1) * 1000))
+            dt = int((time.monotonic() - t1) * 1000)
+            if _input_error(rp):
+                return _quote_after_input_error(c, url, origin) or _post_health(rp, url, dt)
+            return _post_health(rp, url, dt)
         return None
 
     try:
@@ -1027,6 +1079,8 @@ def probe_health(url, well_known=None, inspect_payment=True,
                     return {"status": "down", "latency_ms": None,
                             "http_status": None, "x402": False}
                 dt = int((time.monotonic() - t0) * 1000)
+                if post_body is None and _input_error(r):
+                    return _quote_after_input_error(c, url, origin) or _post_health(r, url, dt)
                 return _post_health(r, url, dt)
             for t in targets:
                 if not t:
@@ -1167,6 +1221,8 @@ def probe_health(url, well_known=None, inspect_payment=True,
                     dt = int((time.monotonic() - t0) * 1000)
                     sc = r.status_code
                     if method == "POST" and not isinstance(advertised.get("probe_body"), dict):
+                        if _input_error(r):
+                            return _quote_after_input_error(c, url, origin) or _post_health(r, url, dt)
                         return _post_health(r, url, dt)
                     if sc == 402:
                         return _health_ok(r, dt)
