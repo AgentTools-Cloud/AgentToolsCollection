@@ -1739,12 +1739,14 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
             if block_range:
                 head = int(block_range[1])
             else:
-                heads = {}
+                heads, busy = {}, []
                 for url in urls:
                     try:
                         heads[url] = int(_rpc(c, url, "eth_blockNumber", []), 16)
                     except Exception as e:
                         log.warning("onchain bulk %s: %s does not answer: %r", chain, urlparse(url).hostname, e)
+                        if getattr(getattr(e, "response", None), "status_code", None) == 429:
+                            busy.append(url)
                 if not heads:
                     raise RuntimeError("no node answers")
                 # End at a block every node has; one more than 10 minutes behind is left out.
@@ -1774,6 +1776,10 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                      chain, len(wanted), len(windows), total)
 
             nodes = [(url, _Pacer(rate)) for url in urls]
+            # A node that was only throttled at the start stays, slowed down.
+            for url in busy:
+                nodes.append((url, _Pacer(rate)))
+                nodes[-1][1].throttled()
             turn = itertools.count()
 
             def fetch_window(topics, lo, hi):

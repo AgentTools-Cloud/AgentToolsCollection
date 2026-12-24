@@ -200,13 +200,15 @@ class SpareNodeTests(unittest.TestCase):
 
     FIRST = 9999 - 4320  # start of the first window of the sweep below
 
-    def run_bulk(self, refuse, head=9999, days=0.1, clock=None):
+    def run_bulk(self, refuse, head=9999, days=0.1, clock=None, busy_at_start=()):
         import json
         calls = []
 
         def handler(request):
             body = json.loads(request.content)
             if body["method"] == "eth_blockNumber":
+                if request.url.host in busy_at_start:
+                    return httpx.Response(429, json={})
                 return httpx.Response(200, json={"result": hex(head)})
             if body["method"] == "eth_getBlockByNumber":
                 return httpx.Response(200, json={"result": {"timestamp": "0x0"}})
@@ -243,6 +245,12 @@ class SpareNodeTests(unittest.TestCase):
         self.assertGreaterEqual(windows, 50)
         # asked now and then, not for every other window
         self.assertLess(sum(1 for host, _lo in calls if host == "rpc.invalid"), windows // 5)
+
+    def test_a_node_throttled_only_at_the_start_still_takes_part(self):
+        results, ok, calls = self.run_bulk(lambda host, lo, n: False, head=99999, days=50000 * 2.0 / 86400,
+                                           clock=_fake_clock(), busy_at_start=("rpc.invalid",))
+        self.assertTrue(ok)
+        self.assertIn("rpc.invalid", {host for host, _lo in calls})
 
     def test_a_window_refused_everywhere_is_read_again_after_the_batch(self):
         tries = crawlers.BULK_LOG_THROTTLE_TRIES
