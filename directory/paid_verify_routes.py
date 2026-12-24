@@ -40,10 +40,15 @@ async def prepare_verification(slug: str, body: PrepareIn, request: Request):
     """Quote a sponsored paid verification of an x402 service.
 
     Fetches the service's live 402 quote using GET or its declared JSON POST
-    `probe_body`, and accepts only x402 v2, `exact`, Base USDC (`eip155:8453`),
-    at most $1.00. Returns the request method/body hash and `typed_data`: an EIP-712
-    `TransferWithAuthorization` (EIP-3009) whose `to` is the service's own payTo.
-    Sign it with `payer` and call `/api/v1/paid-verifications/{id}/execute`
+    `probe_body`, and accepts only x402 v2 Base USDC (`eip155:8453`) at most $1.00,
+    under `exact` or, for a metered price, `upto` (Permit2). Returns the request
+    method/body hash and `typed_data` whose recipient is the service's own payTo:
+    an EIP-712 `TransferWithAuthorization` (EIP-3009) for `exact`, a Permit2
+    `PermitWitnessTransferFrom` of at most the quoted amount for `upto`.
+    For `upto`, if the payer has not let Permit2 move that much USDC yet, the
+    answer is 200 with `approval_required` and the approve transaction to send
+    first (the payer pays its gas); quote again once it is mined.
+    Sign with `payer` and call `/api/v1/paid-verifications/{id}/execute`
     before `valid_before`. Non-custodial: funds never pass through Agent Tools.
     Auth: `Authorization: Bearer <api_key>` (mint at `POST /api/v1/keys`, no signup)
     or a signed-in same-origin browser session. At most 3 open verifications per
@@ -63,7 +68,7 @@ async def prepare_verification(slug: str, body: PrepareIn, request: Request):
         out = await run_in_threadpool(paid_verify.prepare, int(user["id"]), svc, body.payer)
     except paid_verify.VerifyError as exc:
         return _error(exc)
-    return JSONResponse(out, status_code=201, headers=_NO_STORE)
+    return JSONResponse(out, status_code=201 if "id" in out else 200, headers=_NO_STORE)
 
 
 @router.post("/api/v1/paid-verifications/{vid}/execute")
@@ -82,6 +87,9 @@ async def execute_verification(vid: str, body: ExecuteIn, request: Request):
     `indeterminate`. `score` (0-100) = delivered 35, verified Base transfer 20,
     price match 10, non-empty 10, well-formed 10, latency 15 (capped at 30
     when not delivered). Wallet signatures and response bodies are not stored.
+    For `upto`, `settled=true` instead requires the x402 upto proxy's settlement in
+    a transaction carrying the authorization's Permit2 nonce and a USDC transfer to
+    payTo of at most the signed amount; `charged_usd` is what was taken.
     """
     user = _user(request)
     try:

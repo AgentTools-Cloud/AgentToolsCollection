@@ -1,8 +1,10 @@
 """Sponsored paid verification: a user pays a listed x402 endpoint, we call it once.
 
-Non-custodial: the user's wallet signs an EIP-3009 authorization whose recipient
-is the listing's own payTo. We only relay that signature in a single request and
-record evidence. We never hold keys, balances or reusable authorizations.
+Non-custodial: the user's wallet signs an authorization whose recipient is the
+listing's own payTo: EIP-3009 for a fixed price, or for a metered one (`upto`) a
+Permit2 authorization of at most the quoted amount. We only relay that signature
+in a single request and record evidence. We never hold keys, balances or reusable
+authorizations.
 """
 from __future__ import annotations
 
@@ -36,8 +38,16 @@ TIMEOUT = httpx.Timeout(connect=8.0, read=30.0, write=10.0, pool=5.0)
 UA = "agent-tools.cloud paid-verification/1 (+https://agent-tools.cloud/about#paid-verification)"
 EVIDENCE_DAYS = 30
 BASE_RPC_URL = os.getenv("PAID_VERIFY_BASE_RPC_URL", "https://base.gateway.tenderly.co")
+# The public Tenderly node throttles this host at times, so a second one backs it up.
+BASE_RPC_URLS = tuple(dict.fromkeys((BASE_RPC_URL, "https://base-rpc.publicnode.com")))
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 AUTHORIZATION_USED_TOPIC = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
+# A metered price (x402 `upto`) is signed as a Permit2 authorization of at most the
+# quoted amount; x402UptoPermit2Proxy moves what the call used to payTo.
+PERMIT2 = "0x000000000022D473030F116dDEE9F6B43aC78BA3"
+UPTO_PROXY = "0x4020A4f3b7b90ccA423B9fabCc0CE57C6C240002"
+SETTLED_TOPICS = ("0x97088ec3606cfe8cc112180570d03fcde05f9b8e1bfef8e27784eaf5dd5691b6",  # Settled()
+                  "0xde5b89d10fc800c459329c382fabfcad0be0ed7e5328e01fae04e507b09ef5d8")  # SettledWithPermit()
 
 TERMINAL = {"succeeded", "delivery_failed", "payment_rejected",
             "failed_before_dispatch", "indeterminate", "expired"}
@@ -56,6 +66,30 @@ TYPES = {
         {"name": "validAfter", "type": "uint256"},
         {"name": "validBefore", "type": "uint256"},
         {"name": "nonce", "type": "bytes32"},
+    ],
+}
+
+PERMIT2_TYPES = {
+    "EIP712Domain": [
+        {"name": "name", "type": "string"},
+        {"name": "chainId", "type": "uint256"},
+        {"name": "verifyingContract", "type": "address"},
+    ],
+    "PermitWitnessTransferFrom": [
+        {"name": "permitted", "type": "TokenPermissions"},
+        {"name": "spender", "type": "address"},
+        {"name": "nonce", "type": "uint256"},
+        {"name": "deadline", "type": "uint256"},
+        {"name": "witness", "type": "Witness"},
+    ],
+    "TokenPermissions": [
+        {"name": "token", "type": "address"},
+        {"name": "amount", "type": "uint256"},
+    ],
+    "Witness": [
+        {"name": "to", "type": "address"},
+        {"name": "facilitator", "type": "address"},
+        {"name": "validAfter", "type": "uint256"},
     ],
 }
 
@@ -251,13 +285,23 @@ def _topic_address(value: str) -> str:
 
 
 def _rpc(method: str, params: list) -> Any:
-    if not BASE_RPC_URL.startswith("https://"):
+    error: Exception | None = None
+    for url in BASE_RPC_URLS:
+        try:
+            return _rpc_at(url, method, params)
+        except (httpx.HTTPError, public_http.UnsafeURL, ValueError) as exc:
+            error = exc
+    raise error
+
+
+def _rpc_at(url: str, method: str, params: list) -> Any:
+    if not url.startswith("https://"):
         raise ValueError("Base RPC must use https")
     with public_http.client(
             timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
             follow_redirects=False,
             headers={"User-Agent": UA, "Content-Type": "application/json"}) as client:
-        response = client.post(BASE_RPC_URL, json={
+        response = client.post(url, json={
             "jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         response.raise_for_status()
         payload = response.json()
@@ -266,8 +310,14 @@ def _rpc(method: str, params: list) -> Any:
     return payload["result"]
 
 
-def verify_onchain_settlement(req: dict, payer: str, nonce: str,
-                              tx_hash: str) -> tuple[bool, str]:
+def verify_onchain_settlement(req: dict, payer: str, nonce: str, tx_hash: str,
+                              details: dict | None = None) -> tuple[bool, str]:
+    """Whether the Base receipt shows this authorization paying payTo.
+
+    `exact`: USDC AuthorizationUsed(payer, nonce) and Transfer(payer, payTo, amount).
+    `upto`: the upto proxy settled in a transaction carrying our Permit2 nonce and
+    paid payTo at most the signed amount; `details` gets what was charged.
+    """
     try:
         chain_id = _rpc("eth_chainId", [])
         if int(str(chain_id or "0"), 16) != BASE_CHAIN_ID:
@@ -279,6 +329,8 @@ def verify_onchain_settlement(req: dict, payer: str, nonce: str,
             return False, "transaction_mismatch"
         if int(str(receipt.get("status") or "0"), 16) != 1 or not receipt.get("blockNumber"):
             return False, "transaction_failed"
+        if req.get("scheme") == "upto":
+            return _upto_settlement(req, payer, nonce, tx_hash, receipt, details)
         payer_topic = _topic_address(payer)
         pay_to_topic = _topic_address(_addr(req.get("payTo")) or "0x" + "0" * 40)
         nonce_topic = str(nonce or "").lower()
@@ -311,6 +363,33 @@ def verify_onchain_settlement(req: dict, payer: str, nonce: str,
         return False, "rpc_error"
 
 
+def _upto_settlement(req: dict, payer: str, nonce: str, tx_hash: str, receipt: dict,
+                     details: dict | None) -> tuple[bool, str]:
+    # The nonce in the calldata ties this transaction to our authorization.
+    tx = _rpc("eth_getTransactionByHash", [tx_hash])
+    if not isinstance(tx, dict) or format(int(nonce, 16), "064x") not in str(tx.get("input") or "").lower():
+        return False, "authorization_not_in_transaction"
+    payer_topic = _topic_address(payer)
+    pay_to_topic = _topic_address(_addr(req.get("payTo")) or "0x" + "0" * 40)
+    settled, charged = False, 0
+    for log in receipt.get("logs") or []:
+        if not isinstance(log, dict) or not isinstance(log.get("topics"), list) or not log["topics"]:
+            continue
+        topics = [str(topic).lower() for topic in log["topics"]]
+        if _addr(log.get("address")) == UPTO_PROXY.lower() and topics[0] in SETTLED_TOPICS:
+            settled = True
+        elif (_addr(log.get("address")) == _addr(req.get("asset")) and len(topics) >= 3
+              and topics[0] == TRANSFER_TOPIC and topics[1] == payer_topic and topics[2] == pay_to_topic):
+            charged += int(str(log.get("data") or "0x0"), 16)
+    if not settled:
+        return False, "settlement_event_missing"
+    if not 0 < charged <= int(str(req.get("amount"))):
+        return False, "transfer_event_mismatch"
+    if details is not None:
+        details["charged_atomic"] = str(charged)
+    return True, "verified"
+
+
 def _b64json(value: str | None) -> dict | None:
     if not value or len(value) > MAX_HEADER_BYTES:
         return None
@@ -331,7 +410,8 @@ def _resource_url(challenge: dict) -> str | None:
 
 
 def select_requirement(challenge: dict, endpoint_url: str) -> dict:
-    """The single Base-USDC exact requirement we are willing to sign, or raise."""
+    """The one Base-USDC requirement we are willing to sign: `exact` (EIP-3009) if
+    offered, else `upto` (Permit2, at most the amount); or raise."""
     if challenge.get("x402Version") != 2:
         raise VerifyError("unsupported_challenge", "Only x402 v2 challenges are supported")
     resource = _resource_url(challenge)
@@ -340,31 +420,34 @@ def select_requirement(challenge: dict, endpoint_url: str) -> dict:
     accepts = challenge.get("accepts")
     if not isinstance(accepts, list):
         raise VerifyError("unsupported_challenge", "The challenge lists no payment options")
-    for req in accepts:
-        if not isinstance(req, dict):
-            continue
-        if (req.get("scheme") != "exact" or req.get("network") != BASE_NETWORK
-                or _addr(req.get("asset")) != BASE_USDC):
-            continue
-        extra = req.get("extra") if isinstance(req.get("extra"), dict) else {}
-        if extra.get("name") != USDC_DOMAIN["name"] or extra.get("version") != USDC_DOMAIN["version"]:
-            continue
-        method = extra.get("assetTransferMethod")
-        if method not in (None, "eip3009"):
-            continue
-        pay_to = _addr(req.get("payTo"))
-        amount = str(req.get("amount") or "")
-        if not pay_to or not amount.isascii() or not amount.isdecimal():
-            continue
-        if not 0 < int(amount) <= MAX_AMOUNT_ATOMIC:
-            raise VerifyError("amount_too_high", "Price exceeds the $1.00 verification limit")
-        timeout = req.get("maxTimeoutSeconds")
-        if not isinstance(timeout, int) or timeout <= 0:
-            continue
-        return {"scheme": "exact", "network": BASE_NETWORK, "asset": req["asset"],
-                "amount": amount, "payTo": req["payTo"], "maxTimeoutSeconds": timeout,
-                "extra": extra}
-    raise VerifyError("unsupported_payment", "No Base USDC exact payment option is offered")
+    for scheme in ("exact", "upto"):
+        for req in accepts:
+            if not isinstance(req, dict):
+                continue
+            if (req.get("scheme") != scheme or req.get("network") != BASE_NETWORK
+                    or _addr(req.get("asset")) != BASE_USDC):
+                continue
+            extra = req.get("extra") if isinstance(req.get("extra"), dict) else {}
+            method = extra.get("assetTransferMethod")
+            if scheme == "exact":
+                if (extra.get("name") != USDC_DOMAIN["name"] or extra.get("version") != USDC_DOMAIN["version"]
+                        or method not in (None, "eip3009")):
+                    continue
+            elif method not in (None, "permit2") or not _addr(extra.get("facilitatorAddress")):
+                continue
+            pay_to = _addr(req.get("payTo"))
+            amount = str(req.get("amount") or "")
+            if not pay_to or not amount.isascii() or not amount.isdecimal():
+                continue
+            if not 0 < int(amount) <= MAX_AMOUNT_ATOMIC:
+                raise VerifyError("amount_too_high", "Price exceeds the $1.00 verification limit")
+            timeout = req.get("maxTimeoutSeconds")
+            if not isinstance(timeout, int) or timeout <= 0:
+                continue
+            return {"scheme": scheme, "network": BASE_NETWORK, "asset": req["asset"],
+                    "amount": amount, "payTo": req["payTo"], "maxTimeoutSeconds": timeout,
+                    "extra": extra}
+    raise VerifyError("unsupported_payment", "No Base USDC exact or upto (Permit2) payment option is offered")
 
 
 def _fetch(url: str, headers: dict | None = None,
@@ -407,7 +490,21 @@ def fetch_challenge(url: str, request: dict | None = None) -> tuple[dict, str]:
     return challenge, _sha(raw)
 
 
+def _permit2_message(req: dict, nonce: str, valid_after: int, valid_before: int) -> dict:
+    return {"permitted": {"token": req["asset"], "amount": req["amount"]}, "spender": UPTO_PROXY,
+            "nonce": str(int(nonce, 16)), "deadline": str(valid_before),
+            "witness": {"to": req["payTo"], "facilitator": req["extra"]["facilitatorAddress"],
+                        "validAfter": str(valid_after)}}
+
+
 def typed_data(req: dict, payer: str, nonce: str, valid_after: int, valid_before: int) -> dict:
+    if req.get("scheme") == "upto":
+        return {
+            "types": PERMIT2_TYPES,
+            "primaryType": "PermitWitnessTransferFrom",
+            "domain": {"name": "Permit2", "chainId": BASE_CHAIN_ID, "verifyingContract": PERMIT2},
+            "message": _permit2_message(req, nonce, valid_after, valid_before),
+        }
     return {
         "types": TYPES,
         "primaryType": "TransferWithAuthorization",
@@ -418,13 +515,57 @@ def typed_data(req: dict, payer: str, nonce: str, valid_after: int, valid_before
     }
 
 
+def payment_payload(req: dict, payer: str, nonce: str, valid_after: int, valid_before: int,
+                    signature: str) -> dict:
+    """The x402 v2 payload that carries what the payer signed."""
+    if req.get("scheme") == "upto":
+        return {"signature": signature, "permit2Authorization": {
+            "from": payer, **_permit2_message(req, nonce, valid_after, valid_before)}}
+    return {"signature": signature,
+            "authorization": typed_data(req, payer, nonce, valid_after, valid_before)["message"]}
+
+
+def _word(address: str) -> str:
+    return "0" * 24 + address[2:].lower()
+
+
+def _allowance(owner: str) -> int:
+    """USDC `owner` lets Permit2 move."""
+    data = "0xdd62ed3e" + _word(owner) + _word(PERMIT2)
+    return int(str(_rpc("eth_call", [{"to": BASE_USDC, "data": data}, "latest"])), 16)
+
+
+def _permit2_approval(payer: str, req: dict) -> dict | None:
+    """A metered price is pulled through Permit2, which the payer's wallet has to
+    allow with a transaction of its own; None once it has."""
+    try:
+        if _allowance(payer) >= int(req["amount"]):
+            return None
+    except (httpx.HTTPError, public_http.UnsafeURL, ValueError, TypeError) as exc:
+        raise VerifyError("rpc_unavailable", "Could not read the Permit2 approval on Base; try again", 502) from exc
+    data = "0x095ea7b3" + _word(PERMIT2) + format(int(req["amount"]), "064x")
+    return {"approval_required": True, "scheme": "upto", "amount_atomic": req["amount"],
+            "amount_usd": int(req["amount"]) / 1e6, "pay_to": req["payTo"], "network": BASE_NETWORK,
+            "approval": {"chain_id": BASE_CHAIN_ID, "to": BASE_USDC, "data": data, "value": "0x0",
+                         "spender": PERMIT2},
+            "message": "This price is metered (x402 upto): send this USDC approval for Permit2 from the "
+                       "payer wallet (gas in ETH on Base), wait until it is mined, then ask for a quote again."}
+
+
+def _to_ints(types: dict, kind: str, value):
+    """Typed data carries uint fields as decimal strings; the encoder wants ints."""
+    if kind.startswith("uint"):
+        return int(value)
+    if kind in types:
+        return {field["name"]: _to_ints(types, field["type"], value[field["name"]]) for field in types[kind]}
+    return value
+
+
 def recover_signer(data: dict, signature: str) -> str | None:
     from eth_account import Account
     from eth_account.messages import encode_typed_data
-    msg = dict(data["message"])
-    for key in ("value", "validAfter", "validBefore"):
-        msg[key] = int(msg[key])
     try:
+        msg = _to_ints(data["types"], data["primaryType"], data["message"])
         signable = encode_typed_data(full_message={**data, "message": msg})
         return Account.recover_message(signable, signature=signature).lower()
     except Exception:
@@ -441,6 +582,10 @@ def prepare(user_id: int, service: dict, payer: str) -> dict:
     request = request_template(service)
     challenge, challenge_hash = fetch_challenge(url, request)
     req = select_requirement(challenge, url)
+    if req["scheme"] == "upto":
+        approval = _permit2_approval(payer_addr, req)
+        if approval:
+            return approval
     now = int(time.time())
     valid_after = now - 60
     valid_before = now + min(VALID_SECONDS, req["maxTimeoutSeconds"] + 60)
@@ -461,7 +606,8 @@ def prepare(user_id: int, service: dict, payer: str) -> dict:
              json.dumps({"version": 1, "payment": req, "request": request},
                         separators=(",", ":")), payer_addr, _addr(req["payTo"]),
              req["amount"], nonce, valid_after, valid_before, now))
-    return {"id": vid, "amount_atomic": req["amount"], "amount_usd": int(req["amount"]) / 1e6,
+    return {"id": vid, "scheme": req["scheme"], "amount_atomic": req["amount"],
+            "amount_usd": int(req["amount"]) / 1e6,
             "pay_to": req["payTo"], "network": BASE_NETWORK, "valid_before": valid_before,
             "request_method": request["method"],
             "request_body_sha256": request["body_sha256"],
@@ -557,18 +703,28 @@ def execute(vid: str, user_id: int, signature: str) -> dict:
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         _finish(vid, status="failed_before_dispatch", failure_code="invalid_challenge")
         raise VerifyError("invalid_challenge", "The live payment challenge is invalid", 409) from exc
-    if int(live["amount"]) != int(req["amount"]) or _addr(live["payTo"]) != _addr(req["payTo"]):
+    if (live["scheme"] != req.get("scheme", "exact") or int(live["amount"]) != int(req["amount"])
+            or _addr(live["payTo"]) != _addr(req["payTo"])
+            or (live["scheme"] == "upto" and _addr(live["extra"].get("facilitatorAddress"))
+                != _addr(req["extra"].get("facilitatorAddress")))):
         _finish(vid, status="failed_before_dispatch", failure_code="quote_changed")
         raise VerifyError("quote_changed", "The endpoint changed its price or recipient; nothing was paid", 409)
+    if req.get("scheme") == "upto":
+        try:
+            approval = _permit2_approval(row["payer"], req)
+        except VerifyError:
+            approval = None   # unreadable now; the seller's facilitator checks it again
+        if approval:
+            _finish(vid, status="failed_before_dispatch", failure_code="permit2_allowance_required")
+            raise VerifyError("permit2_allowance_required",
+                              "The Permit2 approval no longer covers the price; nothing was paid", 409)
 
     payload = {
         "x402Version": 2,
         "accepted": {**req, "amount": live["amount"]},
         "resource": {"url": row["endpoint_url"]},
-        "payload": {"signature": signature, "authorization": {
-            "from": row["payer"], "to": req["payTo"], "value": req["amount"],
-            "validAfter": str(row["valid_after"]), "validBefore": str(row["valid_before"]),
-            "nonce": row["nonce"]}},
+        "payload": payment_payload(req, row["payer"], row["nonce"], row["valid_after"],
+                                   row["valid_before"], signature),
     }
     header = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
     try:
@@ -587,14 +743,20 @@ def execute(vid: str, user_id: int, signature: str) -> dict:
         tx_hash = _tx_hash(receipt.get("transaction") or receipt.get("txHash"))
         settled = False
         settlement_check = "invalid_receipt"
+        details: dict = {}
         if receipt.get("success") is True and tx_hash is not None:
             settled, settlement_check = verify_onchain_settlement(
-                req, row["payer"], row["nonce"], tx_hash)
+                req, row["payer"], row["nonce"], tx_hash, details)
+        elif (req.get("scheme") == "upto" and receipt.get("success") is True
+              and not receipt.get("transaction") and str(receipt.get("amount")) == "0"):
+            # A metered call may cost nothing: no transaction, nothing to check.
+            settlement_check, details = "zero_charge", {"charged_atomic": "0"}
         ctype = (response.headers.get("content-type") or "")[:100]
         points, checks = score(response.status_code, settled, tx_hash, ctype, body, latency, True)
+        checks.update(details)
         checks["settlement_check"] = settlement_check
         checks["settlement_checked_at"] = int(time.time())
-        if response.status_code == 402:
+        if response.status_code in (402, 412):   # 412: Permit2 approval missing
             status = "payment_rejected"
         elif 200 <= response.status_code < 300:
             status = "succeeded"
@@ -636,6 +798,9 @@ def _public(row: dict) -> dict:
     except (TypeError, ValueError, RecursionError):
         out["checks"] = None
     out["amount_usd"] = int(row["amount_atomic"]) / 1e6
+    # For a metered price amount_usd is the signed maximum; this is what was taken.
+    charged = (out["checks"] or {}).get("charged_atomic") if isinstance(out["checks"], dict) else None
+    out["charged_usd"] = int(charged) / 1e6 if charged is not None else None
     out["settled"] = bool(row.get("settled"))
     return out
 
@@ -656,10 +821,12 @@ def _refresh_settlement(vid: str, user_id: int) -> None:
         return
     try:
         req, _ = _stored_requirements(row["requirements"])
+        details: dict = {}
         verified, reason = verify_onchain_settlement(
-            req, row["payer"], row["nonce"], row["tx_hash"])
+            req, row["payer"], row["nonce"], row["tx_hash"], details)
     except VerifyError:
         return
+    checks.update(details)
     checks["settlement_check"] = reason
     checks["settlement_checked_at"] = now
     score_value = int(row.get("score") or 0)

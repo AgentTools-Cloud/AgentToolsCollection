@@ -1347,6 +1347,8 @@ async def prepare_paid_verification(
     You pay the service once from your own wallet (Base USDC, <= $1; funds go
     to its payTo). Sign the returned `typed_data` (EIP-712), then call
     `execute_paid_verification` before `valid_before`. We never sign or hold funds.
+    A metered (`upto`) price may first answer `approval_required`: send that USDC
+    approval for Permit2 from the payer wallet, then call this again.
 
     Auth: API key from POST https://agent-tools.cloud/api/v1/keys, as the
     `Authorization: Bearer` header or `api_key`.

@@ -105,6 +105,7 @@
   <p class="text-xs text-slate-500 mb-3">
     Pay this endpoint once from your own wallet (Base USDC, up to $1.00) and we call it and record what came back.
     Your wallet pays the listed recipient directly; Agent Tools never holds funds. Sponsored checks prove delivery; they do not count as demand.
+    A metered price first needs a one-time Permit2 approval transaction (gas in ETH on Base).
   </p>
   <button type="button" id="pv-start" data-slug="{{ svc.slug }}"
           class="rounded bg-slate-900 text-white px-3 py-1.5 text-sm">Verify with my wallet</button>
@@ -113,13 +114,22 @@
   (function () {
     var btn = document.getElementById('pv-start');
     var out = document.getElementById('pv-status');
+    var USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+    var PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3';
+    var UPTO_PROXY = '0x4020a4f3b7b90cca423b9fabcc0ce57c6c240002';
     function say(t) { out.textContent = t; }
+    function same(a, b) { return String(a || '').toLowerCase() === String(b || '').toLowerCase(); }
     function atomicDigits(value) {
       if (typeof value !== 'string' && !Number.isSafeInteger(value)) return '';
       var digits = String(value);
       if (/[^0-9]/.test(digits)) return '';
       digits = digits.replace(/^0+/, '');
       return digits.length <= 7 && Number(digits) <= 1000000 ? digits : '';
+    }
+    function decimal(atomic) {
+      var digits = atomic.padStart(7, '0');
+      var fraction = digits.slice(-6).replace(/0+$/, '');
+      return digits.slice(0, -6) + (fraction ? '.' + fraction : '');
     }
     async function call(url, body) {
       var r = await fetch(url, {method: 'POST', credentials: 'same-origin',
@@ -129,29 +139,78 @@
       if (!r.ok) throw new Error(d.message || (d.detail && d.detail.message) || d.detail || ('HTTP ' + r.status));
       return d;
     }
+    async function useBase() {
+      try {
+        await window.ethereum.request({method: 'wallet_switchEthereumChain', params: [{chainId: '0x2105'}]});
+      } catch (e) {
+        if (e.code !== 4902) throw e;
+        await window.ethereum.request({method: 'wallet_addEthereumChain', params: [{chainId: '0x2105', chainName: 'Base',
+          nativeCurrency: {name: 'Ether', symbol: 'ETH', decimals: 18}, rpcUrls: ['https://mainnet.base.org'],
+          blockExplorerUrls: ['https://basescan.org']}]});
+      }
+    }
+    // A metered price: the payer lets Permit2 move at most that much, in a transaction of its own.
+    async function approve(q, payer) {
+      var a = q.approval || {}, atomic = atomicDigits(q.amount_atomic);
+      if (!atomic || !same(a.to, USDC) ||
+          !same(a.data, '0x095ea7b3' + PERMIT2.slice(2).padStart(64, '0') + BigInt(atomic).toString(16).padStart(64, '0'))) {
+        throw new Error('The approval does not match the price. Nothing was sent.');
+      }
+      if (!confirm('This price is metered, at most ' + decimal(atomic) + ' USDC. First let Permit2 move that much USDC from your wallet (one Base transaction; you pay its gas in ETH). Continue?')) return false;
+      await useBase();
+      say('Waiting for your wallet to send the approval…');
+      var hash = await window.ethereum.request({method: 'eth_sendTransaction', params: [{from: payer, to: a.to, data: a.data, value: '0x0'}]});
+      say('Waiting for the approval to be mined…');
+      for (var i = 0; i < 90; i++) {
+        var receipt = await window.ethereum.request({method: 'eth_getTransactionReceipt', params: [hash]});
+        if (receipt) {
+          if (receipt.status !== '0x1') throw new Error('The approval transaction failed. Nothing was paid.');
+          return true;
+        }
+        await new Promise(function (r) { setTimeout(r, 2000); });
+      }
+      throw new Error('The approval is not mined yet; try again once it is.');
+    }
     btn.addEventListener('click', async function () {
       if (!window.ethereum) { say('No browser wallet found. Install a wallet that supports Base to continue.'); return; }
       btn.disabled = true;
       try {
         var accounts = await window.ethereum.request({method: 'eth_requestAccounts'});
         var payer = accounts[0];
+        var url = '/api/v1/services/' + encodeURIComponent(btn.dataset.slug) + '/paid-verifications';
         say('Fetching the live price…');
-        var q = await call('/api/v1/services/' + encodeURIComponent(btn.dataset.slug) + '/paid-verifications', {payer: payer});
+        var q = await call(url, {payer: payer});
+        if (q.approval_required) {
+          if (!await approve(q, payer)) { say('Cancelled. Nothing was paid.'); return; }
+          say('Fetching the live price again…');
+          for (var n = 0; n < 3 && q.approval_required; n++) {
+            await new Promise(function (r) { setTimeout(r, 3000); });
+            q = await call(url, {payer: payer});
+          }
+          if (q.approval_required) throw new Error('The approval is not visible yet; try again in a moment. Nothing was paid.');
+        }
+        var upto = q.scheme === 'upto';
         var atomic = atomicDigits(q.amount_atomic);
-        var message = q.typed_data && q.typed_data.message;
-        if (!atomic || !message || atomicDigits(message.value) !== atomic ||
-          !message.to || !q.pay_to || String(message.to).toLowerCase() !== String(q.pay_to).toLowerCase()) {
+        var typed = q.typed_data || {}, message = typed.message || {}, domain = typed.domain || {};
+        var signed = upto
+          ? message.permitted && same(message.permitted.token, USDC) && atomicDigits(message.permitted.amount) === atomic &&
+            same(message.spender, UPTO_PROXY) && message.witness && same(message.witness.to, q.pay_to) &&
+            same(domain.verifyingContract, PERMIT2)
+          : atomicDigits(message.value) === atomic && same(message.to, q.pay_to) && same(domain.verifyingContract, USDC);
+        if (!atomic || !q.pay_to || Number(domain.chainId) !== 8453 || !signed) {
           throw new Error('The quote does not match the wallet authorization. Nothing was signed.');
         }
-        var digits = atomic.padStart(7, '0');
-        var fraction = digits.slice(-6).replace(/0+$/, '');
-        var amount = digits.slice(0, -6) + (fraction ? '.' + fraction : '');
-        if (!confirm('Pay ' + amount + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint?')) { say('Cancelled. Nothing was paid.'); return; }
+        var ask = upto
+          ? 'Authorize at most ' + decimal(atomic) + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint? The seller charges what the call used.'
+          : 'Pay ' + decimal(atomic) + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint?';
+        if (!confirm(ask)) { say('Cancelled. Nothing was paid.'); return; }
+        await useBase();
         say('Waiting for your wallet signature…');
-        var sig = await window.ethereum.request({method: 'eth_signTypedData_v4', params: [payer, JSON.stringify(q.typed_data)]});
+        var sig = await window.ethereum.request({method: 'eth_signTypedData_v4', params: [payer, JSON.stringify(typed)]});
         say('Calling the endpoint once with your payment…');
         var res = await call('/api/v1/paid-verifications/' + q.id + '/execute', {signature: sig});
         say('Result: ' + res.status + '\nHTTP ' + (res.http_status || '—') + ', score ' + (res.score == null ? '—' : res.score) + '/100' +
+            (res.charged_usd == null ? '' : '\nCharged ' + res.charged_usd + ' USDC of at most ' + decimal(atomic)) +
             (res.tx_hash ? '\n' + (res.settled ? 'Verified settlement tx ' : 'Reported tx (not independently verified) ') + res.tx_hash : '') +
             (res.status === 'indeterminate' ? '\nThe call may or may not have settled. It was not retried; check your wallet history.' : ''));
       } catch (e) {

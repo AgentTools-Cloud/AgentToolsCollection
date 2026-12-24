@@ -2815,8 +2815,9 @@ def well_known():
                                   "get_paid_verification"],
                         "auth": "Authorization: Bearer <api_key> header or api_key argument",
                         "signing": "the MCP server never signs; sign typed_data with your own wallet"},
-                "custody": "none: the payer signs an EIP-3009 authorization to the service's own payTo",
-                "limits": {"x402_version": 2, "scheme": "exact", "network": "eip155:8453",
+                "custody": "none: the payer signs an authorization to the service's own payTo (EIP-3009, or Permit2 for upto)",
+                "limits": {"x402_version": 2, "scheme": "exact, or upto (Permit2) for metered prices",
+                           "network": "eip155:8453",
                            "asset": "USDC", "max_usd": 1.0, "methods": ["GET", "POST"],
                            "post_body": "declared public JSON probe_body, max 16 KiB"},
                 "auth": "Authorization: Bearer <api_key> (POST /api/v1/keys, no signup)",
@@ -2824,14 +2825,16 @@ def well_known():
                             "url_template": "https://agent-tools.cloud/api/v1/services/{slug}/paid-verifications",
                             "body": {"payer": "0x<wallet>"},
                             "returns": "id, amount_usd, pay_to, valid_before, request_method, "
-                                       "request_body_sha256, typed_data (EIP-712)"},
+                                       "request_body_sha256, typed_data (EIP-712); or approval_required "
+                                       "with the Permit2 approve transaction (upto only)"},
                 "execute": {"method": "POST",
                             "url_template": "https://agent-tools.cloud/api/v1/paid-verifications/{id}/execute",
                             "body": {"signature": "0x<eip712 signature of typed_data>"},
-                            "returns": "status, http_status, latency_ms, settled, tx_hash, score, checks"},
+                            "returns": "status, http_status, latency_ms, settled, tx_hash, score, checks, charged_usd"},
                 "result": "https://agent-tools.cloud/api/v1/paid-verifications/{id}",
                 "notes": "Request template and price re-checked before paying; relayed once, never retried. "
-                         "Settled requires matching Base-USDC AuthorizationUsed and Transfer events; "
+                         "Settled requires matching Base-USDC AuthorizationUsed and Transfer events "
+                         "(upto: the upto proxy's settlement with our Permit2 nonce and a Transfer within the maximum); "
                          "evidence is public for 30 days. Signatures and response bodies are not stored.",
             },
             "x402_manifest": "https://agent-tools.cloud/.well-known/x402",

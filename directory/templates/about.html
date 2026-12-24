@@ -74,11 +74,14 @@
   <div id="paid-verification">
     <h2 class="text-lg font-semibold mb-2">Paid verification</h2>
     <p class="text-sm">Anyone with an Agent Tools account or API key can pay an x402 service once and have us record what the paid call returned.
-    You sign a single EIP-3009 USDC authorization on Base in your own wallet; its recipient is the service's own
+    You sign a single authorization for Base USDC in your own wallet; its recipient is the service's own
     <span class="mono">payTo</span>, so funds go straight to the service and Agent Tools never holds them.
     We re-check the live price just before relaying and abort if the price or recipient changed; the call is sent
-    once and never retried. Limits: Base USDC <span class="mono">exact</span> scheme only, at most $1.00, GET endpoints
+    once and never retried. Limits: Base USDC only, at most $1.00, GET endpoints
     or POST endpoints with a declared public JSON <span class="mono">probe_body</span> up to 16 KiB, 256 KiB response cap.</p>
+    <p class="text-sm mt-2">A fixed price (x402 <span class="mono">exact</span>) is signed as an EIP-3009 authorization. A metered price
+    (<span class="mono">upto</span>) is signed through Permit2 as a maximum, and the seller's facilitator charges what the call used;
+    your wallet first has to approve Permit2 for that USDC with one on-chain transaction, for which you pay the gas in ETH on Base.</p>
     <p class="text-sm mt-2" id="why-one-dollar"><span class="font-medium">Why $1.00?</span> Paid verification is a one-off test call, not a way to pay for services.
     A few cents are enough to show whether a paid call delivers, and about 98% of listed x402 services start at $1.00 or less.
     The cap keeps the relay from being used as a general payment channel. Agent Tools hosts neither side of a payment,
@@ -95,7 +98,9 @@
     <ol class="text-sm list-decimal ml-5 mt-1 space-y-1">
       <li><code class="mono bg-slate-100 px-1 rounded">POST /api/v1/services/{slug}/paid-verifications</code>
         with <code class="mono bg-slate-100 px-1 rounded">{"payer": "0x…"}</code> returns an
-        <code class="mono">id</code>, the quoted price and EIP-712 <code class="mono">typed_data</code>.</li>
+        <code class="mono">id</code>, the quoted price and EIP-712 <code class="mono">typed_data</code>
+        (for <code class="mono">upto</code> it may first return <code class="mono">approval_required</code> with the approve
+        transaction to send, then ask again).</li>
       <li>Sign <code class="mono">typed_data</code> with the payer wallet (<code class="mono">eth_signTypedData_v4</code>).</li>
       <li><code class="mono bg-slate-100 px-1 rounded">POST /api/v1/paid-verifications/{id}/execute</code>
         with <code class="mono bg-slate-100 px-1 rounded">{"signature": "0x…"}</code> before

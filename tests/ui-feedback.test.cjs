@@ -11,6 +11,7 @@ function template(name) {
 test('wallet confirmation uses the signed six-decimal amount before signing', async () => {
   const script = [...template('service.html').matchAll(/<script>([\s\S]*?)<\/script>/g)]
     .map(match => match[1]).find(source => source.includes("getElementById('pv-start')"));
+  const USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
   for (const [atomic, expected, signedValue = atomic, recipient = 'recipient'] of [
     ['1','0.000001'], ['49','0.000049'], ['100','0.0001'], ['1000000','1'],
     ['000049','0.000049'], ['000049','0.000049','49'], ['49','0.000049','000049'],
@@ -25,7 +26,8 @@ test('wallet confirmation uses the signed six-decimal amount before signing', as
       window: {ethereum: {request: async ({method}) => { methods.push(method); return ['payer']; }}},
       confirm: message => { prompt = message; return false; },
       fetch: async url => { requests.push(url); return {ok: true, json: async () => ({
-        amount_atomic: atomic, pay_to: 'recipient', typed_data: {message: {value: signedValue, to: recipient}},
+        amount_atomic: atomic, pay_to: 'recipient',
+        typed_data: {domain: {chainId: 8453, verifyingContract: USDC}, message: {value: signedValue, to: recipient}},
       })}; },
     });
     await click();
@@ -39,6 +41,50 @@ test('wallet confirmation uses the signed six-decimal amount before signing', as
     assert.deepEqual(methods, ['eth_requestAccounts']);
     assert.deepEqual(requests, ['/api/v1/services/fixture/paid-verifications']);
     assert.equal(button.disabled, false);
+  }
+});
+
+test('a metered price is approved for Permit2 first, then signed as a maximum', async () => {
+  const script = [...template('service.html').matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map(match => match[1]).find(source => source.includes("getElementById('pv-start')"));
+  const USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+  const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
+  const approvalData = '0x095ea7b3' + PERMIT2.slice(2).toLowerCase().padStart(64, '0') + (2500).toString(16).padStart(64, '0');
+  const quote = {id: 'v1', scheme: 'upto', amount_atomic: '2500', pay_to: '0xSeller', typed_data: {
+    domain: {chainId: 8453, verifyingContract: PERMIT2},
+    message: {permitted: {token: USDC, amount: '2500'}, spender: '0x4020A4f3b7b90ccA423B9fabCc0CE57C6C240002',
+              witness: {to: '0xSeller'}},
+  }};
+  for (const [data, overrides, expected] of [
+    [approvalData, {}, /Charged 0\.0011 USDC of at most 0\.0025/],
+    [approvalData.slice(0, -1) + 'f', {}, /approval does not match/],
+    [approvalData, {spender: '0xElsewhere'}, /Nothing was signed/],
+  ]) {
+    let click, approved = false;
+    const output = {}, sent = [], prompts = [];
+    const button = {dataset: {slug:'fixture'}, addEventListener: (_, callback) => { click = callback; }};
+    vm.runInNewContext(script, {
+      document: {getElementById: id => id === 'pv-start' ? button : output},
+      setTimeout: callback => callback(),
+      window: {ethereum: {request: async ({method, params}) => {
+        sent.push(method);
+        if (method === 'eth_sendTransaction') { assert.equal(params[0].to, USDC); approved = true; return '0xhash'; }
+        if (method === 'eth_getTransactionReceipt') return {status: '0x1'};
+        return method === 'eth_requestAccounts' ? ['payer'] : '0xsig';
+      }}},
+      confirm: message => { prompts.push(message); return true; },
+      fetch: async url => ({ok: true, json: async () => {
+        if (url.endsWith('/execute')) return {status: 'succeeded', charged_usd: 0.0011};
+        if (!approved) return {approval_required: true, amount_atomic: '2500', approval: {to: USDC, data}};
+        const typed = structuredClone(quote.typed_data);
+        Object.assign(typed.message, overrides);
+        return {...quote, typed_data: typed};
+      }}),
+    });
+    await click();
+    assert.match(output.textContent, expected);
+    assert.equal(sent.includes('eth_signTypedData_v4'), expected.source.startsWith('Charged'));
+    if (data !== approvalData) assert.equal(sent.includes('eth_sendTransaction'), false);
   }
 });
 

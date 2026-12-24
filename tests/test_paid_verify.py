@@ -16,7 +16,41 @@ from eth_account.messages import encode_typed_data
 
 URL = "https://api.vendor.example/data"
 PAY_TO = "0x1111111111111111111111111111111111111111"
+FACILITATOR = "0x" + "33" * 20
 ACCOUNT = Account.create()  # throwaway key, never funded
+
+
+def upto_challenge(**over):
+    return challenge(req={"scheme": "upto", "amount": "2500", "maxTimeoutSeconds": 3600,
+                          "extra": {"name": "USD Coin", "version": "2", "assetTransferMethod": "permit2",
+                                    "facilitatorAddress": FACILITATOR}, **over})
+
+
+def sign_permit2(typed):
+    message = pv._to_ints(typed["types"], typed["primaryType"], typed["message"])
+    signature = Account.sign_message(encode_typed_data(full_message={**typed, "message": message}), ACCOUNT.key)
+    return "0x" + signature.signature.hex().removeprefix("0x")
+
+
+def upto_chain(charged, nonce_word=None, event=True):
+    """Base as it looks after the upto proxy moved `charged` for the authorization."""
+    def topic(address):
+        return "0x" + "0" * 24 + address[2:].lower()
+
+    def chain(sent_nonce_word):
+        logs = [{"address": pv.BASE_USDC, "topics": [pv.TRANSFER_TOPIC, topic(ACCOUNT.address), topic(PAY_TO)],
+                 "data": hex(charged)}]
+        if event:
+            logs.append({"address": pv.UPTO_PROXY, "topics": [pv.SETTLED_TOPICS[0]], "data": "0x"})
+
+        def rpc(method, params):
+            if method == "eth_chainId":
+                return hex(pv.BASE_CHAIN_ID)
+            if method == "eth_getTransactionByHash":
+                return {"input": "0x12345678" + (nonce_word or sent_nonce_word) + "0" * 64}
+            return {"transactionHash": params[0], "status": "0x1", "blockNumber": "0x1", "logs": logs}
+        return rpc
+    return chain
 
 
 def challenge(**over):
@@ -537,6 +571,122 @@ class PaidVerifyTests(TemporaryDatabaseTestCase):
                 pv.fetch_challenge("https://internal.example/x")
         self.assertEqual(caught.exception.code, "unsafe_url")
 
+
+
+class PaidVerifyUptoTests(TemporaryDatabaseTestCase):
+    """Metered prices: signed through Permit2 as a maximum, the charge read from the chain."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(public_http, "validate_url", return_value=None))
+        with db.writer() as conn:
+            self.uid = conn.execute(
+                "INSERT INTO users(provider,provider_uid,login,status,created_at) "
+                "VALUES('github','pv','pv','active',1)").lastrowid
+            sid = conn.execute(
+                "INSERT INTO services(slug,name,url,payment,source,source_id,created_at,updated_at) "
+                "VALUES('vendor','Vendor',?,?,'manual','vendor',1,1)",
+                (URL, json.dumps({"accepts": upto_challenge()["accepts"]}))).lastrowid
+        self.svc = {"id": sid, "url": URL, "payment": {"accepts": upto_challenge()["accepts"]}}
+
+    def rows(self):
+        with closing(db.connect(read_only=True)) as conn:
+            return conn.execute("SELECT count(*) FROM paid_verifications").fetchone()[0]
+
+    def pay(self, chain, settlement, quotes=None):
+        """Quote, sign and execute with the chain answering `chain(nonce_word)`."""
+        paid = (200, {"content-type": "application/json", "PAYMENT-RESPONSE": header(settlement)}, b'{"ok":true}')
+        ep = FakeEndpoint(quotes or [upto_challenge()], paid=paid)
+        with patch.object(pv, "_fetch", ep), patch.object(pv, "_allowance", return_value=2500):
+            quote = pv.prepare(self.uid, self.svc, ACCOUNT.address)
+            nonce_word = format(int(quote["typed_data"]["message"]["nonce"]), "064x")
+            with patch.object(pv, "_rpc", side_effect=chain(nonce_word)):
+                return ep, quote, pv.execute(quote["id"], self.uid, sign_permit2(quote["typed_data"]))
+
+    def test_typed_data_hashes_as_permit2_and_the_proxy_hash_it(self):
+        from eth_abi import encode
+        from eth_utils import keccak
+        typed = pv.typed_data(upto_challenge()["accepts"][0], ACCOUNT.address, "0x" + "ab" * 32, 1000, 1300)
+        name = lambda text: keccak(text=text)
+        permitted = keccak(encode(["bytes32", "address", "uint256"],
+                                  [name("TokenPermissions(address token,uint256 amount)"), pv.BASE_USDC, 2500]))
+        witness = keccak(encode(["bytes32", "address", "address", "uint256"],
+                                [name("Witness(address to,address facilitator,uint256 validAfter)"),
+                                 PAY_TO, FACILITATOR, 1000]))
+        struct = keccak(encode(
+            ["bytes32", "bytes32", "address", "uint256", "uint256", "bytes32"],
+            [name("PermitWitnessTransferFrom(TokenPermissions permitted,address spender,uint256 nonce,"
+                  "uint256 deadline,Witness witness)TokenPermissions(address token,uint256 amount)"
+                  "Witness(address to,address facilitator,uint256 validAfter)"),
+             permitted, "0x4020A4f3b7b90ccA423B9fabCc0CE57C6C240002", int("ab" * 32, 16), 1300, witness]))
+        domain = keccak(encode(["bytes32", "bytes32", "uint256", "address"],
+                               [name("EIP712Domain(string name,uint256 chainId,address verifyingContract)"),
+                                name("Permit2"), 8453, "0x000000000022D473030F116dDEE9F6B43aC78BA3"]))
+        signable = encode_typed_data(full_message={
+            **typed, "message": pv._to_ints(typed["types"], typed["primaryType"], typed["message"])})
+        self.assertEqual(keccak(b"\x19" + signable.version + signable.header + signable.body),
+                         keccak(b"\x19\x01" + domain + struct))
+
+    def test_a_missing_permit2_approval_is_asked_for_before_anything_is_signed(self):
+        with patch.object(pv, "_fetch", FakeEndpoint([upto_challenge()])), \
+                patch.object(pv, "_allowance", return_value=2499):
+            out = pv.prepare(self.uid, self.svc, ACCOUNT.address)
+        self.assertTrue(out["approval_required"])
+        self.assertNotIn("typed_data", out)
+        self.assertEqual(out["approval"]["to"], pv.BASE_USDC)
+        self.assertEqual(out["approval"]["data"],   # approve(Permit2, 2500)
+                         "0x095ea7b3" + "0" * 24 + "000000000022d473030f116ddee9f6b43ac78ba3" + format(2500, "064x"))
+        self.assertEqual(self.rows(), 0)
+
+    def test_a_metered_call_is_paid_through_permit2_and_the_charge_read_from_the_chain(self):
+        tx = "0x" + "ab" * 32
+        ep, quote, res = self.pay(upto_chain(1100), {"success": True, "transaction": tx, "amount": "1100"})
+        self.assertEqual((quote["scheme"], quote["typed_data"]["primaryType"]), ("upto", "PermitWitnessTransferFrom"))
+        self.assertEqual((res["status"], res["settled"], res["amount_usd"], res["charged_usd"]),
+                         ("succeeded", True, 0.0025, 0.0011))
+        sent = json.loads(base64.b64decode(ep.calls[-1][1]["PAYMENT-SIGNATURE"]))
+        authorization = sent["payload"]["permit2Authorization"]
+        self.assertEqual(sent["accepted"]["scheme"], "upto")
+        self.assertEqual(authorization["from"], ACCOUNT.address.lower())
+        self.assertEqual(authorization["spender"], pv.UPTO_PROXY)
+        self.assertEqual(authorization["permitted"]["amount"], "2500")
+        self.assertEqual(authorization["witness"], {**authorization["witness"], "to": PAY_TO, "facilitator": FACILITATOR})
+
+    def test_only_this_authorization_settling_within_the_maximum_counts(self):
+        tx = "0x" + "ab" * 32
+        for chain, reason in ((upto_chain(2501), "transfer_event_mismatch"),
+                              (upto_chain(1100, nonce_word="f" * 64), "authorization_not_in_transaction"),
+                              (upto_chain(1100, event=False), "settlement_event_missing")):
+            with self.subTest(reason=reason):
+                _ep, _quote, res = self.pay(chain, {"success": True, "transaction": tx, "amount": "1100"})
+                self.assertEqual((res["settled"], res["checks"]["settlement_check"], res["charged_usd"]),
+                                 (False, reason, None))
+
+    def test_a_call_that_charged_nothing_has_no_transaction_to_check(self):
+        _ep, _quote, res = self.pay(upto_chain(0), {"success": True, "transaction": "", "amount": "0"})
+        self.assertEqual((res["status"], res["settled"], res["checks"]["settlement_check"], res["charged_usd"]),
+                         ("succeeded", False, "zero_charge", 0.0))
+
+    def test_a_new_facilitator_is_a_changed_quote(self):
+        other = upto_challenge(extra={**upto_challenge()["accepts"][0]["extra"],
+                                      "facilitatorAddress": "0x" + "44" * 20})
+        with self.assertRaises(pv.VerifyError) as caught:
+            self.pay(upto_chain(1100), {"success": True}, quotes=[upto_challenge(), other])
+        self.assertEqual(caught.exception.code, "quote_changed")
+
+    def test_exact_is_still_preferred_and_a_refusing_node_is_backed_up(self):
+        both = challenge(accepts=upto_challenge()["accepts"] + challenge()["accepts"])
+        self.assertEqual(pv.select_requirement(both, URL)["scheme"], "exact")
+        asked = []
+
+        def node(url, method, params):
+            asked.append(url)
+            if len(asked) == 1:
+                raise ValueError("throttled")
+            return "0x2105"
+        with patch.object(pv, "_rpc_at", side_effect=node):
+            self.assertEqual(pv._rpc("eth_chainId", []), "0x2105")
+        self.assertEqual(asked, list(pv.BASE_RPC_URLS))
 
 
 class PaidVerifyRouteTests(TemporaryDatabaseTestCase):

@@ -265,11 +265,11 @@ Steps and proof methods: https://agent-tools.cloud/docs/claim
 
 ## Paid verification
 
-API key and buyer's wallet signature; Base USDC, at most $1, paid to the service.
+API key and buyer's wallet signature; Base USDC (exact/upto), at most $1, paid to the service.
 GET, or POST with the listing's public JSON probe_body (<=16KiB).
 POST /api/v1/services/{slug}/paid-verifications -> POST /api/v1/paid-verifications/{id}/execute
 -> GET /api/v1/paid-verifications/{id}. Never retried; public 30 days.
-Settled needs Base-USDC AuthorizationUsed and Transfer events.
+Settled needs Base-USDC Transfer plus AuthorizationUsed/proxy events.
 Evidence is hidden if the listing changes.
 MCP: prepare_paid_verification(slug, payer) -> execute_paid_verification.
 
