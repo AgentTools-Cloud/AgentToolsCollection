@@ -1396,7 +1396,8 @@ async def execute_paid_verification(
 
     Aborts without paying if price or recipient changed. Never retried; a
     timeout returns `indeterminate`. status: succeeded | delivery_failed |
-    payment_rejected | indeterminate.
+    payment_rejected | indeterminate | credential_required | accepted_pending
+    (the last two are not shown on the listing; `note` says why).
 
     Args:
         id: `id` returned by `prepare_paid_verification`.

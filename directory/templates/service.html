@@ -213,7 +213,8 @@
         say('Result: ' + res.status + '\nHTTP ' + (res.http_status || '—') + ', score ' + (res.score == null ? '—' : res.score) + '/100' +
             (res.charged_usd == null ? '' : '\nCharged ' + res.charged_usd + ' USDC of at most ' + decimal(atomic)) +
             (res.tx_hash ? '\n' + (res.settled ? 'Verified settlement tx ' : 'Reported tx (not independently verified) ') + res.tx_hash : '') +
-            (res.status === 'indeterminate' ? '\nThe call may or may not have settled. It was not retried; check your wallet history.' : ''));
+            (res.status === 'indeterminate' ? '\nThe call may or may not have settled. It was not retried; check your wallet history.' : '') +
+            (res.note ? '\n' + res.note : ''));
       } catch (e) {
         if (e.message !== 'sign in') say('Not completed: ' + e.message);
       } finally { btn.disabled = false; }

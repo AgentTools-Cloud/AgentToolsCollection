@@ -84,7 +84,10 @@ async def execute_verification(vid: str, body: ExecuteIn, request: Request):
     Public evidence is shown only while the listing URL,
     request template and payment terms still match the verified version.
     `status` is one of `succeeded`, `delivery_failed`, `payment_rejected`,
-    `indeterminate`. `score` (0-100) = delivered 35, verified Base transfer 20,
+    `indeterminate`, or two that are not shown on the listing (`note` says why):
+    `credential_required` (401/403 and no settlement receipt: the endpoint wants
+    its own credential, which is not sent) and `accepted_pending` (202: delivery
+    comes later and is not followed). `score` (0-100) = delivered 35, verified Base transfer 20,
     price match 10, non-empty 10, well-formed 10, latency 15 (capped at 30
     when not delivered). Wallet signatures and response bodies are not stored.
     For `upto`, `settled=true` instead requires the x402 upto proxy's settlement in

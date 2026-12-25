@@ -49,8 +49,15 @@ UPTO_PROXY = "0x4020A4f3b7b90ccA423B9fabCc0CE57C6C240002"
 SETTLED_TOPICS = ("0x97088ec3606cfe8cc112180570d03fcde05f9b8e1bfef8e27784eaf5dd5691b6",  # Settled()
                   "0xde5b89d10fc800c459329c382fabfcad0be0ed7e5328e01fae04e507b09ef5d8")  # SettledWithPermit()
 
-TERMINAL = {"succeeded", "delivery_failed", "payment_rejected",
-            "failed_before_dispatch", "indeterminate", "expired"}
+TERMINAL = {"succeeded", "delivery_failed", "payment_rejected", "credential_required",
+            "accepted_pending", "failed_before_dispatch", "indeterminate", "expired"}
+# Runs that show nothing about delivery: told to the payer, not shown on the listing.
+NOT_COUNTED_NOTES = {
+    "credential_required": "The endpoint asks for a credential of its own besides the payment, which this check does "
+                           "not send, and no settlement receipt came back. This run is not shown on the listing.",
+    "accepted_pending": "The endpoint accepted the call (HTTP 202) and delivers later, which this check does not "
+                        "follow. This run is not shown on the listing.",
+}
 
 TYPES = {
     "EIP712Domain": [
@@ -758,6 +765,11 @@ def execute(vid: str, user_id: int, signature: str) -> dict:
         checks["settlement_checked_at"] = int(time.time())
         if response.status_code in (402, 412):   # 412: Permit2 approval missing
             status = "payment_rejected"
+        elif response.status_code in (401, 403) and tx_hash is None:
+            status, points = "credential_required", None
+        elif response.status_code == 202:
+            status, points = "accepted_pending", None
+            checks["delivered"] = False
         elif 200 <= response.status_code < 300:
             status = "succeeded"
         else:
@@ -780,8 +792,8 @@ def expire_stale(conn, now: int | None = None) -> int:
                          "WHERE status='dispatching' AND dispatched_at<?", (now, now - 300))
     deleted = conn.execute(
         "DELETE FROM paid_verifications WHERE status IN "
-        "('succeeded','delivery_failed','payment_rejected','failed_before_dispatch',"
-        "'indeterminate','expired') AND completed_at<?",
+        "('succeeded','delivery_failed','payment_rejected','credential_required','accepted_pending',"
+        "'failed_before_dispatch','indeterminate','expired') AND completed_at<?",
         (now - RETENTION_DAYS * 86400,))
     return cur.rowcount + stuck.rowcount + deleted.rowcount
 
@@ -802,6 +814,8 @@ def _public(row: dict) -> dict:
     charged = (out["checks"] or {}).get("charged_atomic") if isinstance(out["checks"], dict) else None
     out["charged_usd"] = int(charged) / 1e6 if charged is not None else None
     out["settled"] = bool(row.get("settled"))
+    if row.get("status") in NOT_COUNTED_NOTES:
+        out["note"] = NOT_COUNTED_NOTES[row["status"]]
     return out
 
 

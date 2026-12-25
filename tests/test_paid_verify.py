@@ -379,6 +379,24 @@ class PaidVerifyTests(TemporaryDatabaseTestCase):
         _, res = self.run_flow(FakeEndpoint([challenge()], paid=(402, {}, b"")))
         self.assertEqual(res["status"], "payment_rejected")
 
+    def test_runs_that_cannot_show_delivery_are_not_listed(self):
+        # A bearer token of the seller's own (401, no receipt) or an asynchronous job (202).
+        for paid, status in (((401, {}, b'{"error":"UNAUTHORIZED"}'), "credential_required"),
+                             ((403, {}, b"no"), "credential_required"),
+                             ((202, {"content-type": "application/json"}, b'{"state":"queued"}'), "accepted_pending")):
+            with self.subTest(paid=paid[0]):
+                _, res = self.run_flow(FakeEndpoint([challenge()], paid=paid))
+                self.assertEqual((res["status"], res["score"]), (status, None))
+                self.assertIn("not shown on the listing", res["note"])
+        with closing(db.connect(read_only=True)) as conn:
+            self.assertIsNone(pv.public_summary(conn, self.sid))
+        # Money moved and then refused is a failed delivery, and counted.
+        receipt = header({"success": True, "transaction": "0x" + "ab" * 32})
+        _, res = self.run_flow(FakeEndpoint([challenge()], paid=(401, {"PAYMENT-RESPONSE": receipt}, b"")))
+        self.assertEqual(res["status"], "delivery_failed")
+        with closing(db.connect(read_only=True)) as conn:
+            self.assertEqual(pv.public_summary(conn, self.sid)["runs"], 1)
+
     def test_malformed_settlement_receipt_does_not_score_as_settled(self):
         receipts = [
             {"success": "false", "transaction": "0x" + "ab" * 32},
