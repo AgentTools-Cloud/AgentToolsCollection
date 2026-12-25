@@ -193,16 +193,18 @@
         var upto = q.scheme === 'upto';
         var atomic = atomicDigits(q.amount_atomic);
         var typed = q.typed_data || {}, message = typed.message || {}, domain = typed.domain || {};
+        var minutes = upto ? Math.ceil((Number(message.deadline) - Date.now() / 1000) / 60) : 0;
         var signed = upto
           ? message.permitted && same(message.permitted.token, USDC) && atomicDigits(message.permitted.amount) === atomic &&
             same(message.spender, UPTO_PROXY) && message.witness && same(message.witness.to, q.pay_to) &&
-            same(domain.verifyingContract, PERMIT2)
+            same(domain.verifyingContract, PERMIT2) && !(minutes > 61)
           : atomicDigits(message.value) === atomic && same(message.to, q.pay_to) && same(domain.verifyingContract, USDC);
         if (!atomic || !q.pay_to || Number(domain.chainId) !== 8453 || !signed) {
           throw new Error('The quote does not match the wallet authorization. Nothing was signed.');
         }
         var ask = upto
-          ? 'Authorize at most ' + decimal(atomic) + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint? The seller charges what the call used.'
+          ? 'Authorize at most ' + decimal(atomic) + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint? The seller charges what the call used.' +
+            (minutes > 0 ? ' The authorization stays valid for up to ' + minutes + ' minutes.' : '')
           : 'Pay ' + decimal(atomic) + ' USDC on Base to ' + q.pay_to + ' for one call to this endpoint?';
         if (!confirm(ask)) { say('Cancelled. Nothing was paid.'); return; }
         await useBase();

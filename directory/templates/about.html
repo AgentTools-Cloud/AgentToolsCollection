@@ -81,7 +81,8 @@
     or POST endpoints with a declared public JSON <span class="mono">probe_body</span> up to 16 KiB, 256 KiB response cap.</p>
     <p class="text-sm mt-2">A fixed price (x402 <span class="mono">exact</span>) is signed as an EIP-3009 authorization. A metered price
     (<span class="mono">upto</span>) is signed through Permit2 as a maximum, and the seller's facilitator charges what the call used;
-    your wallet first has to approve Permit2 for that USDC with one on-chain transaction, for which you pay the gas in ETH on Base.</p>
+    your wallet first has to approve Permit2 for that USDC with one on-chain transaction, for which you pay the gas in ETH on Base.
+    Its signed maximum stays valid as long as the seller asks for, at most one hour.</p>
     <p class="text-sm mt-2" id="why-one-dollar"><span class="font-medium">Why $1.00?</span> Paid verification is a one-off test call, not a way to pay for services.
     A few cents are enough to show whether a paid call delivers, and about 98% of listed x402 services start at $1.00 or less.
     The cap keeps the relay from being used as a general payment channel. Agent Tools hosts neither side of a payment,

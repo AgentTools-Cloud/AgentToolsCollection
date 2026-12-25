@@ -28,6 +28,10 @@ BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
 USDC_DOMAIN = {"name": "USD Coin", "version": "2"}
 MAX_AMOUNT_ATOMIC = 1_000_000  # $1.00 in 6-decimal USDC
 VALID_SECONDS = 300
+# A metered (`upto`) seller settles after its work, so its authorization lasts as long as it asks, like the
+# reference client's (@x402/evm), within this bound; the quote still has to be signed and sent within VALID_SECONDS.
+UPTO_MAX_SECONDS = 3600
+MAX_RESOURCE_BYTES = 4096
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_REQUEST_BODY_BYTES = 16 * 1024
 MAX_HEADER_BYTES = 16 * 1024
@@ -594,8 +598,11 @@ def prepare(user_id: int, service: dict, payer: str) -> dict:
         if approval:
             return approval
     now = int(time.time())
-    valid_after = now - 60
-    valid_before = now + min(VALID_SECONDS, req["maxTimeoutSeconds"] + 60)
+    if req["scheme"] == "upto":
+        valid_after, valid_before = 0, now + min(UPTO_MAX_SECONDS, req["maxTimeoutSeconds"])
+    else:
+        valid_after = now - 60
+        valid_before = now + min(VALID_SECONDS, req["maxTimeoutSeconds"] + 60)
     nonce = "0x" + secrets.token_hex(32)
     vid = uuid.uuid4().hex
     with db.writer(immediate=True) as conn:
@@ -615,7 +622,8 @@ def prepare(user_id: int, service: dict, payer: str) -> dict:
              req["amount"], nonce, valid_after, valid_before, now))
     return {"id": vid, "scheme": req["scheme"], "amount_atomic": req["amount"],
             "amount_usd": int(req["amount"]) / 1e6,
-            "pay_to": req["payTo"], "network": BASE_NETWORK, "valid_before": valid_before,
+            "pay_to": req["payTo"], "network": BASE_NETWORK,
+            "valid_before": min(valid_before, now + VALID_SECONDS),
             "request_method": request["method"],
             "request_body_sha256": request["body_sha256"],
             "typed_data": typed_data(req, payer_addr, nonce, valid_after, valid_before)}
@@ -675,7 +683,7 @@ def execute(vid: str, user_id: int, signature: str) -> dict:
         row = _load(conn, vid, user_id)
         if row["status"] != "prepared":
             raise VerifyError("not_prepared", "This verification was already used", 409)
-        if row["valid_before"] - 15 < now:
+        if min(row["valid_before"], row["created_at"] + VALID_SECONDS) - 15 < now:
             conn.execute("UPDATE paid_verifications SET status='expired', completed_at=? WHERE id=?", (now, vid))
             raise VerifyError("expired", "Authorization window expired; start again", 409)
         req, request = _stored_requirements(row["requirements"])
@@ -726,10 +734,14 @@ def execute(vid: str, user_id: int, signature: str) -> dict:
             raise VerifyError("permit2_allowance_required",
                               "The Permit2 approval no longer covers the price; nothing was paid", 409)
 
+    # The seller's own resource object goes back as quoted, as reference clients send it; some sellers compare it.
+    resource = challenge.get("resource")
+    if not (isinstance(resource, dict) and len(json.dumps(resource)) <= MAX_RESOURCE_BYTES):
+        resource = {"url": row["endpoint_url"]}
     payload = {
         "x402Version": 2,
         "accepted": {**req, "amount": live["amount"]},
-        "resource": {"url": row["endpoint_url"]},
+        "resource": resource,
         "payload": payment_payload(req, row["payer"], row["nonce"], row["valid_after"],
                                    row["valid_before"], signature),
     }
@@ -786,7 +798,7 @@ def execute(vid: str, user_id: int, signature: str) -> dict:
 def expire_stale(conn, now: int | None = None) -> int:
     now = now or int(time.time())
     cur = conn.execute("UPDATE paid_verifications SET status='expired', completed_at=? "
-                       "WHERE status='prepared' AND valid_before<?", (now, now))
+                       "WHERE status='prepared' AND (valid_before<? OR created_at<?)", (now, now, now - VALID_SECONDS))
     stuck = conn.execute("UPDATE paid_verifications SET status='indeterminate', "
                          "failure_code='interrupted', completed_at=? "
                          "WHERE status='dispatching' AND dispatched_at<?", (now, now - 300))

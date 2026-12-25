@@ -59,6 +59,7 @@ test('a metered price is approved for Permit2 first, then signed as a maximum', 
     [approvalData, {}, /Charged 0\.0011 USDC of at most 0\.0025/],
     [approvalData.slice(0, -1) + 'f', {}, /approval does not match/],
     [approvalData, {spender: '0xElsewhere'}, /Nothing was signed/],
+    [approvalData, {deadline: String(Math.floor(Date.now() / 1000) + 7200)}, /Nothing was signed/],
   ]) {
     let click, approved = false;
     const output = {}, sent = [], prompts = [];

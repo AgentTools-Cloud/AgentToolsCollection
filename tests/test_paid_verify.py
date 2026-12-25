@@ -692,6 +692,29 @@ class PaidVerifyUptoTests(TemporaryDatabaseTestCase):
             self.pay(upto_chain(1100), {"success": True}, quotes=[upto_challenge(), other])
         self.assertEqual(caught.exception.code, "quote_changed")
 
+    def test_upto_signs_as_the_reference_client_does(self):
+        ep, quote, _res = self.pay(upto_chain(1100), {"success": True, "transaction": "0x" + "ab" * 32},
+                                   quotes=[upto_challenge(), upto_challenge()])
+        message = quote["typed_data"]["message"]
+        self.assertEqual(message["witness"]["validAfter"], "0")
+        self.assertAlmostEqual(int(message["deadline"]), time.time() + 3600, delta=30)
+        # The quote itself is still only good for five minutes.
+        self.assertLessEqual(quote["valid_before"], time.time() + pv.VALID_SECONDS + 1)
+        sent = json.loads(base64.b64decode(ep.calls[-1][1]["PAYMENT-SIGNATURE"]))
+        self.assertEqual(sent["resource"], upto_challenge()["resource"])
+        self.assertEqual(sent["payload"]["permit2Authorization"]["deadline"], message["deadline"])
+
+    def test_an_unsent_upto_quote_expires_after_five_minutes(self):
+        with patch.object(pv, "_fetch", FakeEndpoint([upto_challenge()])), \
+                patch.object(pv, "_allowance", return_value=2500):
+            quote = pv.prepare(self.uid, self.svc, ACCOUNT.address)
+        with db.writer() as conn:
+            conn.execute("UPDATE paid_verifications SET created_at=created_at-? WHERE id=?",
+                         (pv.VALID_SECONDS, quote["id"]))
+        with self.assertRaises(pv.VerifyError) as caught:
+            pv.execute(quote["id"], self.uid, sign_permit2(quote["typed_data"]))
+        self.assertEqual(caught.exception.code, "expired")
+
     def test_exact_is_still_preferred_and_a_refusing_node_is_backed_up(self):
         both = challenge(accepts=upto_challenge()["accepts"] + challenge()["accepts"])
         self.assertEqual(pv.select_requirement(both, URL)["scheme"], "exact")
