@@ -378,6 +378,45 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         _verify(_handler(seen=seen))
         self.assertTrue([x for x in seen[before:] if x[0] == "POST"])
 
+    def test_a_bazaar_example_is_sent_where_a_post_route_wants_input_before_it_quotes(self):
+        # Ferryman (2026-12-25): no probe_body; the entry shows its input in a bazaar extension.
+        example = {"payTo": "0x1111111111111111111111111111111111111111", "amount": "1.00"}
+        terms = {"scheme": "exact", "network": "eip155:8453", "asset": ASSET}
+
+        def entry(path, accepts=True):
+            out = {"url": ORIGIN + path, "method": "POST", "extensions": {"bazaar": {"info": {"input": {
+                "type": "http", "method": "POST", "bodyType": "json", "body": example}}}}}
+            return dict(out, accepts=[terms]) if accepts else out
+
+        seen = []
+
+        def handle(request):
+            path = request.url.path
+            if path == "/.well-known/x402":
+                return httpx.Response(200, json={"resources": [
+                    entry("/pay"), entry("/no-terms", accepts=False), entry("/open")]})
+            if request.method != "POST":
+                return httpx.Response(404)
+            body = json.loads(request.content or b"{}")
+            seen.append((path, body))
+            if path != "/open" and not body:
+                return httpx.Response(400, json={"error": "payTo must be an EVM address"})
+            return httpx.Response(402, json={"x402Version": 2, "resource": {"url": ORIGIN + path},
+                                             "accepts": [dict(terms, amount="1010000", payTo=PAY_TO)]})
+
+        with _online(handle):
+            verdict = crawlers.verify_x402(ORIGIN + "/pay")
+            quoted = list(seen)
+            samples = crawlers.fetch_wellknown_resources(
+                ORIGIN + "/pay", live_quotes=verdict["live_quotes"])["resource_samples"]
+            health = crawlers.probe_health(ORIGIN + "/pay", ORIGIN + "/.well-known/x402")
+        self.assertEqual((verdict["status"], verdict["verified_url"]), ("verified", ORIGIN + "/pay"))
+        self.assertEqual(samples[0]["probe_body"], example)
+        self.assertEqual((health["status"], health["x402"]), ("ok", True))
+        # An entry without payment terms is not sent its example; a route that quotes an empty POST is asked once.
+        self.assertEqual([body for path, body in quoted if path == "/no-terms"], [{}])
+        self.assertEqual([body for path, body in quoted if path == "/open"], [{}])
+
 
 class OwnWordsTests(unittest.TestCase):
     def _read(self, handler):

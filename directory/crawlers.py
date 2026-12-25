@@ -992,15 +992,25 @@ def _openapi_example(client, url: str, origin: str) -> dict | None:
     return None
 
 
-def _quote_after_input_error(client, url: str, origin: str) -> dict | None:
+def _bazaar_example(entry: dict) -> dict | None:
+    """The request body a descriptor entry shows in its x402 `bazaar` extension, for an entry that states
+    payment terms: on a route not declared as paid the request would be carried out."""
+    if not entry.get("accepts"):
+        return None
+    body = _bazaar_mod.probe_body(_bazaar_mod.extract(entry))
+    return body if isinstance(body, dict) and body else None
+
+
+def _quote_after_input_error(client, url: str, origin: str, example: dict | None = None) -> dict | None:
     """A POST route that checks its input before it quotes answered a bare POST with an input error. Ask it the
-    other ways its seller publishes: an unpaid GET, then the request example of /openapi.json. Only a usable 402
-    counts; None leaves the first answer standing (Nexus Data Tools, 2026-12-24)."""
+    other ways its seller publishes: an unpaid GET, then the request example of its descriptor entry (`example`)
+    or else of /openapi.json. Only a usable 402 counts; None leaves the first answer standing (Nexus Data Tools,
+    2026-12-24)."""
     started = time.monotonic()
     try:
         r = _request_same_origin(client, "GET", url, origin)
         if not (r.status_code == 402 and _valid_payment(_challenge_payment(r, url))):
-            body = _openapi_example(client, url, origin)
+            body = example or _openapi_example(client, url, origin)
             if body is None:
                 return None
             started = time.monotonic()
@@ -1222,7 +1232,8 @@ def probe_health(url, well_known=None, inspect_payment=True,
                     sc = r.status_code
                     if method == "POST" and not isinstance(advertised.get("probe_body"), dict):
                         if _input_error(r):
-                            return _quote_after_input_error(c, url, origin) or _post_health(r, url, dt)
+                            return (_quote_after_input_error(c, url, origin, _bazaar_example(advertised))
+                                    or _post_health(r, url, dt))
                         return _post_health(r, url, dt)
                     if sc == 402:
                         return _health_ok(r, dt)
@@ -2833,8 +2844,9 @@ def _example_body(body):
 def _quoted_bodies(live_quotes) -> dict[tuple[str, str], dict]:
     """The declared body each POST resource quoted for: (exact URL, "POST") -> body.
 
-    From verify_x402's live_quotes: the descriptor's probe_body for the route, kept only where
-    the unpaid request that carried it was answered with the route's 402.
+    From verify_x402's live_quotes: the body its descriptor entry declares (probe_body, or the
+    bazaar example), kept only where the unpaid request that carried it was answered with the
+    route's 402.
     """
     bodies: dict[tuple[str, str], dict] = {}
     for quote in live_quotes or []:
@@ -3074,6 +3086,7 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
     docs_seen: list[Any] = []
     advertised_targets: list[tuple[str, str, dict | None]] = []
     method_named_targets: list[tuple[str, str, dict | None]] = []  # those whose entry names its method
+    examples: dict[str, dict] = {}  # url -> the body its entry shows in a bazaar extension (no probe_body)
     declared: dict[str, dict] = {}
     live_quotes: list[dict[str, Any]] = []
     # False when some advertised resource could not be quoted (cap, no
@@ -3190,6 +3203,10 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     if (not res_url.startswith(("http://", "https://"))
                             or not _same_origin(res_url, origin)):
                         continue
+                    if probe_body is None and isinstance(res, dict):
+                        example = _bazaar_example(res)
+                        if example is not None:
+                            examples.setdefault(res_url, example)
                     target = (res_url, res_method, probe_body)
                     if target not in advertised_targets:
                         advertised_targets.append(target)
@@ -3251,6 +3268,19 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     if (again[0] == 402 and again[2] is not None) or _input_error(again[1]):
                         status, r, challenge, facts = again
                         res_method, undeclared = "POST", probe_body is None
+                if undeclared and _input_error(r) and res_url in examples:
+                    # It wants input before it quotes: asked once more with the example body of
+                    # its entry (Ferryman, 2026-12-25). Only a quote counts.
+                    try:
+                        again = _live_quote(c, "POST", res_url, origin, examples[res_url])
+                    except public_http.UnsafeURL as exc:
+                        return unsafe(exc)
+                    except Exception:
+                        net_error = True
+                    else:
+                        if again[0] == 402 and again[2] is not None:
+                            status, r, challenge, facts = again
+                            probe_body, undeclared = examples[res_url], False
                 if undeclared and (status != 402 or challenge is None):
                     quotes_complete = False
                 if res_method == "POST" and _input_error(r):
