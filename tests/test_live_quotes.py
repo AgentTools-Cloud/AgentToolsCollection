@@ -361,6 +361,15 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         # Asked over plain HTTP, a challenge naming https is another address.
         self.assertFalse(crawlers._challenge_matches_url({"resource": {"url": url}}, plain))
 
+    def test_a_challenge_may_leave_out_or_add_the_query(self):
+        url = ORIGIN + "/pay"
+        for resource, asked in ((url, url + "?server=1"), (url + "?request_id=9", url), (url + "/", url)):
+            with self.subTest(resource=resource, asked=asked):
+                self.assertTrue(crawlers._challenge_matches_url({"resource": {"url": resource}}, asked))
+        for resource in (url + "?server=2", ORIGIN + "/pay2", "https://relay.example/pay"):
+            with self.subTest(resource=resource):
+                self.assertFalse(crawlers._challenge_matches_url({"resource": {"url": resource}}, url + "?server=1"))
+
     def test_quotes_are_memoised_only_within_a_pass(self):
         seen = []
         with crawlers.memoised_quotes():

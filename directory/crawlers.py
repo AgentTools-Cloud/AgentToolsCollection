@@ -2705,10 +2705,17 @@ def _challenge_matches_url(obj: Any, url: str, same_origin: bool = False) -> boo
         return not resources or all(
             _same_origin(named(resource), url) for resource in resources
         )
-    return not resources or all(
-        _endpoint_url_key(named(resource)) == _endpoint_url_key(url)
-        for resource in resources
-    )
+    return not resources or all(_same_route(named(resource), url) for resource in resources)
+
+
+def _same_route(resource: str, url: str) -> bool:
+    """The address a 402 names is the one asked: same scheme, host, port and path (one trailing slash
+    aside), and the same query or none on one side. A seller names /pay for /pay?server=..., or adds its
+    own ?request_id= (2026-12-25)."""
+    a, b = urlparse(_endpoint_url_key(resource)), urlparse(_endpoint_url_key(url))
+    return (bool(a.netloc)
+            and (a.scheme, a.netloc, a.path.rstrip("/"), a.params) == (b.scheme, b.netloc, b.path.rstrip("/"), b.params)
+            and (a.query == b.query or not a.query or not b.query))
 
 
 # Live quotes: the 402 an advertised resource answers right now. Many listings
