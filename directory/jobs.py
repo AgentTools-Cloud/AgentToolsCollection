@@ -108,9 +108,16 @@ DOWN_AFTER_DAYS = 14
 SHUT_DOWN_HOSTS = frozenset({
     # Smithery retired its hosted gateway (https://smithery.ai/future); the DNS record went on 2026-12-17.
     "server.smithery.ai",
+    # Its operator wrote on 2026-12-26 that the domain was sold and the site shut down. It now redirects to
+    # agent402.tools, where the paths listed here answer 404.
+    "agent402.dev",
 })
 _ADDRESS_COLUMN = {"services": "url", "a2a_agents": "endpoint_url", "mcp_servers": "endpoint_url"}
 _RESOURCE_LIST_SOURCES = {"flows-litprotocol", "x402-fuchss"}
+
+
+def _host_shut_down(url) -> bool:
+    return (urlsplit(str(url or "")).hostname or "") in SHUT_DOWN_HOSTS
 
 
 def _on_shut_down_host(table: str) -> tuple[str, list[str]]:
@@ -1439,6 +1446,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
         card = card or r["card_url"]
         parsed = res.get("card")
         rpc = None
+        flavour = "v03"
         declared = []
         own_card = (isinstance(parsed, dict) and r["id"] in owned and bool(r["card_url"])
                     and db._exact_endpoint(res.get("card_url") or "") == db._exact_endpoint(r["card_url"]))
@@ -1473,6 +1481,12 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
             if h == "ok" and rpc.get("no_answer"):
                 # 2026-12-15: a readable card used to be "ok" by itself. 18 listings showed healthy while
                 # nothing answered at the address their card names (host gone, timeouts, 502/503).
+                h, silent = "down", True
+        stored = r["endpoint_url"] or ""
+        if h != "down" and r["id"] not in address_moves and _host_shut_down(stored):
+            # Its operator shut the host down: a card still served elsewhere does not keep the stored address
+            # alive. Down unless that address itself still answers as A2A.
+            if _ask_endpoint(stored, flavour).get("state") not in ("live", "auth_gated"):
                 h, silent = "down", True
         last_ok = now if h == "ok" else None
         access = _access_check(r, parsed, rpc, res.get("card_url"))

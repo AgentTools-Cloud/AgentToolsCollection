@@ -333,6 +333,28 @@ class HealthRoundTests(unittest.TestCase):
             jobs.cmd_health_a2a(ids=[self.id])
         return asked
 
+    def test_a_shut_down_host_is_down_though_its_card_is_served_elsewhere(self):
+        # 12-26: agent402.dev was sold and closed. It redirects to agent402.tools, which still serves the card,
+        # so the listing read as healthy by the card alone.
+        gone = "https://agent402.dev/a2a/site-audit-discovery"
+        self.assertIn("agent402.dev", jobs.SHUT_DOWN_HOSTS)
+        with db.writer() as c:
+            c.execute("UPDATE a2a_agents SET endpoint_url=? WHERE id=?", (gone, self.id))
+        elsewhere = "https://botpolis.example/api/pricing"
+        no_rpc = {"state": "unreachable", "latency_ms": 5, "http_status": 404, "detail": "HTTP 404"}
+        redirect = {"state": "wrong_shape", "latency_ms": 5, "http_status": 302, "detail": "HTTP 302"}
+
+        self.run_card_round(elsewhere, {elsewhere: no_rpc, gone: redirect})
+        row = self.row()
+        self.assertEqual((row["endpoint_url"], row["health"]), (gone, "down"))
+        self.assertIsNotNone(row["down_since"])
+
+        # The address answers A2A again: healthy, and the failure is forgotten.
+        live = {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
+        self.run_card_round(elsewhere, {elsewhere: no_rpc, gone: live})
+        row = self.row()
+        self.assertEqual((row["health"], row["down_since"]), ("ok", None))
+
     def test_a_listing_follows_the_address_its_own_card_names(self):
         moved_to = "https://botpolis.example/v2/a2a"
         live = {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
