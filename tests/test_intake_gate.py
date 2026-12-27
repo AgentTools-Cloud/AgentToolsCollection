@@ -111,6 +111,28 @@ class HoldTests(GateTestCase):
         (listing,) = self.listings("mcp")
         self.assertEqual(listing["endpoint_url"], "https://moved.example/mcp")
 
+    def test_another_source_naming_an_old_address_does_not_move_a_listing_back(self):
+        with db.writer() as conn:
+            db.set_meta(conn, "intake_gate", "off")
+        row = _row("mcp", "moving")
+        self.propose("mcp", row)
+        _gate_on()
+        tunnel = dict(row, endpoint_url="https://tunnel.example/mcp")
+        self.propose("mcp", tunnel)
+        (old,) = self.candidates()
+        intake_gate.set_state(old["id"], "unreachable", "unreachable", "连不上", {}, {})
+        self.propose("mcp", dict(row, endpoint_url="https://stable.example/mcp"))
+        intake_gate.write_candidate(self.candidates()[1]["id"], verdict="mcp")
+        later = time.time() + db.INTAKE_UNREACHABLE_RECHECK + 60
+        with patch.object(db.time, "time", return_value=later), self.assertRaises(db.IntakeHeld):
+            self.propose("mcp", dict(tunnel, source="aggregator", source_id="agg-1"))
+        self.assertEqual(self.candidates()[0]["state"], "unreachable")
+        (listing,) = self.listings("mcp")
+        self.assertEqual(listing["endpoint_url"], "https://stable.example/mcp")
+        with patch.object(db.time, "time", return_value=later):
+            self.propose("mcp", tunnel)  # the listing's own source naming it again is looked at
+        self.assertEqual(self.candidates()[0]["state"], "pending")
+
 
 class OutcomeTests(GateTestCase):
     def held(self, kind, label, endpoint=None, **extra):

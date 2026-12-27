@@ -1930,6 +1930,12 @@ def intake_hold(conn, kind: str, row: dict, now: int, src: tuple, listing_id: in
         cand["state"] == "unreachable" and now - int(cand["reviewed_at"] or 0) >= INTAKE_UNREACHABLE_RECHECK) or (
         cand["state"] == "rejected" and row.get("source") == "submission")  # crawls skip it; a submission asks again
     same_source = (cand["source"], cand["source_id"]) == (row.get("source"), row.get("source_id"))
+    # An approval writes the row of the candidate's own source. Once that source has a listing, another one
+    # naming the old address must not put its old row back to review: the listing moved back to it (three
+    # did, 12-17 to 12-26).
+    if (reopen and not same_source and row.get("source") != "submission" and cand["source"] and cand["source_id"]
+            and _source_identity_rows(conn, kind, cand["source"], cand["source_id"])):
+        reopen = False
     conn.execute(
         "UPDATE intake_candidates SET last_seen=?,seen=seen+1,sources_json=?,"
         "row_json=CASE WHEN ? THEN ? ELSE row_json END,"
