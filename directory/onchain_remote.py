@@ -214,6 +214,7 @@ def cmd_import() -> int:
                         batch, manifest.get("code"), meta.get("code"))
         apply = jobs.OnchainApplier(plan)
         apply(results)
+        apply.record_weeks(results)
         log.info("onchain-import: batch %s: %d results, wrote %d services (%d with paying "
                  "demand, %d changed since the plan)", batch, len(results),
                  apply.counts["written"], apply.counts["active"], apply.counts["changed"])

@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import threading
+import datetime as _dt
 import time
 from contextlib import closing
 from pathlib import Path
@@ -2235,7 +2236,7 @@ def onchain_plan(limit=None, stale_days=3, refresh_all=False, now=None) -> dict:
     return {"now": now, "work": [list(k) for k in work],
             "service_keys": {str(sid): [list(k) for k in ks] for sid, ks in service_keys.items()},
             "fingerprints": {str(sid): fingerprints[sid] for sid in service_keys},
-            "orphaned": len(orphaned)}
+            "orphaned": len(orphaned), "full": bool(refresh_all and not limit)}
 
 
 # Addresses in a row an indexer may refuse before the rest of its chain is skipped.
@@ -2316,6 +2317,7 @@ class OnchainApplier:
         self.service_keys = {int(sid): [tuple(k) for k in ks]
                              for sid, ks in plan["service_keys"].items()}
         self.fingerprints = {int(sid): fp for sid, fp in plan["fingerprints"].items()}
+        self.full = bool(plan.get("full"))
         self.written = set()
         self.stored = set()
         self.counts = {"written": 0, "active": 0, "changed": 0}
@@ -2387,16 +2389,97 @@ class OnchainApplier:
             else:
                 self.counts["changed"] += 1
 
+    def record_weeks(self, results) -> int:
+        """After a full sweep, store what each ISO week (UTC days) of its 30 days saw: payments, USDC,
+        paid addresses and payers distinct across addresses and chains, over every address swept and
+        over those an online x402 API advertises (onchain_weeks).
 
-def cmd_onchain(limit=None, stale_days=3, refresh_all=False, rate=1.2, local=False) -> int:
+        Only weeks the window holds whole are written, and only by a sweep of every address: a week
+        cut by either end of the window, or read for a part of the addresses, would come out short.
+        Addresses read one by one carry no days and are left out.
+        """
+        if not self.full:
+            return 0
+        today = _dt.datetime.fromtimestamp(self.now, _dt.timezone.utc).date()
+        # The chains are swept one after the other over some hours, each back 30 days from its own
+        # start: two days in hand at the far end.
+        first_whole, last_whole = today - _dt.timedelta(days=28), today - _dt.timedelta(days=1)
+
+        def whole(week):
+            monday = _dt.date.fromisocalendar(int(week[:4]), int(week[6:]), 1)
+            return first_whole <= monday and monday + _dt.timedelta(days=6) <= last_whole
+
+        with db.connect(read_only=True) as c:
+            online = {(r["chain"], r["address"].lower()) for r in c.execute(
+                "SELECT DISTINCT p.chain, p.address FROM service_paytos p JOIN services s ON s.id = p.service_id "
+                "WHERE p.last_seen >= ? AND s.health = 'ok'", (self.now - _PAYTO_WINDOW,))}
+        cells, swept = {}, {"all": 0, "online": 0}
+        for (chain, addr), res in results.items():
+            if not res or not res.get("ok") or res.get("unmeasured") or "daily_usd" not in res:
+                continue
+            scopes = ("all", "online") if (chain, addr.lower()) in online else ("all",)
+            for scope in scopes:
+                swept[scope] += 1
+            payments, amount = {}, {}
+            for day, n in (res.get("daily") or {}).items():
+                week = crawlers.iso_week(day)
+                payments[week] = payments.get(week, 0) + n
+            for day, usd in res["daily_usd"].items():
+                week = crawlers.iso_week(day)
+                amount[week] = amount.get(week, 0.0) + usd
+            payers = res.get("week_payers") or {}
+            for week, n in payments.items():
+                if not n or not whole(week):
+                    continue
+                for scope in scopes:
+                    cell = cells.setdefault((week, scope), {"payments": 0, "amount": 0.0, "paid": 0, "payers": set()})
+                    cell["payments"] += n
+                    cell["amount"] += amount.get(week, 0.0)
+                    cell["paid"] += 1
+                    cell["payers"].update(payers.get(week, ()))
+        rows = [(week, scope, cell["payments"], round(cell["amount"], 2), len(cell["payers"]), cell["paid"], swept[scope])
+                for (week, scope), cell in sorted(cells.items())]
+        if not rows:
+            return 0
+
+        def op():
+            with db.writer(immediate=True) as c:
+                return db.record_onchain_weeks(c, rows, self.now)
+        written = db.with_retry(op)
+        log.info("onchain: weeks written: %s", ", ".join(
+            "%s %s %d payments $%.0f %d payers" % (week, scope, n, usd, who)
+            for week, scope, n, usd, who, _paid, _swept in rows if scope == "online"))
+        return written
+
+
+# With --weekly, on the days between two full sweeps: read only what was never read.
+_ONLY_UNREAD_DAYS = 36500
+
+
+def _weekly_sweep_day(now=None) -> bool:
+    """Monday by this host's clock: the day every address is read again."""
+    return time.localtime(now).tm_wday == 0
+
+
+def cmd_onchain(limit=None, stale_days=3, refresh_all=False, rate=1.2, local=False, weekly=False) -> int:
     """Signal C: measure real on-chain USDC demand per service across every
     supported chain (Base, Ethereum, Optimism, Polygon, Arbitrum, Gnosis).
+
+    weekly (how the timer runs it since 2026-12-28): on Mondays every address is read again, so
+    that all of them cover the same 30 days and the week that just ended is whole for each
+    (onchain_weeks); on the other days only listings that were never read are. Read in turns of
+    three days, a day with a large seller in its turn went through nearly all of Base's transfers
+    again, and the addresses never covered the same days.
 
     With AGENT_TOOLS_ONCHAIN_WORKER set (and not --local) the measuring is
     handed to that host and imported later by `onchain-import`; any failure
     to hand it over measures here instead.
     """
     from . import onchain_remote
+    if weekly:
+        refresh_all = _weekly_sweep_day()
+        if not refresh_all:
+            stale_days = _ONLY_UNREAD_DAYS
     plan = onchain_plan(limit=limit, stale_days=stale_days, refresh_all=refresh_all)
     if not plan["work"]:
         log.info("onchain: no payTo addresses to refresh")
@@ -2410,7 +2493,7 @@ def cmd_onchain(limit=None, stale_days=3, refresh_all=False, rate=1.2, local=Fal
         except Exception:  # noqa: BLE001 - the local path is the fallback
             log.exception("onchain: handing the batch to the worker failed; measuring here")
     apply = OnchainApplier(plan)
-    onchain_measure(plan["work"], rate=rate, after_chain=apply)
+    apply.record_weeks(onchain_measure(plan["work"], rate=rate, after_chain=apply))
     log.info("onchain: wrote %d services, %d with paying demand",
              apply.counts["written"], apply.counts["active"])
     cmd_rescore()
@@ -3415,6 +3498,8 @@ def main(argv=None) -> int:
     p_onchain.add_argument("--limit", type=int, default=None)
     p_onchain.add_argument("--stale-days", type=int, default=3)
     p_onchain.add_argument("--all", action="store_true")
+    p_onchain.add_argument("--weekly", action="store_true",
+                           help="every address on Mondays, only never-read listings on other days")
     p_onchain.add_argument("--rate", type=float, default=1.2,
                            help="seconds to sleep between indexer queries")
     p_onchain.add_argument("--local", action="store_true",
@@ -3540,7 +3625,7 @@ def main(argv=None) -> int:
         return cmd_retire_stale_tunnels(days=args.days, dry_run=args.dry_run)
     if args.cmd == "onchain":
         return cmd_onchain(limit=args.limit, stale_days=args.stale_days,
-                           refresh_all=args.all, rate=args.rate, local=args.local)
+                           refresh_all=args.all, rate=args.rate, local=args.local, weekly=args.weekly)
     if args.cmd == "onchain-import":
         from . import onchain_remote
         return onchain_remote.cmd_import()

@@ -1762,17 +1762,30 @@ def _rpc(client, url, method, params):
 
 # Distinct payment amounts kept per address; beyond this, amounts count as "other" (-1).
 _AMOUNT_KINDS = 64
-# Pattern keys a bulk result carries besides tx / payers (see pattern_fields).
-PATTERN_KEYS = ("daily", "max_window_tx", "amount_sum_usd", "amounts", "first_paid_at")
+# Pattern keys a bulk result carries besides tx / payers (see pattern_fields). daily_usd is the USDC paid
+# per UTC day and week_payers the payer ids per ISO week: with them a week can be counted on its own
+# (payments, amount, distinct payers), not only the 30 days as a whole.
+PATTERN_KEYS = ("daily", "max_window_tx", "amount_sum_usd", "amounts", "first_paid_at", "daily_usd", "week_payers")
+
+
+def iso_week(day: str) -> str:
+    """ISO week of a UTC day 'YYYY-MM-DD', as '2026-W52'."""
+    year, week, _ = datetime.strptime(day, "%Y-%m-%d").isocalendar()
+    return "%d-W%02d" % (year, week)
 
 
 def merge_pattern(parts: list[dict]) -> dict:
     """Combine pattern keys of one address from several block slices."""
-    daily, amounts = Counter(), Counter()
+    daily, amounts, daily_usd = Counter(), Counter(), Counter()
+    week_payers: dict = {}
     out = {"max_window_tx": 0, "amount_sum_usd": 0.0}
     first = None
     for r in parts:
         daily.update(r.get("daily") or {})
+        for day, usd in (r.get("daily_usd") or {}).items():
+            daily_usd[day] += float(usd)
+        for week, ids in (r.get("week_payers") or {}).items():
+            week_payers.setdefault(week, set()).update(ids)
         amounts.update({k: int(n) for k, n in (r.get("amounts") or {}).items()})
         out["max_window_tx"] = max(out["max_window_tx"], int(r.get("max_window_tx") or 0))
         out["amount_sum_usd"] += float(r.get("amount_sum_usd") or 0)
@@ -1780,6 +1793,9 @@ def merge_pattern(parts: list[dict]) -> dict:
         if f and (first is None or f < first):
             first = f
     out["daily"] = dict(daily)
+    if any("daily_usd" in r for r in parts):
+        out["daily_usd"] = {day: round(usd, 6) for day, usd in daily_usd.items()}
+        out["week_payers"] = {week: sorted(ids) for week, ids in week_payers.items()}
     out["amounts"] = dict(amounts)
     out["amount_sum_usd"] = round(out["amount_sum_usd"], 6)
     if first:
@@ -1798,7 +1814,11 @@ def pattern_fields(res: dict) -> dict:
             "amount_sum_usd": res.get("amount_sum_usd"),
             "distinct_amounts": len([k for k in amounts if k != -1]) + (1 if -1 in amounts else 0),
             "top_amount_share": round(top / tx, 4) if tx else None,
-            "first_paid_at": res.get("first_paid_at")}
+            "first_paid_at": res.get("first_paid_at"),
+            "daily_usd_json": (json.dumps(dict(sorted(res["daily_usd"].items())), separators=(",", ":"))
+                               if "daily_usd" in res else None),
+            "weekly_payers_json": (json.dumps({week: len(ids) for week, ids in sorted(res["week_payers"].items())},
+                                              separators=(",", ":")) if "week_payers" in res else None)}
 
 
 def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_range=None):
@@ -1829,6 +1849,9 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
     # window, amounts (up to _AMOUNT_KINDS distinct values, then "other") and
     # the earliest payment block.
     days_ctr = {a: Counter() for a in wanted}
+    days_usd = {a: Counter() for a in wanted}
+    week_payers: dict = {a: {} for a in wanted}
+    week_of: dict = {}
     window_ctr: Counter = Counter()
     amounts = {a: Counter() for a in wanted}
     amount_sum = Counter()
@@ -1988,7 +2011,8 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                     counts[addr]["raw"] += 1
                     if authorized:
                         counts[addr]["tx"] += 1
-                        counts[addr]["payers"].add(tp[1].lower())
+                        payer = tp[1].lower()
+                        counts[addr]["payers"].add(payer)
                         try:
                             blk = int(entry.get("blockNumber") or "0x0", 16)
                             amt = int(entry.get("data") or "0x0", 16)
@@ -1997,6 +2021,11 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                         day = time.strftime("%Y-%m-%d", time.gmtime(
                             t_head - (head - blk) * block_secs))
                         days_ctr[addr][day] += 1
+                        days_usd[addr][day] += amt
+                        week = week_of.get(day)
+                        if week is None:
+                            week = week_of[day] = iso_week(day)
+                        week_payers[addr].setdefault(week, set()).add(payer)
                         window_ctr[(addr, (blk - start) // block_window)] += 1
                         amount_sum[addr] += amt
                         a_ctr = amounts[addr]
@@ -2078,6 +2107,8 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
         r = {"tx": v["tx"], "payers": len(v["payers"]), "raw_tx": v["raw"],
              "payer_ids": sorted(v["payers"]),
              "daily": dict(days_ctr[a]), "max_window_tx": max_window.get(a, 0),
+             "daily_usd": {day: round(n / 1e6, 6) for day, n in days_usd[a].items()},
+             "week_payers": {week: sorted(ids) for week, ids in week_payers[a].items()},
              "amount_sum_usd": round(amount_sum[a] / 1e6, 6),
              "amounts": {str(k): n for k, n in amounts[a].items()}}
         if a in first_block:

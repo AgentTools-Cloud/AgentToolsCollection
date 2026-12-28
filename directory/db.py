@@ -342,6 +342,23 @@ CREATE TABLE IF NOT EXISTS payto_activity (
     PRIMARY KEY (chain, address)
 );
 
+-- What one ISO week (UTC days) saw on chain: EIP-3009 USDC payments to the payTo
+-- addresses of a full sweep (jobs.cmd_onchain, Mondays), for each week its 30 days
+-- hold whole. scope 'all': every address swept; 'online': those an online x402 API
+-- advertises. payers are distinct across addresses and chains. A later full sweep
+-- writes its weeks again, with the addresses it knows by then.
+CREATE TABLE IF NOT EXISTS onchain_weeks (
+    week           TEXT    NOT NULL,
+    scope          TEXT    NOT NULL,
+    payments       INTEGER NOT NULL,
+    amount_usd     REAL    NOT NULL,
+    payers         INTEGER NOT NULL,
+    paid_addresses INTEGER NOT NULL,
+    addresses      INTEGER NOT NULL,
+    measured_at    INTEGER NOT NULL,
+    PRIMARY KEY (week, scope)
+);
+
 -- Who would buy what each paid seller wallet sells (directory/buyers.py), as a
 -- model read it from the listings behind it. text_hash is of what it was shown.
 CREATE TABLE IF NOT EXISTS seller_buyers (
@@ -942,6 +959,9 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             "ALTER TABLE payto_activity ADD COLUMN top_amount_share REAL",
             "ALTER TABLE payto_activity ADD COLUMN first_paid_at INTEGER",
             "ALTER TABLE payto_activity ADD COLUMN pattern_since INTEGER",
+            # For counting a week on its own (2026-12-28): USDC per UTC day, distinct payers per ISO week.
+            "ALTER TABLE payto_activity ADD COLUMN daily_usd_json TEXT",
+            "ALTER TABLE payto_activity ADD COLUMN weekly_payers_json TEXT",
             # What the MCP server says about itself in initialize (serverInfo).
             "ALTER TABLE mcp_servers ADD COLUMN server_info TEXT",
             # Seller-declared call interfaces (x402 bazaar extension), keyed by
@@ -5699,15 +5719,26 @@ def record_payto_activity(conn: sqlite3.Connection, results: dict, ts: int) -> i
             f = pattern_fields(res)
             conn.execute(
                 "UPDATE payto_activity SET daily_json=?, max_window_tx=?, amount_sum_usd=?, "
-                "distinct_amounts=?, top_amount_share=?, "
+                "distinct_amounts=?, top_amount_share=?, daily_usd_json=?, weekly_payers_json=?, "
                 "first_paid_at=CASE WHEN ? IS NULL THEN first_paid_at "
                 "WHEN first_paid_at IS NULL OR ? < first_paid_at THEN ? ELSE first_paid_at END, "
                 "pattern_since=COALESCE(pattern_since, ?) WHERE chain=? AND address=?",
                 (f["daily_json"], f["max_window_tx"], f["amount_sum_usd"], f["distinct_amounts"],
-                 f["top_amount_share"], f["first_paid_at"], f["first_paid_at"], f["first_paid_at"],
-                 ts, chain, addr))
+                 f["top_amount_share"], f["daily_usd_json"], f["weekly_payers_json"],
+                 f["first_paid_at"], f["first_paid_at"], f["first_paid_at"], ts, chain, addr))
         n += 1
     return n
+
+
+def record_onchain_weeks(conn: sqlite3.Connection, rows: list, ts: int) -> int:
+    """Store the weeks of a full sweep: (week, scope, payments, amount_usd, payers, paid_addresses, addresses)."""
+    conn.executemany(
+        "INSERT INTO onchain_weeks(week, scope, payments, amount_usd, payers, paid_addresses, addresses, "
+        "measured_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(week, scope) DO UPDATE SET "
+        "payments=excluded.payments, amount_usd=excluded.amount_usd, payers=excluded.payers, "
+        "paid_addresses=excluded.paid_addresses, addresses=excluded.addresses, measured_at=excluded.measured_at",
+        [(*row, ts) for row in rows])
+    return len(rows)
 
 
 # A payTo last seen this long ago no longer counts as shared.

@@ -456,6 +456,9 @@ def x402_economy(conn):
 
 
 ONCHAIN_MIN_BASE_COVERAGE = 0.9
+# How old an address's on-chain reading may be and still count. Every address is read once a week
+# (Mondays, jobs.cmd_onchain); nine days keep last week's readings in until the next sweep is through.
+ONCHAIN_FRESH = 9 * 86400
 
 PAYER_BANDS = ((1, "1 payer"), (9, "2–9"), (99, "10–99"), (999, "100–999"),
                (float("inf"), "1,000 or more"))
@@ -474,7 +477,7 @@ def onchain_demand(conn, now):
                   "WHERE last_seen>=? GROUP BY chain, address", (now - 30 * 86400,))}
         rows = [(*r, listed[(r[0], r[1])]) for r in _q(
             conn, "SELECT chain, address, tx_30d, payers_30d, measured FROM payto_activity "
-                  "WHERE checked_at>=?", (now - 7 * 86400,))
+                  "WHERE checked_at>=?", (now - ONCHAIN_FRESH,))
                 if (r[0], r[1]) in listed]
     except sqlite3.Error:
         return {"available": False}

@@ -263,7 +263,7 @@
   <div class="text-xs text-slate-400 mt-4 pt-3 border-t border-slate-100">
     {% if rating.health_checked %}Endpoint last checked {{ rating.health_checked }}.{% endif %}
     {% if rating.payto_checked %} On-chain activity last read {{ rating.payto_checked }}.{% endif %}
-    Availability and on-chain demand are both re-probed daily; the grade
+    Availability is re-probed daily and on-chain demand once a week; the grade
     updates automatically on the next pass. This grade sets search order and
     leaderboards; the readiness score below is shown for reference only.
   </div>

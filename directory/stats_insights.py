@@ -17,7 +17,7 @@ import time
 from collections import Counter, defaultdict
 from urllib.parse import urlsplit
 
-from .stats import (CHAIN_NAMES, KINDS, KIND_LABEL, REFUSED, TABLE, TOPICS,
+from .stats import (CHAIN_NAMES, KINDS, KIND_LABEL, ONCHAIN_FRESH, REFUSED, TABLE, TOPICS,
                     _one, _pct, _q, _quantile, _rows, _topic_hits)
 
 log = logging.getLogger(__name__)
@@ -98,7 +98,7 @@ def paid_sellers(conn, now):
     sellers = {}
     for chain, addr, tx, payers in _q(conn, """
             SELECT chain, address, tx_30d, payers_30d FROM payto_activity
-            WHERE measured=1 AND tx_30d > 0 AND checked_at >= ?""", (now - 7 * 86400,)):
+            WHERE measured=1 AND tx_30d > 0 AND checked_at >= ?""", (now - ONCHAIN_FRESH,)):
         if (chain, addr) in listings:
             sellers[(chain, addr)] = (tx, payers, sorted(listings[(chain, addr)], key=lambda r: (-r[0], r[1])))
     return sellers

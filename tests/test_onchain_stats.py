@@ -49,7 +49,7 @@ class OnchainStatsTests(TemporaryDatabaseTestCase):
         with db.connect() as c:
             self.assertIsNone(c.execute(
                 "SELECT 1 FROM payto_activity WHERE address='0xfailed'").fetchone())
-            later = self.now + 8 * 86400
+            later = self.now + 10 * 86400  # a reading counts for nine days: the sweep is weekly
             self.assertEqual(stats.onchain_demand(c, later), {"available": False})
 
     def render(self, snap):
@@ -92,7 +92,7 @@ class OnchainStatsTests(TemporaryDatabaseTestCase):
             snap = stats.compute(c, self.now)
         for key in ("earners", "payment_patterns"):
             self.assertEqual(snap[key], {"available": False, "reason": "base_incomplete"}, key)
-        self.assertEqual(self.render(snap).count("the Base on-chain read has not completed"), 2)
+        self.assertEqual(self.render(snap).count("the weekly on-chain read of Base has not completed"), 2)
 
     def test_card_is_withheld_while_base_is_mostly_unmeasured(self):
         with db.writer() as c:

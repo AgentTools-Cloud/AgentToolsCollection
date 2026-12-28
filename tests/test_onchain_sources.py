@@ -760,6 +760,142 @@ class Eip3009BulkTests(unittest.TestCase):
         self.assertEqual(results[PAYTO.lower()]["tx"], 0)
 
 
+class WeekOnItsOwnTests(unittest.TestCase):
+    """The sweep keeps the USDC of each UTC day and the payers of each ISO week, so a week can be counted alone."""
+
+    HEAD, DAY = 1_000_000, 43_200  # blocks; a day at 2 s a block
+
+    def sweep(self):
+        import calendar
+        import json
+        other = "0x2222222222222222222222222222222222222222"
+        t_head = calendar.timegm((2026, 12, 28, 8, 0, 0))  # Monday; a day back is Sunday of W52, eight back of W51
+        logs = [(self.HEAD - self.DAY, PAYER, 2_000_000), (self.HEAD - self.DAY, other, 500_000),
+                (self.HEAD - 8 * self.DAY, PAYER, 1_000_000)]
+
+        def handler(request):
+            body = json.loads(request.content)
+            if body["method"] == "eth_blockNumber":
+                return httpx.Response(200, json={"result": hex(self.HEAD)})
+            if body["method"] == "eth_getBlockByNumber":
+                return httpx.Response(200, json={"result": {"timestamp": hex(t_head)}})
+            lo, hi = (int(body["params"][0][k], 16) for k in ("fromBlock", "toBlock"))
+            return httpx.Response(200, json={"result": [
+                {"topics": [crawlers._TRANSFER_TOPIC, crawlers._topic_addr(payer), crawlers._topic_addr(PAYTO)],
+                 "blockNumber": hex(blk), "data": hex(amount)}
+                for blk, payer, amount in logs if lo <= blk <= hi]})
+
+        cfg = {"base": ("https://rpc.invalid", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 2.0, 1000, 4000)}
+        with patch.object(crawlers, "BULK_LOG_CHAINS", cfg), \
+                patch.dict(crawlers.BULK_LOG_WORKERS, {"base": 1}), \
+                patch.object(crawlers.time, "sleep"), \
+                patch.object(crawlers.httpx, "Client", side_effect=_client_with(handler)):
+            results, ok = crawlers.fetch_chain_activity_bulk([PAYTO], chain="base", days=9)
+        self.assertTrue(ok)
+        return results[PAYTO.lower()], crawlers._topic_addr(PAYER).lower(), crawlers._topic_addr(other).lower()
+
+    def test_sweep_keeps_the_amount_of_each_day_and_the_payers_of_each_week(self):
+        import json
+        got, payer, other = self.sweep()
+        self.assertEqual(got["daily"], {"2026-12-27": 2, "2026-12-20": 1})
+        self.assertEqual(got["daily_usd"], {"2026-12-27": 2.5, "2026-12-20": 1.0})
+        self.assertEqual(got["week_payers"], {"2026-W52": sorted([payer, other]), "2026-W51": [payer]})
+        self.assertEqual(got["amount_sum_usd"], 3.5)
+        stored = crawlers.pattern_fields(got)
+        self.assertEqual(json.loads(stored["daily_usd_json"]), {"2026-12-20": 1.0, "2026-12-27": 2.5})
+        self.assertEqual(json.loads(stored["weekly_payers_json"]), {"2026-W51": 1, "2026-W52": 2})
+
+    def test_slices_of_one_address_add_their_days_and_join_their_payers(self):
+        merged = crawlers.merge_pattern([
+            {"daily": {"2026-12-27": 1}, "daily_usd": {"2026-12-27": 1.5}, "week_payers": {"2026-W52": ["p1"]}},
+            {"daily": {"2026-12-27": 2, "2026-12-20": 1}, "daily_usd": {"2026-12-27": 0.5, "2026-12-20": 4.0},
+             "week_payers": {"2026-W52": ["p2", "p1"], "2026-W51": ["p3"]}}])
+        self.assertEqual(merged["daily_usd"], {"2026-12-27": 2.0, "2026-12-20": 4.0})
+        self.assertEqual(merged["week_payers"], {"2026-W52": ["p1", "p2"], "2026-W51": ["p3"]})
+        # slices measured before these were kept merge as they did
+        self.assertNotIn("daily_usd", crawlers.merge_pattern([{"daily": {"2026-12-27": 1}}]))
+
+    def test_iso_week_follows_the_calendar_over_the_new_year(self):
+        self.assertEqual([crawlers.iso_week(d) for d in ("2026-12-27", "2026-12-28", "2027-01-03", "2027-01-04")],
+                         ["2026-W52", "2026-W53", "2026-W53", "2027-W01"])
+
+
+class WeeklySweepTests(TemporaryDatabaseTestCase):
+    """--weekly: every address on Mondays, with the whole weeks written; only unread listings on other days."""
+
+    BASE, OFFLINE, POLYGON = "0x" + "2" * 40, "0x" + "3" * 40, "0x" + "1" * 40
+
+    def setUp(self):
+        super().setUp()
+        import calendar
+        import json as _json
+        self.monday = calendar.timegm((2026, 12, 28, 8, 0, 0))
+        self.ids = {}
+        with db.writer() as conn:
+            for slug, net, pt, health in [("on-polygon", "eip155:137", self.POLYGON, "ok"),
+                                          ("on-base", "eip155:8453", self.BASE, "ok"),
+                                          ("off-base", "eip155:8453", self.OFFLINE, "down")]:
+                _, sid = db.upsert_service(conn, dict(slug=slug, name=slug, url="https://%s.example/x" % slug,
+                                                      source="fixture", source_id=slug, health=health))
+                conn.execute("UPDATE services SET payment=? WHERE id=?",
+                             (_json.dumps({"accepts": [{"network": net, "pay_to": pt}]}), sid))
+                self.ids[slug] = sid
+            # read five days ago: not due before Monday
+            conn.execute("UPDATE services SET payto_checked=?, payto_tx_30d=9 WHERE id=?",
+                         (self.monday - 5 * 86400, self.ids["on-polygon"]))
+
+    def run_weekly(self, monday):
+        asked = {"bulk": [], "one": []}
+
+        def bulk(addrs, chain="base", **kw):
+            asked["bulk"].extend(addrs)
+            return {a.lower(): {
+                "tx": 9, "payers": 4, "payer_ids": ["p1", "p2", "p3", "p9"], "max_window_tx": 1, "amount_sum_usd": 13.5,
+                "amounts": {}, "daily": {"2026-12-22": 2, "2026-12-15": 1, "2026-12-28": 1, "2026-11-29": 5},
+                "daily_usd": {"2026-12-22": 3.0, "2026-12-15": 1.0, "2026-12-28": 0.5, "2026-11-29": 9.0},
+                "week_payers": {"2026-W52": ["p1", "p2"], "2026-W51": ["p1"], "2026-W53": ["p3"], "2026-W48": ["p9"]},
+            } for a in addrs}, True
+
+        def one(pt, chain="base", **kw):
+            asked["one"].append(pt)
+            return {"tx": 5, "payers": 1, "ok": True, "capped": False, "payer_ids": ["x"]}
+
+        with patch.object(jobs.time, "time", return_value=float(self.monday)), \
+                patch.object(jobs, "_weekly_sweep_day", return_value=monday), \
+                patch.object(jobs.crawlers, "BULK_LOG_CHAINS", {"base": None}), \
+                patch.object(jobs.crawlers, "fetch_chain_activity_bulk", side_effect=bulk), \
+                patch.object(jobs.crawlers, "fetch_payto_activity", side_effect=one), \
+                patch.object(jobs.time, "sleep"), patch.object(jobs, "cmd_rescore"):
+            jobs.cmd_onchain(weekly=True)
+        with closing(db.connect(read_only=True)) as conn:
+            weeks = {(r[0], r[1]): tuple(r[2:]) for r in conn.execute(
+                "SELECT week, scope, payments, amount_usd, payers, paid_addresses, addresses FROM onchain_weeks")}
+            kept = conn.execute("SELECT daily_usd_json, weekly_payers_json FROM payto_activity WHERE address=?",
+                                (self.BASE,)).fetchone()
+        return asked, weeks, kept
+
+    def test_between_mondays_only_listings_never_read_are_read(self):
+        asked, weeks, _kept = self.run_weekly(monday=False)
+        self.assertEqual(asked["one"], [])  # the Polygon listing was read five days ago: it waits for Monday
+        self.assertEqual(sorted(asked["bulk"]), [self.BASE, self.OFFLINE])
+        self.assertEqual(weeks, {})  # a part of the addresses says nothing about a week
+
+    def test_on_mondays_every_address_is_read_and_the_whole_weeks_are_written(self):
+        import json
+        asked, weeks, kept = self.run_weekly(monday=True)
+        self.assertEqual(asked["one"], [self.POLYGON])
+        self.assertEqual(sorted(asked["bulk"]), [self.BASE, self.OFFLINE])
+        # W52 and W51 lie whole inside the 30 days; W53 has only begun and W48 began before them
+        self.assertEqual(sorted(weeks), [("2026-W51", "all"), ("2026-W51", "online"), ("2026-W52", "all"), ("2026-W52", "online")])
+        # (payments, USDC, distinct payers, paid addresses, addresses swept); the address of the offline API is in "all" only,
+        # the Polygon address is read without days and in neither
+        self.assertEqual(weeks[("2026-W52", "online")], (2, 3.0, 2, 1, 1))
+        self.assertEqual(weeks[("2026-W52", "all")], (4, 6.0, 2, 2, 2))
+        self.assertEqual(weeks[("2026-W51", "online")], (1, 1.0, 1, 1, 1))
+        self.assertEqual(json.loads(kept[0])["2026-12-22"], 3.0)
+        self.assertEqual(json.loads(kept[1]), {"2026-W48": 1, "2026-W51": 1, "2026-W52": 2, "2026-W53": 1})
+
+
 class SolanaOnlyListingTests(TemporaryDatabaseTestCase):
     def test_solana_only_listing_gets_null_demand_not_zero(self):
         import json as _json
