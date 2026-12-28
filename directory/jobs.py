@@ -2146,13 +2146,16 @@ def _service_fingerprint(url, payment, call_info) -> str:
     return hashlib.sha256(json.dumps([url, payment, call_info]).encode()).hexdigest()[:24]
 
 
-def onchain_plan(limit=None, stale_days=3, refresh_all=False, now=None) -> dict:
+def onchain_plan(limit=None, stale_days=3, refresh_all=False, now=None, reuse_since=None) -> dict:
     """Pick the (chain, payTo) keys to measure and the listings they cover.
 
     Records advertised payTo history and clears orphaned demand (both local
     writes), then returns a plan that measure and apply steps share, also
     across machines: {"now", "work", "service_keys", "fingerprints",
-    "orphaned"}. Keys are [chain, address] lists so the plan is JSON.
+    "orphaned", "full", "known"}. Keys are [chain, address] lists so the plan is JSON.
+
+    reuse_since: an address read at or after this time is not measured again; its listings
+    take the reading the table holds ("known": [chain, address, result] lists).
     """
     now = int(now or time.time())
     stale_cutoff = now - stale_days * 86400
@@ -2232,17 +2235,33 @@ def onchain_plan(limit=None, stale_days=3, refresh_all=False, now=None) -> dict:
         log.info("onchain: cleared demand on %d services with no readable payTo left",
                  db.with_retry(op_orphan))
 
-    work = list(key_services)
+    # Between two sweeps of every address, a listing that is new or that changed its wallet often
+    # advertises an address the week's sweep has read. Sweeping the chain for it again would bring
+    # back every transfer of that address (millions for a large seller) to learn what is stored.
+    known = {}
+    if reuse_since and not refresh_all:
+        with db.connect(read_only=True) as c:
+            for r in c.execute(
+                    "SELECT chain, address, tx_30d, payers_30d, measured FROM payto_activity "
+                    "WHERE checked_at >= ?", (int(reuse_since),)):
+                k = (r["chain"], r["address"])
+                if k in key_services:
+                    known[k] = {"tx": int(r["tx_30d"] or 0), "payers": int(r["payers_30d"] or 0),
+                                "ok": True, "capped": False,
+                                **({} if r["measured"] else {"unmeasured": True})}
+
+    work = [k for k in key_services if k not in known]
     if limit:
         work = work[:limit]
-        allowed = set(work)
+        allowed = {*work, *known}
         # only write services fully covered by the limited work set
         service_keys = {sid: ks for sid, ks in service_keys.items()
                         if all(k in allowed for k in ks)}
     return {"now": now, "work": [list(k) for k in work],
             "service_keys": {str(sid): [list(k) for k in ks] for sid, ks in service_keys.items()},
             "fingerprints": {str(sid): fingerprints[sid] for sid in service_keys},
-            "orphaned": len(orphaned), "full": bool(refresh_all and not limit)}
+            "orphaned": len(orphaned), "full": bool(refresh_all and not limit),
+            "known": [[k[0], k[1], v] for k, v in known.items()]}
 
 
 # Addresses in a row an indexer may refuse before the rest of its chain is skipped.
@@ -2324,8 +2343,11 @@ class OnchainApplier:
                              for sid, ks in plan["service_keys"].items()}
         self.fingerprints = {int(sid): fp for sid, fp in plan["fingerprints"].items()}
         self.full = bool(plan.get("full"))
+        # Readings the plan took from the table: they cover listings like measured ones and are
+        # not written back (the stored row holds more than the reading does).
+        self.known = {(k[0], k[1]): k[2] for k in plan.get("known") or ()}
         self.written = set()
-        self.stored = set()
+        self.stored = set(self.known)
         self.counts = {"written": 0, "active": 0, "changed": 0}
 
     def _unchanged(self, conn, sid):
@@ -2350,6 +2372,8 @@ class OnchainApplier:
 
     def __call__(self, results):
         self._store_addresses(results)
+        if self.known:
+            results = {**self.known, **results}
         for sid, keys in self.service_keys.items():
             if sid in self.written or not all(k in results for k in keys):
                 continue
@@ -2396,16 +2420,32 @@ class OnchainApplier:
                 self.counts["changed"] += 1
 
     def record_weeks(self, results) -> int:
-        """After a full sweep, store what each ISO week (UTC days) of its 30 days saw: payments, USDC,
-        paid addresses and payers distinct across addresses and chains, over every address swept and
-        over those an online x402 API advertises (onchain_weeks).
+        """After a sweep of every address, store what each ISO week (UTC days) of its 30 days saw:
+        payments, USDC, paid addresses and payers distinct across addresses and chains, over every
+        address swept and over those an online x402 API advertises (onchain_weeks).
 
-        Only weeks the window holds whole are written, and only by a sweep of every address: a week
-        cut by either end of the window, or read for a part of the addresses, would come out short.
-        Addresses read one by one carry no days and are left out.
+        Only weeks the window holds whole are written, each of them also when it saw no payment,
+        and only by a sweep of every address: a week cut by either end of the window, or read for
+        a part of the addresses, would come out short. For the same reason nothing is written when
+        an address that had payments came back without its days, which is what a failed sweep of
+        its chain leaves: the next --weekly run then reads every address again (_swept_this_week).
+        Addresses on chains read one by one carry no days and are left out.
         """
         if not self.full:
             return 0
+        wanted = {k for keys in self.service_keys.values() for k in keys if k[0] in crawlers.BULK_LOG_CHAINS}
+        without_days = [k for k in wanted
+                        if not ((results.get(k) or {}).get("ok") and "daily_usd" in results[k])]
+        if without_days:
+            with db.connect(read_only=True) as c:
+                paid = {(r["chain"], r["address"]) for r in c.execute(
+                    "SELECT chain, address FROM payto_activity WHERE tx_30d > 0")}
+            short = [k for k in without_days if k in paid]
+            if short:
+                log.warning("onchain: %d addresses with payments were read without their days (%s); "
+                            "the weeks are not written and the next run reads every address again",
+                            len(short), ", ".join(sorted({k[0] for k in short})))
+                return 0
         today = _dt.datetime.fromtimestamp(self.now, _dt.timezone.utc).date()
         # The chains are swept one after the other over some hours, each back 30 days from its own
         # start: two days in hand at the far end.
@@ -2415,11 +2455,16 @@ class OnchainApplier:
             monday = _dt.date.fromisocalendar(int(week[:4]), int(week[6:]), 1)
             return first_whole <= monday and monday + _dt.timedelta(days=6) <= last_whole
 
+        days = [(first_whole + _dt.timedelta(days=i)).isoformat() for i in range((last_whole - first_whole).days + 1)]
+        cells = {(week, scope): {"payments": 0, "amount": 0.0, "paid": 0, "payers": set()}
+                 for week in sorted({crawlers.iso_week(day) for day in days}) if whole(week)
+                 for scope in ("all", "online")}
+
         with db.connect(read_only=True) as c:
             online = {(r["chain"], r["address"].lower()) for r in c.execute(
                 "SELECT DISTINCT p.chain, p.address FROM service_paytos p JOIN services s ON s.id = p.service_id "
                 "WHERE p.last_seen >= ? AND s.health = 'ok'", (self.now - _PAYTO_WINDOW,))}
-        cells, swept = {}, {"all": 0, "online": 0}
+        swept = {"all": 0, "online": 0}
         for (chain, addr), res in results.items():
             if not res or not res.get("ok") or res.get("unmeasured") or "daily_usd" not in res:
                 continue
@@ -2438,7 +2483,7 @@ class OnchainApplier:
                 if not n or not whole(week):
                     continue
                 for scope in scopes:
-                    cell = cells.setdefault((week, scope), {"payments": 0, "amount": 0.0, "paid": 0, "payers": set()})
+                    cell = cells[(week, scope)]
                     cell["payments"] += n
                     cell["amount"] += amount.get(week, 0.0)
                     cell["paid"] += 1
@@ -2458,48 +2503,65 @@ class OnchainApplier:
         return written
 
 
-# With --weekly, on the days between two full sweeps: read only what was never read.
+# With --weekly, on the days after the week's sweep: read only what was never read.
 _ONLY_UNREAD_DAYS = 36500
 
 
-def _weekly_sweep_day(now=None) -> bool:
-    """Monday by this host's clock: the day every address is read again."""
-    return time.localtime(now).tm_wday == 0
+def _week_start(now=None) -> int:
+    """00:00 of this week's Monday by this host's clock."""
+    day = _dt.datetime.fromtimestamp(time.time() if now is None else now)
+    monday = (day - _dt.timedelta(days=day.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(monday.timestamp())
+
+
+def _swept_this_week(now=None) -> bool:
+    """Whether a sweep of every address has written its weeks since this week's Monday began."""
+    with db.connect(read_only=True) as c:
+        last = c.execute("SELECT MAX(measured_at) FROM onchain_weeks").fetchone()[0]
+    return bool(last) and last >= _week_start(now)
 
 
 def cmd_onchain(limit=None, stale_days=3, refresh_all=False, rate=1.2, local=False, weekly=False) -> int:
     """Signal C: measure real on-chain USDC demand per service across every
     supported chain (Base, Ethereum, Optimism, Polygon, Arbitrum, Gnosis).
 
-    weekly (how the timer runs it since 2026-12-28): on Mondays every address is read again, so
-    that all of them cover the same 30 days and the week that just ended is whole for each
-    (onchain_weeks); on the other days only listings that were never read are. Read in turns of
-    three days, a day with a large seller in its turn went through nearly all of Base's transfers
-    again, and the addresses never covered the same days.
+    weekly (how the timer runs it since 2026-12-28): the first run of a week, a Monday's, reads
+    every address again, so that all of them cover the same 30 days and the week that just ended
+    is whole for each (onchain_weeks). If that sweep left the weeks unwritten, the next day's run
+    is one too. After it, only listings that were never read are read, and an address the sweep
+    has read is not read again for them. Read in turns of three days, a day with a large seller
+    in its turn went through nearly all of Base's transfers again, and the addresses never
+    covered the same days.
 
     With AGENT_TOOLS_ONCHAIN_WORKER set (and not --local) the measuring is
     handed to that host and imported later by `onchain-import`; any failure
     to hand it over measures here instead.
     """
     from . import onchain_remote
+    reuse_since = None
     if weekly:
-        refresh_all = _weekly_sweep_day()
+        refresh_all = refresh_all or not _swept_this_week()
         if not refresh_all:
-            stale_days = _ONLY_UNREAD_DAYS
-    plan = onchain_plan(limit=limit, stale_days=stale_days, refresh_all=refresh_all)
-    if not plan["work"]:
+            stale_days, reuse_since = _ONLY_UNREAD_DAYS, _week_start()
+    plan = onchain_plan(limit=limit, stale_days=stale_days, refresh_all=refresh_all, reuse_since=reuse_since)
+    if not plan["work"] and not plan["known"]:
         log.info("onchain: no payTo addresses to refresh")
         if plan["orphaned"]:
             cmd_rescore()
         return 0
-    if not local and onchain_remote.worker():
+    if plan["known"]:
+        log.info("onchain: %d addresses were read this week; their listings take that reading", len(plan["known"]))
+    if plan["work"] and not local and onchain_remote.worker():
         try:
             if onchain_remote.dispatch(plan):
                 return 0
         except Exception:  # noqa: BLE001 - the local path is the fallback
             log.exception("onchain: handing the batch to the worker failed; measuring here")
     apply = OnchainApplier(plan)
-    apply.record_weeks(onchain_measure(plan["work"], rate=rate, after_chain=apply))
+    if plan["work"]:
+        apply.record_weeks(onchain_measure(plan["work"], rate=rate, after_chain=apply))
+    else:
+        apply({})
     log.info("onchain: wrote %d services, %d with paying demand",
              apply.counts["written"], apply.counts["active"])
     cmd_rescore()
@@ -3505,7 +3567,7 @@ def main(argv=None) -> int:
     p_onchain.add_argument("--stale-days", type=int, default=3)
     p_onchain.add_argument("--all", action="store_true")
     p_onchain.add_argument("--weekly", action="store_true",
-                           help="every address on Mondays, only never-read listings on other days")
+                           help="every address once a week (the week's first run), then only never-read listings")
     p_onchain.add_argument("--rate", type=float, default=1.2,
                            help="seconds to sleep between indexer queries")
     p_onchain.add_argument("--local", action="store_true",

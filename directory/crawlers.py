@@ -1646,6 +1646,12 @@ BULK_LOG_CHAINS = {
 # sweep of 12-22 and 12-23 before it finished; publicnode returned the same logs
 # over 24 windows and took 900 calls without a 429 (2026-12-24).
 BULK_LOG_SPARE_RPCS = {"base": ("https://base-rpc.publicnode.com",)}
+# Few addresses bring few logs back, so one call can cover more blocks:
+# chain -> (blocks per call, for at most this many addresses). Without a key Tenderly's gateway
+# takes 10,000 blocks and publicnode 50,000 (asked 2026-12-28). The addresses new on a day, some
+# dozens, are read in ~1,300 calls instead of ~13,000; a range that still holds more logs than a
+# node returns is halved like any other.
+BULK_LOG_WIDE = {"base": (10000, 400)}
 # A window refused after all its tries is read once more when the batch is done;
 # more than this many means the nodes are down and the sweep stops at once.
 BULK_LOG_MAX_FAILED = 20
@@ -1844,6 +1850,9 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
     workers = max(1, BULK_LOG_WORKERS.get(chain, 1))
 
     wanted = sorted({a.lower() for a in paytos if a})
+    # Blocks asked for in one call. block_window stays the unit max_window_tx is counted in.
+    wide = BULK_LOG_WIDE.get(chain)
+    call_blocks = wide[0] if wide and len(wanted) <= wide[1] else block_window
     counts = {a: {"tx": 0, "raw": 0, "payers": set()} for a in wanted}
     # Payment patterns (EIP-3009 payments only): per UTC day, per block
     # window, amounts (up to _AMOUNT_KINDS distinct values, then "other") and
@@ -1863,10 +1872,11 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
                                                 write=10.0, pool=10.0),
                           headers={"User-Agent": UA}) as c:
             urls = [rpc_url, *BULK_LOG_SPARE_RPCS.get(chain, ())]
+            busy = []
             if block_range:
                 head = int(block_range[1])
             else:
-                heads, busy = {}, []
+                heads = {}
                 for url in urls:
                     try:
                         heads[url] = int(_rpc(c, url, "eth_blockNumber", []), 16)
@@ -1897,7 +1907,7 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
 
             batches = [wanted[i:i + addr_batch]
                        for i in range(0, len(wanted), addr_batch)]
-            windows = list(range(start, head + 1, block_window))
+            windows = list(range(start, head + 1, call_blocks))
             total = len(batches) * len(windows)
             log.info("onchain bulk %s: %d addresses, %d windows, %d calls",
                      chain, len(wanted), len(windows), total)
@@ -2040,7 +2050,7 @@ def fetch_chain_activity_bulk(paytos, chain="base", days=30, rate=0.15, block_ra
             for batch in batches:
                 topics = [_TRANSFER_TOPIC, None,
                           [_topic_addr(a) for a in batch]]
-                spans = iter([(lo, min(lo + block_window - 1, head))
+                spans = iter([(lo, min(lo + call_blocks - 1, head))
                               for lo in windows])
                 failed = []
                 # Windows are independent; a few in flight hide node latency.

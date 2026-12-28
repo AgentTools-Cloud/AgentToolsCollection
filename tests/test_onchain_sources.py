@@ -53,6 +53,16 @@ def _client_with(handler, authorize=True):
     return lambda **kw: real(transport=httpx.MockTransport(h), **kw)
 
 
+class _OwnWindows:
+    """For sweeps that are about the chain's own block window: no wider calls for few addresses."""
+
+    def setUp(self):
+        super().setUp()
+        narrow = patch.dict(crawlers.BULK_LOG_WIDE, clear=True)
+        narrow.start()
+        self.addCleanup(narrow.stop)
+
+
 class EtherscanPerAddressTests(unittest.TestCase):
     def setUp(self):
         crawlers._etherscan_last_call = 0.0
@@ -195,7 +205,7 @@ class BulkSweepThrottleTests(unittest.TestCase):
         self.assertEqual(results[PAYTO.lower()]["tx"], 1)
 
 
-class SpareNodeTests(unittest.TestCase):
+class SpareNodeTests(_OwnWindows, unittest.TestCase):
     """Base has a second node: a refused call goes there, and a window both refused is read again."""
 
     FIRST = 9999 - 4320  # start of the first window of the sweep below
@@ -490,7 +500,7 @@ class HyperEvmBulkTests(unittest.TestCase):
                                              [crawlers._topic_addr(PAYTO)]])
 
 
-class BulkSweepMemoryTests(unittest.TestCase):
+class BulkSweepMemoryTests(_OwnWindows, unittest.TestCase):
     def test_parallel_sweep_keeps_few_windows_queued(self):
         """Every window used to be submitted up front, so finished futures kept
         all log lists alive and the 2026-11-13 Base run was OOM-killed."""
@@ -585,7 +595,7 @@ class ArcBulkConfigTests(unittest.TestCase):
         self.assertEqual(state["calls"], 3)
 
 
-class ConcurrentBulkTests(unittest.TestCase):
+class ConcurrentBulkTests(_OwnWindows, unittest.TestCase):
     """Base windows run in parallel; every window counts once, failures stay fatal."""
 
     def run_bulk(self, handler, workers=4):
@@ -820,80 +830,212 @@ class WeekOnItsOwnTests(unittest.TestCase):
                          ["2026-W52", "2026-W53", "2026-W53", "2027-W01"])
 
 
-class WeeklySweepTests(TemporaryDatabaseTestCase):
-    """--weekly: every address on Mondays, with the whole weeks written; only unread listings on other days."""
+class WideCallTests(unittest.TestCase):
+    """Few addresses are read in calls that cover more blocks; what is counted does not change."""
 
-    BASE, OFFLINE, POLYGON = "0x" + "2" * 40, "0x" + "3" * 40, "0x" + "1" * 40
+    BLOCKS = (20_100, 20_200, 21_700)  # the first two share a 1,000-block window
+
+    def sweep(self, addresses, **kw):
+        import json
+        calls = []
+
+        def handler(request):
+            body = json.loads(request.content)
+            if body["method"] == "eth_blockNumber":
+                self.assertNotIn("block_range", kw)  # a slice is given its blocks
+                return httpx.Response(200, json={"result": hex(49_999)})
+            if body["method"] == "eth_getBlockByNumber":
+                return httpx.Response(200, json={"result": {"timestamp": "0x0"}})
+            lo, hi = (int(body["params"][0][k], 16) for k in ("fromBlock", "toBlock"))
+            calls.append((lo, hi))
+            return httpx.Response(200, json={"result": [
+                {"topics": [crawlers._TRANSFER_TOPIC, crawlers._topic_addr(PAYER), crawlers._topic_addr(PAYTO)],
+                 "blockNumber": hex(blk), "data": hex(1_000_000)} for blk in self.BLOCKS if lo <= blk <= hi]})
+
+        cfg = {"base": ("https://rpc.invalid", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 1.0, 1000, 4000)}
+        with patch.object(crawlers, "BULK_LOG_CHAINS", cfg), \
+                patch.dict(crawlers.BULK_LOG_WIDE, {"base": (10000, 2)}), \
+                patch.dict(crawlers.BULK_LOG_WORKERS, {"base": 1}), \
+                patch.object(crawlers.time, "sleep"), \
+                patch.object(crawlers.httpx, "Client", side_effect=_client_with(handler)):
+            results, ok = crawlers.fetch_chain_activity_bulk(addresses, chain="base", days=49_999 / 86400, **kw)
+        self.assertTrue(ok)
+        return results[PAYTO.lower()], calls
+
+    def test_few_addresses_take_a_tenth_of_the_calls_and_count_the_same(self):
+        few, few_calls = self.sweep([PAYTO, "0x" + "5" * 40])
+        many, many_calls = self.sweep([PAYTO, "0x" + "5" * 40, "0x" + "6" * 40])
+        self.assertEqual([hi - lo + 1 for lo, hi in few_calls], [10000] * 5)
+        self.assertEqual([hi - lo + 1 for lo, hi in many_calls], [1000] * 50)
+        for key in ("tx", "payers", "raw_tx", "daily", "daily_usd", "amount_sum_usd", "week_payers", "max_window_tx"):
+            self.assertEqual(few[key], many[key], key)
+        self.assertEqual((few["tx"], few["max_window_tx"]), (3, 2))
+
+    def test_a_slice_of_the_window_is_swept_on_its_own(self):
+        got, calls = self.sweep([PAYTO], block_range=(20_150, 21_999))
+        self.assertEqual(calls, [(20_150, 21_999)])
+        self.assertEqual(got["tx"], 2)
+
+
+class WeeklySweepTests(TemporaryDatabaseTestCase):
+    """--weekly: the week's first run reads every address and writes the whole weeks; after it only
+    listings never read are read, and not for an address that sweep has read."""
+
+    BASE, OFFLINE, POLYGON, CELO = "0x" + "2" * 40, "0x" + "3" * 40, "0x" + "1" * 40, "0x" + "4" * 40
+    READING = {
+        "tx": 9, "payers": 4, "payer_ids": ["p1", "p2", "p3", "p9"], "max_window_tx": 1, "amount_sum_usd": 13.5,
+        "amounts": {}, "daily": {"2026-12-22": 2, "2026-12-15": 1, "2026-12-28": 1, "2026-11-29": 5},
+        "daily_usd": {"2026-12-22": 3.0, "2026-12-15": 1.0, "2026-12-28": 0.5, "2026-11-29": 9.0},
+        "week_payers": {"2026-W52": ["p1", "p2"], "2026-W51": ["p1"], "2026-W53": ["p3"], "2026-W48": ["p9"]},
+    }
 
     def setUp(self):
         super().setUp()
         import calendar
-        import json as _json
         self.monday = calendar.timegm((2026, 12, 28, 8, 0, 0))
         self.ids = {}
+        for slug, net, pt, health in [("on-polygon", "eip155:137", self.POLYGON, "ok"),
+                                      ("on-base", "eip155:8453", self.BASE, "ok"),
+                                      ("off-base", "eip155:8453", self.OFFLINE, "down")]:
+            self.add_listing(slug, net, pt, health)
         with db.writer() as conn:
-            for slug, net, pt, health in [("on-polygon", "eip155:137", self.POLYGON, "ok"),
-                                          ("on-base", "eip155:8453", self.BASE, "ok"),
-                                          ("off-base", "eip155:8453", self.OFFLINE, "down")]:
-                _, sid = db.upsert_service(conn, dict(slug=slug, name=slug, url="https://%s.example/x" % slug,
-                                                      source="fixture", source_id=slug, health=health))
-                conn.execute("UPDATE services SET payment=? WHERE id=?",
-                             (_json.dumps({"accepts": [{"network": net, "pay_to": pt}]}), sid))
-                self.ids[slug] = sid
-            # read five days ago: not due before Monday
+            # read five days ago: not due before the next sweep of every address
             conn.execute("UPDATE services SET payto_checked=?, payto_tx_30d=9 WHERE id=?",
                          (self.monday - 5 * 86400, self.ids["on-polygon"]))
 
-    def run_weekly(self, monday):
+    def add_listing(self, slug, net, pt, health="ok"):
+        import json
+        with db.writer() as conn:
+            _, sid = db.upsert_service(conn, dict(slug=slug, name=slug, url="https://%s.example/x" % slug,
+                                                  source="fixture", source_id=slug, health=health))
+            conn.execute("UPDATE services SET payment=? WHERE id=?",
+                         (json.dumps({"accepts": [{"network": net, "pay_to": pt}]}), sid))
+            self.ids[slug] = sid
+
+    def stored(self, address, tx, when):
+        """A reading of the address the table holds from an earlier run."""
+        with db.writer() as conn:
+            db.record_payto_activity(conn, {("base", address): dict(self.READING, tx=tx, payers=3, ok=True)}, when)
+
+    def listing(self, slug):
+        with closing(db.connect(read_only=True)) as conn:
+            return tuple(conn.execute("SELECT payto_tx_30d, payto_payers_30d, payto_checked FROM services WHERE id=?",
+                                      (self.ids[slug],)).fetchone())
+
+    def run_weekly(self, swept=False, failing=(), **kw):
+        """swept: a sweep of every address wrote its weeks an hour ago. failing: chains whose nodes answer nothing."""
         asked = {"bulk": [], "one": []}
 
         def bulk(addrs, chain="base", **kw):
+            if chain in failing:
+                return {}, False
             asked["bulk"].extend(addrs)
-            return {a.lower(): {
-                "tx": 9, "payers": 4, "payer_ids": ["p1", "p2", "p3", "p9"], "max_window_tx": 1, "amount_sum_usd": 13.5,
-                "amounts": {}, "daily": {"2026-12-22": 2, "2026-12-15": 1, "2026-12-28": 1, "2026-11-29": 5},
-                "daily_usd": {"2026-12-22": 3.0, "2026-12-15": 1.0, "2026-12-28": 0.5, "2026-11-29": 9.0},
-                "week_payers": {"2026-W52": ["p1", "p2"], "2026-W51": ["p1"], "2026-W53": ["p3"], "2026-W48": ["p9"]},
-            } for a in addrs}, True
+            return {a.lower(): dict(self.READING) for a in addrs}, True
 
         def one(pt, chain="base", **kw):
+            if chain in failing:
+                return {"tx": 0, "payers": 0, "ok": False, "capped": False}
             asked["one"].append(pt)
             return {"tx": 5, "payers": 1, "ok": True, "capped": False, "payer_ids": ["x"]}
 
+        if swept:
+            with db.writer() as conn:
+                db.record_onchain_weeks(conn, [("2026-W40", "online", 1, 1.0, 1, 1, 1)], self.monday - 3600)
         with patch.object(jobs.time, "time", return_value=float(self.monday)), \
-                patch.object(jobs, "_weekly_sweep_day", return_value=monday), \
-                patch.object(jobs.crawlers, "BULK_LOG_CHAINS", {"base": None}), \
+                patch.object(jobs, "_week_start", return_value=self.monday - 3 * 3600), \
+                patch.object(jobs.crawlers, "BULK_LOG_CHAINS", {"base": None, "celo": None}), \
                 patch.object(jobs.crawlers, "fetch_chain_activity_bulk", side_effect=bulk), \
                 patch.object(jobs.crawlers, "fetch_payto_activity", side_effect=one), \
                 patch.object(jobs.time, "sleep"), patch.object(jobs, "cmd_rescore"):
-            jobs.cmd_onchain(weekly=True)
+            jobs.cmd_onchain(weekly=True, **kw)
+            swept_after = jobs._swept_this_week()
         with closing(db.connect(read_only=True)) as conn:
             weeks = {(r[0], r[1]): tuple(r[2:]) for r in conn.execute(
-                "SELECT week, scope, payments, amount_usd, payers, paid_addresses, addresses FROM onchain_weeks")}
-            kept = conn.execute("SELECT daily_usd_json, weekly_payers_json FROM payto_activity WHERE address=?",
-                                (self.BASE,)).fetchone()
-        return asked, weeks, kept
+                "SELECT week, scope, payments, amount_usd, payers, paid_addresses, addresses FROM onchain_weeks "
+                "WHERE week != '2026-W40'")}
+            kept = {r[0]: tuple(r[1:]) for r in conn.execute(
+                "SELECT address, daily_usd_json, weekly_payers_json, checked_at, tx_30d FROM payto_activity")}
+        return asked, weeks, kept, swept_after
 
-    def test_between_mondays_only_listings_never_read_are_read(self):
-        asked, weeks, _kept = self.run_weekly(monday=False)
-        self.assertEqual(asked["one"], [])  # the Polygon listing was read five days ago: it waits for Monday
-        self.assertEqual(sorted(asked["bulk"]), [self.BASE, self.OFFLINE])
-        self.assertEqual(weeks, {})  # a part of the addresses says nothing about a week
-
-    def test_on_mondays_every_address_is_read_and_the_whole_weeks_are_written(self):
+    def test_the_weeks_first_run_reads_every_address_and_writes_the_whole_weeks(self):
         import json
-        asked, weeks, kept = self.run_weekly(monday=True)
+        asked, weeks, kept, swept_after = self.run_weekly()
         self.assertEqual(asked["one"], [self.POLYGON])
         self.assertEqual(sorted(asked["bulk"]), [self.BASE, self.OFFLINE])
-        # W52 and W51 lie whole inside the 30 days; W53 has only begun and W48 began before them
-        self.assertEqual(sorted(weeks), [("2026-W51", "all"), ("2026-W51", "online"), ("2026-W52", "all"), ("2026-W52", "online")])
+        # W49 to W52 lie whole inside the 30 days; W53 has only begun and W48 began before them
+        self.assertEqual(sorted(weeks), [(week, scope) for week in ("2026-W49", "2026-W50", "2026-W51", "2026-W52")
+                                         for scope in ("all", "online")])
         # (payments, USDC, distinct payers, paid addresses, addresses swept); the address of the offline API is in "all" only,
         # the Polygon address is read without days and in neither
         self.assertEqual(weeks[("2026-W52", "online")], (2, 3.0, 2, 1, 1))
         self.assertEqual(weeks[("2026-W52", "all")], (4, 6.0, 2, 2, 2))
         self.assertEqual(weeks[("2026-W51", "online")], (1, 1.0, 1, 1, 1))
-        self.assertEqual(json.loads(kept[0])["2026-12-22"], 3.0)
-        self.assertEqual(json.loads(kept[1]), {"2026-W48": 1, "2026-W51": 1, "2026-W52": 2, "2026-W53": 1})
+        self.assertEqual(weeks[("2026-W50", "all")], (0, 0.0, 0, 0, 2))  # a week without a payment is a row of zeros
+        self.assertEqual(json.loads(kept[self.BASE][0])["2026-12-22"], 3.0)
+        self.assertEqual(json.loads(kept[self.BASE][1]), {"2026-W48": 1, "2026-W51": 1, "2026-W52": 2, "2026-W53": 1})
+        self.assertTrue(swept_after)
+
+    def test_after_the_weeks_sweep_only_listings_never_read_are_read(self):
+        asked, weeks, _kept, _after = self.run_weekly(swept=True)
+        self.assertEqual(asked["one"], [])  # the Polygon listing was read five days ago: it waits for the next sweep
+        self.assertEqual(sorted(asked["bulk"]), [self.BASE, self.OFFLINE])
+        self.assertEqual(weeks, {})  # a part of the addresses says nothing about a week
+
+    def test_every_address_can_still_be_asked_for_after_the_weeks_sweep(self):
+        asked, _weeks, _kept, _after = self.run_weekly(swept=True, refresh_all=True)
+        self.assertEqual(asked["one"], [self.POLYGON])
+
+    def test_an_address_the_weeks_sweep_read_is_not_read_again_for_a_new_listing(self):
+        self.stored(self.BASE, tx=7, when=self.monday - 3600)
+        asked, _weeks, kept, _after = self.run_weekly(swept=True)
+        self.assertEqual(asked["bulk"], [self.OFFLINE])
+        self.assertEqual(self.listing("on-base"), (7, 3, self.monday))
+        self.assertEqual(self.listing("off-base"), (9, 4, self.monday))
+        # the stored reading is left as the sweep wrote it
+        self.assertEqual(kept[self.BASE][2:], (self.monday - 3600, 7))
+        self.assertIn("2026-12-22", kept[self.BASE][0])
+
+    def test_no_chain_is_asked_when_every_new_listing_advertises_an_address_already_read(self):
+        self.stored(self.BASE, tx=7, when=self.monday - 3600)
+        self.stored(self.OFFLINE, tx=0, when=self.monday - 3600)
+        asked, _weeks, _kept, _after = self.run_weekly(swept=True)
+        self.assertEqual(asked, {"bulk": [], "one": []})
+        self.assertEqual(self.listing("on-base"), (7, 3, self.monday))
+        self.assertEqual(self.listing("off-base")[0], 0)
+
+    def test_a_reading_from_before_this_week_is_not_taken_over(self):
+        self.stored(self.BASE, tx=7, when=self.monday - 5 * 86400)
+        asked, _weeks, _kept, _after = self.run_weekly(swept=True)
+        self.assertEqual(sorted(asked["bulk"]), [self.BASE, self.OFFLINE])
+        self.assertEqual(self.listing("on-base")[0], 9)
+
+    def test_weeks_are_not_written_when_an_address_with_payments_comes_back_without_its_days(self):
+        self.stored(self.BASE, tx=5, when=self.monday - 7 * 86400)
+        asked, weeks, _kept, swept_after = self.run_weekly(failing={"base"})
+        self.assertEqual(weeks, {})
+        self.assertFalse(swept_after)  # so the next run reads every address again
+        self.assertEqual(asked["one"], [self.POLYGON])
+        self.assertEqual(self.listing("on-polygon")[0], 5)  # what was read is still written
+        self.assertEqual(self.listing("on-base")[0], None)  # and what was not keeps what it had
+
+    def test_a_chain_that_had_no_payments_does_not_hold_the_weeks_back(self):
+        self.add_listing("on-celo", "eip155:42220", self.CELO)
+        _asked, weeks, _kept, swept_after = self.run_weekly(failing={"celo"})
+        self.assertEqual(weeks[("2026-W52", "online")], (2, 3.0, 2, 1, 1))
+        self.assertTrue(swept_after)
+
+    def test_the_week_begins_on_monday_by_the_hosts_clock(self):
+        import time
+        monday = int(time.mktime((2026, 12, 28, 0, 0, 0, 0, 0, -1)))
+        self.assertEqual(jobs._week_start(time.mktime((2026, 12, 30, 15, 0, 0, 0, 0, -1))), monday)
+        self.assertEqual(jobs._week_start(monday), monday)
+        self.assertEqual(jobs._week_start(monday - 1), monday - 7 * 86400)
+        with db.writer() as conn:
+            db.record_onchain_weeks(conn, [("2026-W51", "online", 1, 1.0, 1, 1, 1)], monday - 1)
+        self.assertFalse(jobs._swept_this_week(monday + 3600))
+        with db.writer() as conn:
+            db.record_onchain_weeks(conn, [("2026-W52", "online", 1, 1.0, 1, 1, 1)], monday)
+        self.assertTrue(jobs._swept_this_week(monday + 3600))
 
 
 class SolanaOnlyListingTests(TemporaryDatabaseTestCase):

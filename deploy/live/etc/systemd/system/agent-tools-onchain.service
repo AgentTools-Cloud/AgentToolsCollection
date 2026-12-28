@@ -7,6 +7,6 @@ Type=oneshot
 WorkingDirectory=/opt/mcpserver
 EnvironmentFile=/opt/mcpserver/.env
 Environment="PYTHONPATH=/opt/mcpserver"
-# --weekly: every payTo address on Mondays, only never-read listings on the other days (2026-12-28).
+# --weekly: the week's first run (Monday's) reads every payTo address, the later ones only listings never read (2026-12-28).
 ExecStart=/opt/mcpserver/.venv/bin/python -m directory.jobs onchain --weekly
 User=root
