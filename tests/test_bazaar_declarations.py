@@ -357,6 +357,39 @@ class HealthJobTests(_DbCase):
         self.assertEqual((entry["source"], entry["decl"]["body"]), ("challenge", {"query": "fresh"}))
         self.assertIsNone(self.declared(plain))
 
+    def test_health_asks_without_input_when_the_request_on_file_is_refused(self):
+        # 12-28: a declared example with a placeholder in it, or an old method, kept 22 listings that quote degraded.
+        get_url = "https://get.example.test/q"
+        for slug, url, ext in (("example", ENDPOINT, POST_EXT), ("method", get_url, GET_EXT)):
+            listing = self.add(slug, url)
+            with db.writer() as conn:
+                db.merge_service_declarations(conn, listing, {bazaar.key(url): bazaar.extract(ext)}, "cdp-bazaar")
+        self.add("input", "https://input.example.test/q")
+        self.add("broken", "https://broken.example.test/q")
+        asked = []
+
+        def probe(url, _well_known, inspect_payment=True, method_hint=None, post_body=None):
+            asked.append((url, method_hint, post_body))
+            quotes = url in (ENDPOINT, get_url) and method_hint == "POST" and post_body is None
+            return {"status": "ok" if quotes else "degraded", "latency_ms": 1, "x402": quotes,
+                    "http_status": 402 if quotes else 500 if "broken" in url else 400}
+
+        with (
+            patch.object(jobs.crawlers, "probe_health", side_effect=probe),
+            patch.object(jobs, "cmd_address_check"),
+            patch.object(jobs, "cmd_ownership_recheck"),
+            patch.object(jobs, "cmd_rescore"),
+            patch.object(jobs, "_maintain_down_since"),
+        ):
+            self.assertEqual(jobs.cmd_health(only_unknown=True), 0)
+        with db.connect(read_only=True) as conn:
+            found = {r["slug"]: (r["health"], r["http_status"]) for r in conn.execute("SELECT * FROM services")}
+        self.assertEqual(found, {"example": ("ok", 402), "method": ("ok", 402),
+                                 "input": ("degraded", 400), "broken": ("degraded", 500)})
+        self.assertEqual([a[1:] for a in asked if a[0] == ENDPOINT],
+                         [("POST", {"query": "weather in Paris", "limit": 3}), ("POST", None)])
+        self.assertEqual(len([a for a in asked if "broken" in a[0]]), 1)
+
     def test_health_sends_the_body_the_descriptor_declares_for_a_post_route(self):
         # /search wants input before it quotes: a bare POST gets 400, the descriptor's body gets the 402.
         search, check = "https://two.example.test/search", "https://two.example.test/check"

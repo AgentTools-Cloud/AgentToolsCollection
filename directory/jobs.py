@@ -917,12 +917,21 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
             probe = cards.descriptor_probe(row, r["url"])
             if probe is not None:
                 options['post_body'] = probe
-        return crawlers.probe_health(
+        res = crawlers.probe_health(
             probe_url, r["well_known_url"],
             inspect_payment=not bool(r["x402_ok"]),
             method_hint=method_hint,
             **options,
         )
+        if res["status"] != "ok" and res["http_status"] in (400, 403, 404, 405, 422):
+            # The example or the method on file may be what is refused (a placeholder id, a field renamed
+            # since) while the bare request quotes, as the daily x402 pass asks it. That pass reads healthy
+            # listings only, so 22 listings stayed degraded with their old prices (2026-12-28).
+            for method in ("POST", "GET"):
+                bare = crawlers.probe_health(r["url"], None, method_hint=method)
+                if bare["status"] == "ok" and bare["x402"]:
+                    return bare
+        return res
 
     def _probe(r):
         # 只看状态码无法区分「MCP 端点」和「恰好返回 200 的文档页」，
