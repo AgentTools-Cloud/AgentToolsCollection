@@ -922,7 +922,39 @@ def _request_same_origin(client, method: str, url: str, origin: str,
     raise public_http.UnsafeURL("too many descriptor redirects")
 
 
+# A 402 is also what a hosting platform answers once it has switched a deployment off because its operator's
+# account is unpaid or over its plan: nobody can call it, paying or not. Read as a payment challenge, such
+# listings stayed online (2026-12-28: 457 of the 473 MCP servers that answered 402, 277 of them on one host
+# disabled the day before, and about 350 x402 APIs). Only a platform's own words count; any other 402 is read
+# as before.
+_HOSTING_SUSPENDED = (
+    "functions_free_tier_allowance_exhausted",   # Neon: the account has used its free plan allowance
+    '"alpic/reason"',                             # Alpic: request limit of the billing period
+    "service for this project is restricted",    # Supabase: quota exceeded
+    "integration_credits_limit_reached",         # Base44
+    "ask the platform admin to grant more",      # Cloudish: the deployment's key is out of credits
+    "router_limit_exceeded",                     # "This project has reached its resource limit."
+    "apiblaze.com/problems/trial-exhausted",     # APIBlaze: the proxy was never claimed
+)
+
+
+def hosting_suspended(response) -> bool:
+    """The answer is a hosting platform's notice that the deployment is switched off, not a request to pay."""
+    if response.status_code != 402:
+        return False
+    headers = getattr(response, "headers", None) or {}
+    if str(headers.get("x-vercel-error") or "").upper() == "DEPLOYMENT_DISABLED":
+        return True
+    try:
+        text = bytes(getattr(response, "content", b"") or b"")[:4096].decode("utf-8", "replace").lower()
+    except Exception:  # noqa: BLE001 - a body that was not read says nothing
+        return False
+    return any(mark in text for mark in _HOSTING_SUSPENDED)
+
+
 def _health_ok(r, dt: int) -> dict[str, Any]:
+    if hosting_suspended(r):
+        return {"status": "down", "latency_ms": dt, "http_status": r.status_code, "x402": False}
     out = {"status": "ok", "latency_ms": dt, "http_status": r.status_code,
            "x402": r.status_code == 402}
     if r.status_code == 402:
@@ -938,6 +970,8 @@ def _input_error(r) -> bool:
 def _post_health(r, url: str, dt: int) -> dict[str, Any]:
     """Verdict on the reply to an unpaid POST to a paid resource."""
     sc = r.status_code
+    if hosting_suspended(r):
+        return {"status": "down", "latency_ms": dt, "http_status": sc, "x402": False}
     if sc == 402 and not _valid_payment(_challenge_payment(r, url)):
         return {"status": "degraded", "latency_ms": dt, "http_status": sc, "x402": False}
     if sc < 400 or sc == 402:
@@ -4238,7 +4272,8 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
     'partial' (initialize ok but tools/list failed/errored), 'fail' (initialize
     reachable but not a clean 2xx) or None (not probed). Auth challenges
     (401/402/403) mean the remote MCP server is reachable and intentionally
-    credential-gated, so health is 'ok' while conformance remains 'fail'.
+    credential-gated, so health is 'ok' while conformance remains 'fail'; a 402
+    that is a hosting platform's suspension notice (hosting_suspended) is 'down'.
     Other reachable non-5xx protocol/method errors are 'degraded'.
     """
     base = {"status": "unknown", "latency_ms": None, "http_status": None,
@@ -4270,7 +4305,7 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
             r = c.post(endpoint, json=init, headers=headers)
             dt = int((time.monotonic() - t0) * 1000)
             sc = r.status_code
-            if sc >= 500:
+            if sc >= 500 or hosting_suspended(r):
                 return {**base, "status": "down", "latency_ms": dt, "http_status": sc}
             if sc in (401, 402, 403):
                 # The challenge is where an anonymous client starts the MCP

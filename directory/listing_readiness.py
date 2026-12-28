@@ -511,8 +511,9 @@ def assess_mcp(row: dict, *, uptime_ok: int = 0, uptime_total: int = 0,
         up, skills, ident, security,
     ]
     evidence = None
-    if d.get("x402_supported") or sc == 402:
-        evidence = payment_evidence(challenge=sc == 402, declared=priced, sources=names)
+    asked = sc == 402 and h == "ok"  # a 402 of a listing that is not ok is its host's suspension notice
+    if d.get("x402_supported") or asked:
+        evidence = payment_evidence(challenge=asked, declared=priced, sources=names)
     return finish(criteria, kind="mcp", measured_at=d.get("health_checked"), now=now,
                   methodology=METHODOLOGY["mcp"],
                   responsiveness=responsiveness(latency if h in ("ok", "degraded") else None),
@@ -621,7 +622,7 @@ def assess_x402(row: dict, *, uptime_ok: int = 0, uptime_total: int = 0,
         up, skills, ident,
         _na("x402", "security", "Payment is the access control for an x402 resource."),
     ]
-    evidence = payment_evidence(challenge=bool(d.get("x402_ok")) or sc == 402,
+    evidence = payment_evidence(challenge=bool(d.get("x402_ok")) or (sc == 402 and h == "ok"),
                                 manifest=manifest, sources=names)
     return finish(criteria, kind="x402", measured_at=d.get("health_checked"), now=now,
                   methodology=METHODOLOGY["x402"], responsiveness=responsiveness(latency),

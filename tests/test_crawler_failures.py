@@ -408,6 +408,44 @@ class CrawlerFailureTests(unittest.TestCase):
                 self.assertEqual(crawlers.probe_mcp_health(address)["http_status"], 401)
         self.assertEqual(asked, addresses)
 
+    def test_a_hosting_platforms_suspension_notice_is_not_a_payment_challenge(self):
+        # 2026-12-28: 457 MCP servers and about 350 x402 APIs were online on the strength of a 402 that their
+        # hosting platform answers for a deployment it has switched off over the operator's billing.
+        from directory import public_http
+        terms = {"x402Version": 2, "accepts": [{"scheme": "exact", "network": "eip155:8453", "amount": "1000",
+                                                "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                                                "payTo": "0x37239DF5f8ffE8541657624726e0ffc517B38C57"}]}
+        answers = {
+            "https://off.example.test/mcp": ({"x-vercel-error": "DEPLOYMENT_DISABLED"},
+                                             {"error": {"code": "402", "message": "Payment required"}}),
+            "https://quota.example.test/mcp": ({}, {"code": "functions_free_tier_allowance_exhausted",
+                                                    "message": "This account has used its Free plan Functions allowance."}),
+            "https://paid.example.test/mcp": ({}, terms),
+        }
+
+        def handle(request):
+            headers, body = answers[str(request.url)]
+            return crawlers.httpx.Response(402, headers=headers, json=body if request.method != "HEAD" else None,
+                                           request=request)
+
+        def factory(**kwargs):
+            return crawlers.httpx.Client(transport=crawlers.httpx.MockTransport(handle), **kwargs)
+
+        with patch.object(public_http, "client", side_effect=factory):
+            mcp = {url: crawlers.probe_mcp_health(url) for url in answers}
+            by_get = {url: crawlers.probe_health(url, method_hint="GET") for url in answers}
+            by_post = {url: crawlers.probe_health(url, method_hint="POST", post_body={"q": "tea"}) for url in answers}
+            by_head = {url: crawlers.probe_health(url, inspect_payment=False) for url in answers}
+        off, quota, paid = answers
+        self.assertEqual([(mcp[u]["status"], mcp[u]["http_status"], mcp[u]["conformance"]) for u in answers],
+                         [("down", 402, None), ("down", 402, None), ("ok", 402, "fail")])
+        for probes in (by_get, by_post):
+            self.assertEqual([(probes[u]["status"], probes[u]["x402"]) for u in answers],
+                             [("down", False), ("down", False), ("ok", True)])
+        # HEAD carries no body: the platform that says it in a header is still recognised.
+        self.assertEqual([(by_head[u]["status"], by_head[u]["x402"]) for u in (off, paid)],
+                         [("down", False), ("ok", True)])
+
     def test_retired_chiark_is_not_scheduled(self):
         self.assertNotIn("chiark", crawlers.MCP_CRAWLERS)
 

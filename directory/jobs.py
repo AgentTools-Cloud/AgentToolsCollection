@@ -898,7 +898,7 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
         if mcp_url and not verified_interface:
             res = crawlers.probe_mcp_health(mcp_url)
             conf = res.get("conformance")
-            x = 1 if res.get("http_status") == 402 else 0
+            x = 1 if res.get("http_status") == 402 and res.get("status") == "ok" else 0
         else:
             request = cards.primary_http_request(row)
             # A resource known to take POST is asked by POST even before it was
