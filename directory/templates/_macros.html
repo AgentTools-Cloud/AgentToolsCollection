@@ -21,6 +21,22 @@
 {%- endmacro %}
 
 
+{#- The page of a down listing: beside its health, and where its connection details are given. -#}
+{% macro down_badge(url) -%}
+<span class="badge bg-rose-50 text-rose-700 ring-1 ring-rose-100">● down{% if host_shut_down(url) %} · discontinued{% endif %}</span>
+{%- endmacro %}
+
+{% macro down_note(url) -%}
+<p class="text-sm text-rose-800 bg-rose-50 ring-1 ring-rose-200 rounded-md px-3 py-2 mb-4" data-down-note>
+  {%- if host_shut_down(url) -%}
+  Discontinued: its operator has shut this endpoint down. The connection details below are obsolete and kept only for the record.
+  {%- else -%}
+  Every recent check of this endpoint failed. The connection details below will probably not work.
+  {%- endif -%}
+</p>
+{%- endmacro %}
+
+
 {#- Readiness breakdown (A2A / MCP / x402). Search order uses the quality
      grade, passed in as `quality` = (score, grade); for x402 and A2A that
      grade includes up to 15 readiness points, for MCP it does not. -#}

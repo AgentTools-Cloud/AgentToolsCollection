@@ -1,8 +1,11 @@
 import time
 import unittest
 
-from directory import db, jobs, listing_readiness
-from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from directory import db, jobs, listing_readiness, routes
+from test_ingestion_pipeline import TemporaryDatabaseTestCase, _row, _upsert
 from test_listing_readiness import mcp_row
 
 DAY = 86400
@@ -112,6 +115,36 @@ class ShutDownHostTests(TemporaryDatabaseTestCase):
         with db.writer() as conn:
             jobs._record_failures(conn, "mcp_servers", [self.ids["gone"]], now)
         self.assertEqual(self._state()["gone"], ("ok", None))
+
+
+class DownPageTests(TemporaryDatabaseTestCase):
+    """2026-12-28: an operator asked that its shut-down service be marked discontinued and its connection
+    instructions obsolete. The page of a down listing gave them as if they worked."""
+
+    PAGES = {"x402": ("services", "/services/", "How to call"), "a2a": ("a2a_agents", "/a2a/agents/", "How to call"),
+             "mcp": ("mcp_servers", "/mcp/servers/", "How to connect")}
+
+    def test_a_down_page_says_so_beside_its_connection_details(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app)
+        for kind, (table, path, heading) in self.PAGES.items():
+            with db.writer() as conn:
+                for label, endpoint in (("gone", "https://slop-checker.lazynext.com/" + kind), ("silent", None)):
+                    _upsert(kind)(conn, _row(kind, "%s-%s" % (label, kind), endpoint=endpoint))
+            for label, badge, note in (("gone", "● down · discontinued", "obsolete"),
+                                       ("silent", "● down<", "will probably not work")):
+                with self.subTest(kind=kind, label=label):
+                    slug = "%s-%s" % (label, kind)
+                    with db.writer() as conn:
+                        conn.execute("UPDATE %s SET health='ok' WHERE slug=?" % table, (slug,))
+                    self.assertNotIn("data-down-note", client.get(path + slug).text)
+                    with db.writer() as conn:
+                        conn.execute("UPDATE %s SET health='down' WHERE slug=?" % table, (slug,))
+                    page = client.get(path + slug).text
+                    self.assertIn(badge, page)
+                    section = page.split(">%s</h2>" % heading, 1)[1].split("</section>", 1)[0]
+                    self.assertIn(note, section.split("data-down-note", 1)[1].split("</p>", 1)[0])
 
 
 class ProbeVerdictTests(unittest.TestCase):

@@ -111,12 +111,18 @@ SHUT_DOWN_HOSTS = frozenset({
     # Its operator wrote on 2026-12-26 that the domain was sold and the site shut down. It now redirects to
     # agent402.tools, where the paths listed here answer 404.
     "agent402.dev",
+    # Their operators wrote that the service is discontinued (on 2026-12-16, and the last two on 2026-12-28).
+    "verza.dev",
+    "zaref.dev",
+    "jurat.dev",
+    "automaton-utilities.borishrncir.workers.dev",
+    "slop-checker.lazynext.com",
 })
 _ADDRESS_COLUMN = {"services": "url", "a2a_agents": "endpoint_url", "mcp_servers": "endpoint_url"}
 _RESOURCE_LIST_SOURCES = {"flows-litprotocol", "x402-fuchss"}
 
 
-def _host_shut_down(url) -> bool:
+def host_shut_down(url) -> bool:
     return (urlsplit(str(url or "")).hostname or "") in SHUT_DOWN_HOSTS
 
 
@@ -1503,7 +1509,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                 # nothing answered at the address their card names (host gone, timeouts, 502/503).
                 h, silent = "down", True
         stored = r["endpoint_url"] or ""
-        if h != "down" and r["id"] not in address_moves and _host_shut_down(stored):
+        if h != "down" and r["id"] not in address_moves and host_shut_down(stored):
             # Its operator shut the host down: a card still served elsewhere does not keep the stored address
             # alive. Down unless that address itself still answers as A2A.
             if _ask_endpoint(stored, flavour).get("state") not in ("live", "auth_gated"):

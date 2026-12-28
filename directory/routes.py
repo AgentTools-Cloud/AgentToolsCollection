@@ -53,6 +53,7 @@ TEMPLATES.env.globals["may_edit_listing"] = _may_edit_listing
 TEMPLATES.env.globals["url_host"] = lambda u: db._host_and_path(u or "")[0]
 # The auth method an MCP listing states, else what its last anonymous probe met (oauth / required).
 TEMPLATES.env.globals["mcp_auth"] = directory_resources._mcp_auth
+TEMPLATES.env.globals["host_shut_down"] = directory_jobs.host_shut_down
 TEMPLATES.env.filters["ymd"] = lambda ts: (
     time.strftime("%Y-%m-%d", time.gmtime(int(ts))) if ts else "")
 TEMPLATES.env.filters["utc_minute"] = lambda ts: time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))

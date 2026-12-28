@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, access_badge %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, access_badge, down_badge, down_note %}
 {% block title %}{{ a.name }} — A2A agent — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (a.description or a.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}<script type="application/ld+json">{{ {
@@ -56,7 +56,7 @@
     {% elif a.health == 'degraded' %}
       <span class="badge bg-amber-50 text-amber-700 ring-1 ring-amber-100">● degraded</span>
     {% elif a.health == 'down' %}
-      <span class="badge bg-rose-50 text-rose-700 ring-1 ring-rose-100">● down</span>
+      {{ down_badge(a.endpoint_url) }}
     {% else %}
       <span class="badge bg-slate-100 text-slate-500 ring-1 ring-slate-200">● unknown</span>
     {% endif %}
@@ -109,6 +109,7 @@
 
 <section class="svc-card p-6 mb-6">
   <h2 class="text-base font-semibold mb-4">How to call</h2>
+  {% if a.health == 'down' and a.endpoint_url %}{{ down_note(a.endpoint_url) }}{% endif %}
   <div class="space-y-5">
     {% if not a.endpoint_url %}
     <p class="text-sm text-amber-800 bg-amber-50 ring-1 ring-amber-200 rounded-md px-3 py-2">The agent card does not declare a callable A2A endpoint (<span class="mono">url</span> or <span class="mono">supportedInterfaces[].url</span>), so there are no call instructions. A reachable card alone is shown as degraded, not healthy.</p>

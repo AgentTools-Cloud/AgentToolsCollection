@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, down_badge, down_note %}
 {% block title %}{{ svc.name_zh or svc.name }} — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (svc.description_zh or svc.description or svc.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}<script type="application/ld+json">{{ {
@@ -41,7 +41,7 @@
     {% elif svc.health == 'degraded' %}
       <span class="badge bg-amber-50 text-amber-700 ring-1 ring-amber-100">● degraded</span>
     {% elif svc.health == 'down' %}
-      <span class="badge bg-rose-50 text-rose-700 ring-1 ring-rose-100">● down</span>
+      {{ down_badge(svc.url) }}
     {% else %}
       <span class="badge bg-slate-100 text-slate-500 ring-1 ring-slate-200">● unknown</span>
     {% endif %}
@@ -312,6 +312,7 @@
 
 <section class="svc-card p-6 mb-6">
   <h2 class="text-base font-semibold mb-4">How to call</h2>
+  {% if svc.health == 'down' %}{{ down_note(svc.url) }}{% endif %}
   {% if interface_declaration %}
   <p class="text-xs text-slate-500 mb-3">Owner interface declaration: {{ interface_declaration.status }}{% if interface_declaration.checked_at %} (checked {{ interface_declaration.checked_at }}){% endif %}.</p>
   {% endif %}

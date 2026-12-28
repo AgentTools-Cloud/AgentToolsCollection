@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, down_badge, down_note %}
 {% block title %}{{ m.name }} — MCP server{% if m.measured and m.measured.tools_total %} with {{ m.measured.tools_total }} tool{{ "s" if m.measured.tools_total != 1 }}{% endif %} — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (m.description or m.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}{% set schema = {
@@ -60,7 +60,7 @@
     {% elif m.health == 'degraded' %}
       <span class="badge bg-amber-50 text-amber-700 ring-1 ring-amber-100">● degraded</span>
     {% elif m.health == 'down' %}
-      <span class="badge bg-rose-50 text-rose-700 ring-1 ring-rose-100">● down</span>
+      {{ down_badge(m.endpoint_url) }}
     {% else %}
       <span class="badge bg-slate-100 text-slate-500 ring-1 ring-slate-200">● unknown</span>
     {% endif %}
@@ -132,6 +132,7 @@
 
 <section class="svc-card p-6 mb-6">
   <h2 class="text-base font-semibold mb-4">How to connect</h2>
+  {% if m.health == 'down' %}{{ down_note(m.endpoint_url) }}{% endif %}
   <div class="space-y-5">
     {% if m.endpoint_url %}
     <div>
