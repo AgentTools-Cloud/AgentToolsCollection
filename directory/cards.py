@@ -218,16 +218,26 @@ def seller_form(row: dict[str, Any], url: str) -> dict[str, Any] | None:
 
 def _own_price(row: dict[str, Any], url: str) -> tuple[float | None, bool]:
     """The price the listing's resource list gives for `url` itself, None when it gives none, and
-    whether that price is a ceiling (x402 `upto`: the seller settles what the call used)."""
-    info = row.get('call_info') if isinstance(row.get('call_info'), dict) else {}
-    samples = row.get('resource_samples') or info.get('resource_samples') or []
-    for sample in samples if isinstance(samples, list) else []:
-        if not isinstance(sample, dict) or _address(str(sample.get('url') or '')) != _address(url):
-            continue
+    whether that price is a ceiling (x402 `upto`: the seller settles what the call used).
+
+    A list may write the address with an example query (/audit?url=https://example.com/) or without the
+    one the listing has. That is the same route, and its price counts unless the list prices the route by
+    its query (?plan=pro)."""
+    here = _address(url)
+    route, _, query = here.partition('?')
+    route, at_route = route.rstrip('/'), set()
+    for sample in _samples(row):
         price = sample.get('price_usd')
-        if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
-            return price, sample.get('price_scheme') == 'upto'
-    return None, False
+        if not isinstance(price, (int, float)) or isinstance(price, bool) or price <= 0:
+            continue
+        priced = (price, sample.get('price_scheme') == 'upto')
+        there = _address(str(sample.get('url') or ''))
+        if there == here:
+            return priced
+        other, _, other_query = there.partition('?')
+        if other.rstrip('/') == route and not (query and other_query):
+            at_route.add(priced)
+    return at_route.pop() if len(at_route) == 1 else (None, False)
 
 
 def _route_example(row: dict[str, Any], route: dict[str, Any], price_hint: str) -> tuple:
@@ -376,17 +386,22 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
         currency = row.get("currency") or payment.get("currency")
         # The call shown is the listing address. Where the origin sells at several prices its
         # cheapest may be another resource's (Hidden Price, 2026-12-19: "about 0.008" on a route
-        # that quotes 0.009), so the address's own price is named when the listing knows it.
-        about = price_min
+        # that quotes 0.009; 2026-12-28: "about 0.01" on one that quotes 9), so the address's own
+        # price is named, and the range where the listing does not know it.
+        price_max = row.get("price_max")
+        several = price_min is not None and price_max is not None and price_min != price_max
         own, own_ceiling = _own_price(row, url)
-        if own is not None and price_min is not None and price_min != row.get("price_max"):
-            about = own
+        about = own if several and own is not None else price_min
         ceiling = own_ceiling if own is not None and own == about else row.get("price_upto") == "all"
-        amount = f"{about} {currency}" if currency else f"${about}"
-        price_hint = (
-            (f"(up to {amount}/call, metered)" if ceiling else f"(about {amount}/call)")
-            if about is not None else "(price advertised in the 402 response)"
-        )
+        money = lambda value: f"{value} {currency}" if currency else f"${value}"  # noqa: E731
+        if about is None:
+            price_hint = "(price advertised in the 402 response)"
+        elif several and own is None:
+            lowest = price_min if currency else money(price_min)
+            price_hint = (f"(up to {money(price_max)}/call, metered)" if ceiling
+                          else f"({lowest} to {money(price_max)}/call on this API; the 402 states the price)")
+        else:
+            price_hint = f"(up to {money(about)}/call, metered)" if ceiling else f"(about {money(about)}/call)"
         header = x402_payment_header(row)
 
         # The example promises a 402 only where something shows one: the last availability check at

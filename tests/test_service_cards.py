@@ -328,9 +328,29 @@ class CallExampleEvidenceTests(unittest.TestCase):
             {"url": LISTING.rstrip("/"), "price_usd": 0.009}])
         probe = lambda: cards.build_call_template(row)["http_x402"]["curl_probe"]  # noqa: E731
         self.assertIn(shlex.quote(LISTING) + "  # expect HTTP 402 Payment Required (about 0.009 USDC/call)", probe())
-        # The list gives the address no price of its own: the cheapest of the origin is named, as before.
+        # The list gives the address no price of its own: which of the origin's prices it asks is not known.
         del row["resource_samples"][1]["price_usd"]
-        self.assertIn("(about 0.004 USDC/call)", probe())
+        self.assertIn("(0.004 to 3.0 USDC/call on this API; the 402 states the price)", probe())
+        row["currency"] = None
+        self.assertIn("($0.004 to $3.0/call on this API; the 402 states the price)", probe())
+
+    def test_the_listing_address_has_the_price_its_route_is_listed_at_with_an_example_query(self):
+        # 2026-12-28: a $9 route listed as /audit?url=... was shown as "about 0.01", the origin's cheapest.
+        def probe(url, *samples):
+            row = _discovery_listing(url=url, http_status=402, price_min=0.01, price_max=19.0, declared=None,
+                                     resource_samples=[{"url": ROUTE, "price_usd": 0.01}] + [
+                                         {"url": address, "price_usd": price} for address, price in samples])
+            return cards.build_call_template(row)["http_x402"]["curl_probe"]
+
+        audit = "https://agent.example.test/audit"
+        several = "(0.01 to 19.0 USDC/call on this API; the 402 states the price)"
+        self.assertIn("(about 9.0 USDC/call)", probe(audit, (audit + "?url=https://example.com/docs/", 9.0)))
+        self.assertIn("(about 9.0 USDC/call)", probe(audit + "?url=https://a.example/", (audit, 9.0)))
+        # Priced by its query: only the very address says which price it asks.
+        plans = ((audit + "?plan=pro", 9.0), (audit + "?plan=max", 19.0))
+        self.assertIn(several, probe(audit, *plans))
+        self.assertIn(several, probe(audit + "?plan=team", plans[0]))
+        self.assertIn("(about 19.0 USDC/call)", probe(audit + "?plan=max", *plans))
 
     def test_a_metered_price_is_named_as_a_ceiling(self):
         probe = lambda row: cards.build_call_template(row)["http_x402"]["curl_probe"]  # noqa: E731
