@@ -112,12 +112,13 @@ SHUT_DOWN_HOSTS = frozenset({
     # Its operator wrote on 2026-12-26 that the domain was sold and the site shut down. It now redirects to
     # agent402.tools, where the paths listed here answer 404.
     "agent402.dev",
-    # Their operators wrote that the service is discontinued (on 2026-12-16, and the last two on 2026-12-28).
+    # Their operators wrote that the service is discontinued (the first three on 2026-12-16, the last on 2026-12-29).
     "verza.dev",
     "zaref.dev",
     "jurat.dev",
     "automaton-utilities.borishrncir.workers.dev",
     "slop-checker.lazynext.com",
+    "checker.lazynext.com",
 })
 _ADDRESS_COLUMN = {"services": "url", "a2a_agents": "endpoint_url", "mcp_servers": "endpoint_url"}
 _RESOURCE_LIST_SOURCES = {"flows-litprotocol", "x402-fuchss"}
