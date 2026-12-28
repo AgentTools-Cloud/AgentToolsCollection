@@ -96,6 +96,21 @@ class SameOriginMirror(_TempDB):
             self.assertEqual(_count(c), 2)
 
 
+    def test_http_and_https_of_a_host_are_one_site(self):
+        # 2026-12-28: http://mcp.shapers.si was listed beside https://mcp.shapers.si, at another price.
+        with db.writer() as c:
+            _root(c)
+            res = _mirror(c, "http://seller.example/api/run")
+            self.assertEqual((res.get("same_origin"), res["slug"], _count(c)), (True, "seller-example-bazaar", 1))
+            # Where both are listed already, an address joins the listing of its own scheme.
+            c.execute("INSERT INTO services (slug, name, url, source, source_id, payment, created_at, updated_at) "
+                      "SELECT 'plain', name, 'http://seller.example/', 'test', 'plain', payment, 1, 1 FROM services")
+            for scheme, slug in (("http", "plain"), ("https", "seller-example-bazaar")):
+                self.assertEqual(db.find_same_origin_service(c, scheme + "://seller.example/other", PAYTO)["slug"], slug)
+                self.assertEqual(_mirror(c, scheme + "://seller.example/other", slug="again-" + scheme)["slug"], slug)
+            self.assertEqual(_count(c), 2)
+
+
 class FoundThroughAListing(_TempDB):
     """2026-12-20: a listing registered at a free address of its site is verified through a paid one. The paid
     address is that listing's. It was told only by the payTo stored with the listing, and most sources name

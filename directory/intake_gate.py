@@ -411,7 +411,8 @@ def site_listing(cand, place):
             found = db.find_same_origin_service(conn, paid, payee)
             if found is None:
                 continue
-            if found.get("health") == "down" or (found.get("owner_verified") and paid not in _declared(found)):
+            if found.get("health") == "down" or (
+                    found.get("owner_verified") and db.without_scheme(paid) not in _declared(found)):
                 return None
             return found
     return None
@@ -428,8 +429,8 @@ def _samples(listing):
 
 
 def _declared(listing):
-    """The addresses a listing names as its resources."""
-    return {db._exact_endpoint(sample.get("url") or "") for sample in _samples(listing)}
+    """The addresses a listing names as its resources, without their scheme."""
+    return {db.without_scheme(sample.get("url")) for sample in _samples(listing)}
 
 
 def join_candidate(cand_id, listing_id, verdict, reason, review=None, usage=None, address=None):
@@ -472,7 +473,7 @@ def join_candidate(cand_id, listing_id, verdict, reason, review=None, usage=None
                 # Without a list of its own the listing's address is its one resource; this is the next.
                 samples = _samples(listing) or [{"url": listing["url"], "kind": "x402-resource"}]
                 if (len(samples) < SAMPLES_MAX
-                        and paid not in {db._exact_endpoint(sample.get("url") or "") for sample in samples}):
+                        and db.without_scheme(paid) not in {db.without_scheme(s.get("url")) for s in samples}):
                     samples.append({"url": paid, "kind": "x402-resource"})
                     values["resource_samples"] = json.dumps(samples, ensure_ascii=False)
                     values["resource_count"] = max(int(listing["resource_count"] or 0), len(samples))

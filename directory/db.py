@@ -1806,6 +1806,36 @@ def _endpoint_authority(url: str) -> str:
     return key[:path_start]
 
 
+def _site_origins(origin: str) -> list[str]:
+    """An origin, then the same host under the other scheme: http:// and https:// of one host, on their
+    default ports, are one site (mcp.shapers.si was listed once under each, 2026-12-28)."""
+    scheme, _, authority = origin.partition("://")
+    if ":" in authority.rpartition("]")[2] or scheme not in ("http", "https"):
+        return [origin]
+    return [origin, ("http" if scheme == "https" else "https") + "://" + authority]
+
+
+def without_scheme(url: str) -> str:
+    """An address as both schemes of its site write it (_site_origins)."""
+    return _exact_endpoint(url or "").partition("://")[2]
+
+
+def listed_mcp_address(conn, guess: str) -> str | None:
+    """The MCP server the directory lists where a source guessed one: at that very address, else the only
+    healthy one of the site. None when it lists neither, and on a host that several operators share."""
+    key, origin = _exact_endpoint(guess or ""), _endpoint_authority(guess or "")
+    if not key or is_shared_host(conn, (urlparse(key).hostname or "").lower()):
+        return None
+    listed = {row[0]: row[1] for row in conn.execute(
+        "SELECT endpoint_url, health FROM mcp_servers WHERE endpoint_url >= ? AND endpoint_url < ?",
+        (origin, origin + "\U0010ffff")) if _endpoint_authority(row[0]) == origin}
+    for variant in _slash_variants(key):
+        if variant in listed:
+            return variant
+    healthy = [address for address, health in listed.items() if health == "ok"]
+    return healthy[0] if len(healthy) == 1 else None
+
+
 def _find_exact_endpoint_row(conn, table: str, columns: tuple[str, ...],
                              url: str, exclude_id: int | None = None):
     if table not in _SLUG_TABLES or not columns:
@@ -2032,6 +2062,7 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
         if not canonical_mcp_url:
             raise MetadataValidationError("invalid MCP endpoint")
         row["mcp_url"] = canonical_mcp_url
+    guessed_link = bool(row.pop("_mcp_url_guessed", False))
     row.setdefault("created_at", now)
     row["updated_at"] = now
     row["last_seen"] = now
@@ -2093,6 +2124,11 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
             _record_source(conn, "x402", int(endpoint_existing["id"]), _src)
             return False, int(endpoint_existing["id"])
     existing = source_existing or endpoint_existing
+    if guessed_link:
+        # A guess is not shown as the MCP address and replaces none: it says where to look for the server.
+        # Of 232 guessed links 157 did not answer as an MCP server: site roots, paid routes (2026-12-28).
+        row["mcp_url"] = (existing["mcp_url"] if existing is not None else None) or listed_mcp_address(
+            conn, row["mcp_url"])
 
     cols = [
         "slug", "name", "name_zh", "url", "description", "description_zh",
@@ -3038,26 +3074,27 @@ def find_same_origin_service(conn, url: str, pay_to: str | None,
     origin = _endpoint_authority(url or "")
     if not pay_to or not origin or _reviewed_shared(conn, origin):
         return None
-    mirrors_apart = is_gateway_origin(conn, origin)
-    for row in conn.execute(
-            "SELECT * FROM services WHERE (url = ? COLLATE NOCASE OR url LIKE ? "
-            "COLLATE NOCASE) ORDER BY id", (origin, origin + "/%")):
-        if exclude_id is not None and int(row["id"]) == int(exclude_id):
-            continue
-        if _endpoint_authority(row["url"] or "") != origin:
-            continue
-        if mirrors_apart and row["source"] in ("mcp", "a2a"):
-            continue
-        try:
-            pay = json.loads(row["payment"] or "null") or {}
-        except (TypeError, ValueError):
-            continue
-        seen = {str(pay.get("pay_to") or "").strip().lower()} if isinstance(pay, dict) else set()
-        for acc in (pay.get("accepts") or []) if isinstance(pay, dict) else []:
-            if isinstance(acc, dict):
-                seen.add(str(acc.get("payTo") or acc.get("pay_to") or "").strip().lower())
-        if pay_to in seen:
-            return row_to_dict(row)
+    for site in _site_origins(origin):
+        mirrors_apart = is_gateway_origin(conn, site)
+        for row in conn.execute(
+                "SELECT * FROM services WHERE (url = ? COLLATE NOCASE OR url LIKE ? "
+                "COLLATE NOCASE) ORDER BY id", (site, site + "/%")):
+            if exclude_id is not None and int(row["id"]) == int(exclude_id):
+                continue
+            if _endpoint_authority(row["url"] or "") != site:
+                continue
+            if mirrors_apart and row["source"] in ("mcp", "a2a"):
+                continue
+            try:
+                pay = json.loads(row["payment"] or "null") or {}
+            except (TypeError, ValueError):
+                continue
+            seen = {str(pay.get("pay_to") or "").strip().lower()} if isinstance(pay, dict) else set()
+            for acc in (pay.get("accepts") or []) if isinstance(pay, dict) else []:
+                if isinstance(acc, dict):
+                    seen.add(str(acc.get("payTo") or acc.get("pay_to") or "").strip().lower())
+            if pay_to in seen:
+                return row_to_dict(row)
     return None
 
 

@@ -887,53 +887,64 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
     from concurrent.futures import ThreadPoolExecutor
     declared_seen: dict[int, dict] = {}
 
+    def _ask_listing_address(r, row):
+        from . import cards
+        request = cards.primary_http_request(row)
+        # A resource known to take POST is asked by POST even before it was
+        # ever verified: its GET answers 404/405 and would read as down.
+        method_hint = None
+        if request['method_known'] and (r["x402_ok"] or request['method'] == 'POST'):
+            method_hint = request['method']
+        options = {}
+        # A method and example input the seller itself declared (x402
+        # bazaar extension) for this exact URL: probe the way it says.
+        declared = request.get('declared')
+        probe_url = r["url"]
+        if declared and declared.get('type') == 'http' \
+                and declared.get('method') == request['method']:
+            from . import bazaar
+            if declared.get('method') == 'POST' and bazaar.probe_body(declared) is not None:
+                method_hint = 'POST'
+                options['post_body'] = bazaar.probe_body(declared)
+            elif declared.get('method') == 'GET':
+                method_hint = 'GET'
+                probe_url = bazaar.query_url(r["url"], declared)
+        if method_hint == 'POST' and 'post_body' not in options:
+            # The body the seller's descriptor declares for an unpaid request to this address,
+            # where its 402 declares none. A route that wants input before it quotes answers
+            # a bare POST with an input error and read as degraded while the daily x402 pass,
+            # which sends that body, got its 402 (Plutonus /v1/douyin-scraper, 2026-12-21).
+            probe = cards.descriptor_probe(row, r["url"])
+            if probe is not None:
+                options['post_body'] = probe
+        return crawlers.probe_health(
+            probe_url, r["well_known_url"],
+            inspect_payment=not bool(r["x402_ok"]),
+            method_hint=method_hint,
+            **options,
+        )
+
     def _probe(r):
         # 只看状态码无法区分「MCP 端点」和「恰好返回 200 的文档页」，
         # 所以登记了 mcp_url 的条目走真正的 initialize 握手。
         mcp_url = r["mcp_url"] if "mcp_url" in r.keys() else None
         conf = None
-        from . import cards, owner_declarations
+        from . import owner_declarations
         row = db.row_to_dict(r)
         verified_interface = owner_declarations.has_verified_interface(row)
         if mcp_url and not verified_interface:
             res = crawlers.probe_mcp_health(mcp_url)
             conf = res.get("conformance")
             x = 1 if res.get("http_status") == 402 and res.get("status") == "ok" else 0
+            if res["status"] != "ok":
+                # The MCP link may be wrong (a source's copy or guess). A listing whose own address asks
+                # for payment is up: 61 that did were shown as degraded or down for their link, and the
+                # daily x402 pass, which reads healthy listings, never read their prices (2026-12-28).
+                paid = _ask_listing_address(r, row)
+                if paid["status"] == "ok" and paid["x402"]:
+                    res, x = paid, 1
         else:
-            request = cards.primary_http_request(row)
-            # A resource known to take POST is asked by POST even before it was
-            # ever verified: its GET answers 404/405 and would read as down.
-            method_hint = None
-            if request['method_known'] and (r["x402_ok"] or request['method'] == 'POST'):
-                method_hint = request['method']
-            options = {}
-            # A method and example input the seller itself declared (x402
-            # bazaar extension) for this exact URL: probe the way it says.
-            declared = request.get('declared')
-            probe_url = r["url"]
-            if declared and declared.get('type') == 'http' \
-                    and declared.get('method') == request['method']:
-                from . import bazaar
-                if declared.get('method') == 'POST' and bazaar.probe_body(declared) is not None:
-                    method_hint = 'POST'
-                    options['post_body'] = bazaar.probe_body(declared)
-                elif declared.get('method') == 'GET':
-                    method_hint = 'GET'
-                    probe_url = bazaar.query_url(r["url"], declared)
-            if method_hint == 'POST' and 'post_body' not in options:
-                # The body the seller's descriptor declares for an unpaid request to this address,
-                # where its 402 declares none. A route that wants input before it quotes answers
-                # a bare POST with an input error and read as degraded while the daily x402 pass,
-                # which sends that body, got its 402 (Plutonus /v1/douyin-scraper, 2026-12-21).
-                probe = cards.descriptor_probe(row, r["url"])
-                if probe is not None:
-                    options['post_body'] = probe
-            res = crawlers.probe_health(
-                probe_url, r["well_known_url"],
-                inspect_payment=not bool(r["x402_ok"]),
-                method_hint=method_hint,
-                **options,
-            )
+            res = _ask_listing_address(r, row)
             x = 1 if res["x402"] else 0
         h = res["status"]
         now = int(time.time())

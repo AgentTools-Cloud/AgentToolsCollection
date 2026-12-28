@@ -338,28 +338,31 @@ def _same_origin_seller(conn, service: dict, found_through: int | None = None):
     if db.is_shared_host(conn, host):
         return None
     candidates = []
-    for row in conn.execute(
-            "SELECT * FROM services WHERE (url = ? COLLATE NOCASE OR url LIKE ? "
-            "COLLATE NOCASE) ORDER BY id", (origin, origin + "/%")):
-        row = dict(row)
-        if db._endpoint_authority(row.get("url") or "") != origin:
-            continue
-        named = _current_payment_identities(row)
-        if not incoming <= named and not (
-                found_through is not None and int(row["id"]) == int(found_through) and not named):
-            continue
-        if row.get("owner_verified"):
-            samples = row.get("resource_samples")
-            if isinstance(samples, str):
-                try:
-                    samples = json.loads(samples)
-                except (TypeError, json.JSONDecodeError):
-                    samples = []
-            declared = {db._exact_endpoint(s.get("url") or "")
-                        for s in (samples or []) if isinstance(s, dict)}
-            if paid_url not in declared:
+    for site in db._site_origins(origin):
+        if candidates or db.is_gateway_origin(conn, site):
+            break
+        for row in conn.execute(
+                "SELECT * FROM services WHERE (url = ? COLLATE NOCASE OR url LIKE ? "
+                "COLLATE NOCASE) ORDER BY id", (site, site + "/%")):
+            row = dict(row)
+            if db._endpoint_authority(row.get("url") or "") != site:
                 continue
-        candidates.append(row)
+            named = _current_payment_identities(row)
+            if not incoming <= named and not (
+                    found_through is not None and int(row["id"]) == int(found_through) and not named):
+                continue
+            if row.get("owner_verified"):
+                samples = row.get("resource_samples")
+                if isinstance(samples, str):
+                    try:
+                        samples = json.loads(samples)
+                    except (TypeError, json.JSONDecodeError):
+                        samples = []
+                declared = {db.without_scheme(s.get("url"))
+                            for s in (samples or []) if isinstance(s, dict)}
+                if db.without_scheme(paid_url) not in declared:
+                    continue
+            candidates.append(row)
     if len(candidates) != 1:
         return None
     reviewed = conn.execute(

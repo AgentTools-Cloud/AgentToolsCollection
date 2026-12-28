@@ -1216,6 +1216,15 @@ class RecordedResourceTests(GateTestCase):
         self.assertEqual(self.propose("x402", dict(row)), (False, first))
         self.assertEqual((len(self.listings("x402")), len(self.candidates())), (1, 1))
 
+    def test_a_listed_address_under_the_other_scheme_is_not_another_listing_nor_another_resource(self):
+        listed, other = "https://shop.example/v1/pay", "http://shop.example/v1/pay"
+        first = self.listed("shop-listed", listed, pay_to=self.PAY_TO)
+        self.site("shop-plain", [], root=other)
+        result, _asked, _reviewed = self.review({other: self.paid(other)})
+        self.assertEqual((result["same_site"], result["join"], result.get("write", 0)), (1, 1, 0))
+        (listing,) = self.listings("x402")
+        self.assertEqual((listing["id"], listing["url"], listing["resource_samples"]), (first, listed, None))
+
     def test_a_listing_that_went_away_while_the_proposal_was_placed_leaves_it_for_the_next_run(self):
         listed, other = "https://shop.example/v1/pay", "https://shop.example/v1/other"
         self.listed("shop-listed", listed, pay_to=self.PAY_TO)

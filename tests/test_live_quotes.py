@@ -722,6 +722,32 @@ class UpsertKeepsLiveQuoteTests(TemporaryDatabaseTestCase):
                 self.assertIsNone(write(template))  # the listing stays, the field goes
                 self.assertEqual(write(ORIGIN + "/mcp"), ORIGIN + "/mcp")
 
+    def test_a_guessed_mcp_address_is_only_the_sites_listed_server(self):
+        def write(guess, source_id="o1"):
+            with db.writer() as c:
+                db.upsert_service(c, {"slug": "seller-" + source_id, "name": "Seller",
+                                      "url": ORIGIN + "/task/" + source_id, "source": "x402scan",
+                                      "source_id": source_id, "mcp_url": guess, "_mcp_url_guessed": True})
+                return c.execute("SELECT mcp_url FROM services WHERE source_id=?", (source_id,)).fetchone()[0]
+
+        def server(path, health):
+            with db.writer() as c:
+                db.upsert_mcp_server(c, {"slug": path.strip("/").replace("/", "-"), "name": path,
+                                         "endpoint_url": ORIGIN + path, "transport": "streamable-http",
+                                         "source": "mcp-registry", "source_id": path})
+                c.execute("UPDATE mcp_servers SET health=? WHERE source_id=?", (health, path))
+
+        # Neither the site root nor a paid route is an MCP address, and nothing is listed to put there.
+        self.assertIsNone(write(ORIGIN))
+        self.assertIsNone(write(ORIGIN + "/v1/mcp-safety"))
+        server("/old/mcp", "down")
+        server("/mcp", "ok")
+        self.assertEqual(write(ORIGIN), ORIGIN + "/mcp")
+        server("/other/mcp", "ok")
+        self.assertEqual(write(ORIGIN + "/other/mcp"), ORIGIN + "/mcp")  # the listing keeps the link it has
+        self.assertIsNone(write(ORIGIN, "o2"))  # two servers: which one is not known
+        self.assertEqual(write(ORIGIN + "/old/mcp", "o3"), ORIGIN + "/old/mcp")  # a listed server by its address
+
     def test_older_copy_keeps_live_quote(self):
         self._seed()
         row = self._crawl(self.LIVE_AT - 86400 * 20)

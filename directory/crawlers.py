@@ -96,7 +96,7 @@ def _parse_awesome_md(text, source_tag):
         if not url.startswith("http"):
             continue
         # MCP-aware mapping: any entry under a heading mentioning MCP /
-        # "model context protocol" is itself an MCP server URL.
+        # "model context protocol" is itself an MCP server.
         cat_lower = current_cat.lower()
         is_mcp_section = ("mcp" in cat_lower) or ("model context protocol" in cat_lower)
         mcp_url = url if is_mcp_section else None
@@ -106,6 +106,7 @@ def _parse_awesome_md(text, source_tag):
             "description": desc or None,
             "category": _slugify(current_cat),
             "mcp_url": mcp_url,
+            "_mcp_url_guessed": bool(mcp_url),  # often its repository or home page
             "resource_count": 1,
             "resource_samples": [{"url": url, "kind": "mcp" if mcp_url else "homepage"}],
             "call_info": {"resource_samples": [{"url": url, "kind": "mcp" if mcp_url else "homepage"}]},
@@ -468,7 +469,10 @@ def fetch_cdp_bazaar() -> list:
             "chains": sorted(chains),
             "price_min": min(prices) if prices else None,
             "price_max": max(prices) if prices else None,
+            # The feed names no MCP address: 42 of the 46 paid routes taken for
+            # one because of "mcp" in the host or path were none (2026-12-28).
             "mcp_url": mcp_url,
+            "_mcp_url_guessed": True,
             "well_known_url": origin + "/.well-known/x402",
             "resource_count": len(resources),
             "resource_samples": samples,
@@ -766,9 +770,9 @@ def fetch_x402scan() -> list:
         # mcp_url priority:
         #   1. explicit mcpServer from response.response.accepts.extra
         #   2. a resource whose path ends in /mcp /sse /streamable
-        #   3. origin hostname contains 'mcp' (weak signal — but x402scan
-        #      shows this is the most reliable one for actually-callable
-        #      MCP services like mcp.cryptoiz.org, mcp.swissdeals.app)
+        #   3. origin hostname contains 'mcp'
+        # 2 and 3 are guesses (db.upsert_service checks them): of the links they
+        # gave, 50 of 82 and 5 of 87 were MCP servers (2026-12-28).
         mcp_url = None
         if mcp_server_urls:
             mcp_url = sorted(mcp_server_urls)[0]
@@ -787,6 +791,7 @@ def fetch_x402scan() -> list:
             "price_min": min(prices) if prices else None,
             "price_max": max(prices) if prices else None,
             "mcp_url": mcp_url,
+            "_mcp_url_guessed": bool(mcp_url and not mcp_server_urls),
             "well_known_url": origin_url.rstrip("/") + "/.well-known/x402",
             "confidence": max(confidences) if confidences else None,
             "tx_30d": tx_30d_total if tx_30d_total > 0 else None,

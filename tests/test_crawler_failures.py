@@ -232,6 +232,43 @@ class CrawlerFailureTests(unittest.TestCase):
             [paid],
         )
 
+    def test_a_crawled_listing_gets_no_mcp_address_its_source_did_not_state(self):
+        def offer(**extra):
+            return [{"scheme": "exact", "network": "eip155:8453", "maxAmountRequired": "1000000",
+                     "asset": "0x" + "1" * 40, "payTo": "0x" + "2" * 40, "extra": extra}]
+
+        client = _Client([
+            _Response(200, {"result": {"data": {"json": [{"id": "1"}, {"id": "2"}]}}}),
+            _Response(200, {"result": {"data": {"json": [
+                {"id": "1", "origin": "https://mcp.named.example", "resources": [
+                    {"resource": "https://mcp.named.example/find", "accepts": offer()}]},
+                {"id": "2", "origin": "https://mcp.stated.example", "resources": [
+                    {"resource": "https://mcp.stated.example/find", "response": {"response": {
+                        "accepts": offer(mcpServer="https://mcp.stated.example/rpc")}}}]},
+            ]}}}),
+        ])
+        with patch.object(crawlers.httpx, "Client", return_value=client):
+            rows = crawlers.fetch_x402scan()
+        feed = [{"resource": "https://bazaar.example/v1/mcp-safety", "accepts": offer()}]
+        unread = RuntimeError("no directory")
+        with patch.object(crawlers, "_bazaar_fetch_raw", return_value=feed), \
+                patch.object(crawlers, "apply_feed_declarations"), \
+                patch.object(db, "connect", side_effect=unread), patch.object(db, "writer", side_effect=unread):
+            rows += crawlers.fetch_cdp_bazaar()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / "directory.db")
+            db.init_db(db_path)
+            with db.writer(db_path) as conn:
+                for row in rows:
+                    db.upsert_service(conn, row)
+                links = dict(conn.execute("SELECT url, mcp_url FROM services").fetchall())
+        self.assertEqual(links, {
+            "https://mcp.named.example/find": None,
+            "https://mcp.stated.example/find": "https://mcp.stated.example/rpc",
+            "https://bazaar.example/": None,
+        })
+
     def test_x402scan_multiple_paid_resources_never_uses_origin(self):
         origin = "https://agents.example.test"
         paid_urls = [origin + "/v1/a", origin + "/v1/b"]
@@ -1238,6 +1275,62 @@ class CrawlerFailureTests(unittest.TestCase):
                 "https://declared-post.example.test/pay": "POST",
                 "https://declared-get.example.test/pay": None,
             })
+
+    def test_health_job_takes_a_listing_that_quotes_as_up_whatever_its_mcp_link_answers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / "directory.db")
+            db.init_db(db_path)
+            with db.writer(db_path) as conn:
+                for slug in ("quotes", "free", "served"):
+                    db.upsert_service(conn, {
+                        "slug": slug, "name": slug, "url": f"https://{slug}.example.test/pay",
+                        "mcp_url": f"https://{slug}.example.test/mcp",
+                        "source": "test", "source_id": slug, "health": "unknown",
+                    })
+
+            real_connect, real_writer = db.connect, db.writer
+            asked = []
+
+            def handshake(url):
+                served = "served" in url
+                return {"status": "ok" if served else "degraded", "latency_ms": 1,
+                        "http_status": 200 if served else 404}
+
+            def probe(url, _well_known, inspect_payment=True, method_hint=None):
+                asked.append(url)
+                quotes = "quotes" in url
+                return {"status": "ok", "latency_ms": 1,
+                        "http_status": 402 if quotes else 200, "x402": quotes}
+
+            with (
+                patch.object(
+                    jobs.db, "connect",
+                    side_effect=lambda *_args, **kwargs: real_connect(
+                        db_path, read_only=kwargs.get("read_only", False)
+                    ),
+                ),
+                patch.object(
+                    jobs.db, "writer",
+                    side_effect=lambda *_args, **kwargs: real_writer(
+                        db_path, immediate=kwargs.get("immediate", False)
+                    ),
+                ),
+                patch.object(jobs.crawlers, "probe_mcp_health", side_effect=handshake),
+                patch.object(jobs.crawlers, "probe_health", side_effect=probe),
+                patch.object(jobs, "cmd_address_check"),
+                patch.object(jobs, "cmd_ownership_recheck"),
+                patch.object(jobs, "cmd_rescore"),
+                patch.object(jobs, "_maintain_down_since"),
+            ):
+                self.assertEqual(jobs.cmd_health(only_unknown=True), 0)
+
+            with real_connect(db_path, read_only=True) as conn:
+                found = {row["slug"]: (row["health"], row["http_status"], row["x402_ok"]) for row in
+                         conn.execute("SELECT slug, health, http_status, x402_ok FROM services")}
+            self.assertEqual(found, {
+                "quotes": ("ok", 402, 1), "free": ("degraded", 404, 0), "served": ("ok", 200, 0)})
+            self.assertEqual(sorted(asked), [
+                "https://free.example.test/pay", "https://quotes.example.test/pay"])
 
 
 if __name__ == "__main__":
