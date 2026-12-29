@@ -230,18 +230,20 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
         tools = json.dumps([{"name": "quote", "description": "Compare bundles"}])
         full = json.dumps([{"name": "quote", "description": "Compare bundles"}, {"name": "order"}])
 
-        def pair(name, old, new, *, there=None, **columns):
-            """The registry's listing, approved at `old` and standing at `new`, and another source's listing at `old`."""
+        def pair(name, old, new, *, there=None, entry=None, **columns):
+            """The registry's listing, approved at `old` (under the entry's name of the time) and standing at `new`,
+            and another source's listing at `old`."""
             keep = self.legacy("mcp", _row("mcp", name, endpoint=new, source="mcp-registry"), **columns)
             with db.writer() as conn:
                 conn.execute("INSERT INTO intake_candidates(kind,address,source,source_id,row_json,sources_json,state,"
                              "listing_id,first_seen,last_seen) VALUES('mcp',?,'mcp-registry',?,'{}','[]','approved',?,1,1)",
-                             (old, "identity-" + name, keep))
+                             (old, entry or "identity-" + name, keep))
             copy = _row("mcp", name + "-copy", endpoint=old, source="census")
             return keep, self.legacy("mcp", copy, **{**columns, **(there or {})})
 
         domain = pair("domain", "https://wtn.acct.workers.dev/mcp", "https://wtn.example/mcp", tools_json=tools)
         gated = pair("gated", "https://old-gated.example/mcp", "https://gated.example/api/mcp")   # neither shows its tools
+        renamed = pair("renamed", "https://os.brew.example/mcp", "https://brew.example/mcp", entry="os.brew/go", tools_json=tools)
         pair("lite", "https://lite.example/mcp", "https://lite.example/mcp/lite", tools_json=tools, there={"tools_json": full})
         pair("plugin", "https://plugin.example/mcp", "https://plugin.example/mcp/plugin")
         pair("paid", "https://paid.example/mcp", "https://pay.example/mcp", tools_json=tools, there={"x402_supported": 1})
@@ -254,9 +256,9 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
             db.set_mcp_registry_remotes(conn, "identity-declared", ["https://declare.example/mcp", "https://declared.example/mcp"])
         with closing(db.connect(read_only=True)) as conn:
             plan = listing_folds.left_address_plan(conn)
-        self.assertEqual(plan, [domain, gated])
+        self.assertEqual(plan, [domain, gated, renamed])
         with db.writer(immediate=True) as conn:
-            self.assertEqual(listing_folds.fold_left_addresses(conn, plan)["folded"], 2)
+            self.assertEqual(listing_folds.fold_left_addresses(conn, plan)["folded"], 3)
         # The old address vouches for the listing from now on, whoever names it.
         keep, listed = domain[0], len(self.query("SELECT id FROM mcp_servers"))
         for source in ("census", "registry-c"):

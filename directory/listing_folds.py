@@ -325,13 +325,14 @@ def left_address_plan(conn) -> list:
     """Read-only: [(survivor_id, absorbed_id)] for MCP listings at an address another listing left.
 
     An approved address whose listing now stands elsewhere, by the word of the listing's own source, is an
-    address it left. One the registry entry still declares is not: registry_remote_plan judges those.
+    address it left (the source may have renamed its entry since: com.example.os/x became com.example/x). One
+    the registry entry still declares is not: registry_remote_plan judges those.
     """
     plan, gone = [], set()
     for address, keep_id, source, source_id in conn.execute(
             "SELECT c.address, k.id, k.source, k.source_id FROM intake_candidates c JOIN mcp_servers k "
             "ON k.id=c.listing_id WHERE c.kind='mcp' AND c.state='approved' AND c.source=k.source "
-            "AND c.source_id=k.source_id AND COALESCE(k.endpoint_url,'') NOT IN ('', c.address) ORDER BY k.id").fetchall():
+            "AND COALESCE(k.endpoint_url,'') NOT IN ('', c.address) ORDER BY k.id").fetchall():
         forms = db._slash_variants(db._exact_endpoint(address))
         marks = ",".join("?" * len(forms))
         if source == "mcp-registry" and conn.execute(
