@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import httpx
 
-from directory import bot_traffic, buyers, crawlers, db, jobs, stats_insights as S
+from directory import bot_traffic, buyers, crawlers, db, jobs, stats, stats_insights as S
 from test_ingestion_pipeline import TemporaryDatabaseTestCase
 
 
@@ -165,6 +165,23 @@ class ToolChangeTests(TemporaryDatabaseTestCase):
         with db.writer() as c:
             c.execute("UPDATE mcp_servers SET health_checked=? WHERE id=?", (jobs._ONE_PAGE_CAPTURES_UNTIL + 3600, sid))
         self.assertEqual(probe(listed("abcdef", 6, first_page=list("abcde"))), (6, list("abcdef"), "ok", [(None, "added: f")]))
+
+
+class ReliabilityTests(TemporaryDatabaseTestCase):
+    def test_a_listing_taken_down_is_not_counted_though_its_probes_are_kept(self):
+        now = int(time.time())
+        with db.writer() as c:
+            for slug, status in (("listed", "ok"), ("removed", "down")):
+                _, agent_id = db.upsert_a2a_agent(c, {
+                    "slug": slug, "name": slug, "endpoint_url": f"https://{slug}.example/a2a",
+                    "card_url": f"https://{slug}.example/.well-known/agent-card.json",
+                    "source": "fixture", "source_id": slug})
+                c.executemany("INSERT INTO a2a_health_history(agent_id, checked_at, status) VALUES(?,?,?)",
+                              [(agent_id, now - day * 86400, status) for day in range(5)])
+            c.execute("DELETE FROM a2a_agents WHERE slug='removed'")
+        with closing(db.connect(read_only=True)) as c:
+            shown = stats.reliability(c, now)["a2a"]
+        self.assertEqual((shown["tracked"], [(r["label"], r["count"]) for r in shown["uptime"] if r["count"]]), (1, [("100%", 1)]))
 
 
 class HostingTests(unittest.TestCase):

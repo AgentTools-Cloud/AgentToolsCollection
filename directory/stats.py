@@ -342,8 +342,11 @@ def reliability(conn, now):
     for kind in KINDS:
         bands = Counter()
         tracked = 0
+        # Taking a listing down keeps its probe history: 6,563 agents removed in December 2026 made
+        # the A2A shares 78% where the listed ones gave 87%.
+        listed = {r[0] for r in _q(conn, f"SELECT id FROM {TABLE[kind]}")}
         for _id, ok, n in _q(conn, hist_sql[kind], (window,)):
-            if n < 5:
+            if n < 5 or _id not in listed:
                 continue
             tracked += 1
             r = (ok or 0) / n
