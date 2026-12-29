@@ -3150,7 +3150,7 @@ def _short_text(value, limit):
     return value if 0 < len(value) <= limit else None
 
 
-def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
+def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = True) -> dict[str, Any]:
     """Machine-verify whether `url` exposes a real x402 service.
 
     Returns {"status": "verified"|"rejected"|"uncertain",
@@ -3164,6 +3164,10 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
     `endpoint_http`, when `url` itself was asked: {"get": status} and, when
     the unpaid empty POST was sent, {"post": status}. The evidence sentences
     do not always carry the status ("no 402 challenge from endpoint").
+
+    `ask_post`: whether `url` is asked by POST as well when it answers GET with
+    a page or a description and nothing has quoted. Off for the MCP and A2A
+    endpoints of the daily pass: 87,000 addresses that are not paid resources.
     """
     evidence: list[str] = []
     payment: dict[str, Any] | None = None
@@ -3333,26 +3337,34 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                     net_error = True
                     quotes_complete = False
                     continue
-                if (res_method == "GET" and status in (404, 405, 501)
+                answered = 200 <= status < 300
+                if (res_method == "GET" and (answered or status in (404, 405, 501))
                         and (res_url, res_method, probe_body) not in method_named_targets
                         and _may_take_post(r)
                         and not any(t[0] == res_url and t[1] == "POST" for t in advertised_targets)):
                     # The entry named no method, so GET was a guess. A paid resource that takes
                     # only POST answers it like this (Hidden Price, 2026-12-19: five of its ten
                     # bare addresses said "405, Allow: POST, HEAD"; their prices, 0.004 to 3
-                    # USDC, were missing from a span shown as 0.008 to 0.1). It gets the one
+                    # USDC, were missing from a span shown as 0.008 to 0.1), or with a free
+                    # description of itself (Satport, 2026-12-29: all four). It gets the one
                     # unpaid empty POST the registered address gets below. The answer counts
-                    # when it is a quote or an input error; otherwise the GET answer stands.
+                    # when it is a quote, or an input error where GET found nothing; otherwise
+                    # the GET answer stands.
                     try:
                         again = _live_quote(c, "POST", res_url, origin,
                                             {} if probe_body is None else probe_body)
                     except public_http.UnsafeURL as exc:
-                        return unsafe(exc)
+                        if not answered:
+                            return unsafe(exc)
+                        again = None
                     except Exception:
-                        net_error = True
                         quotes_complete = False
-                        continue
-                    if (again[0] == 402 and again[2] is not None) or _input_error(again[1]):
+                        if not answered:
+                            net_error = True
+                            continue
+                        again = None
+                    if again and ((again[0] == 402 and again[2] is not None)
+                                  or (not answered and _input_error(again[1]))):
                         status, r, challenge, facts = again
                         res_method, undeclared = "POST", probe_body is None
                 if undeclared and _input_error(r) and res_url in examples:
@@ -3416,8 +3428,11 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
 
         # --- 2. endpoint 402 challenge ---
         # GET first. A paid resource that takes only POST answers GET with
-        # 404/405, so the registered URL (never the origin) then gets one
-        # unpaid POST with an empty JSON body: no input, so no work is done.
+        # 404/405 or with a free description of itself, so the registered URL
+        # (never the origin) then gets one unpaid POST with an empty JSON body:
+        # no input, so no work is done. After a description only a 402 counts
+        # (2026-12-29: 26 listings that are up and two refused submissions
+        # charged on POST alone and were never seen asking for payment).
         for target in (url, origin):
             if not target:
                 continue
@@ -3430,15 +3445,20 @@ def verify_x402(url: str, well_known: str | None = None) -> dict[str, Any]:
                 continue
             if target == url:
                 endpoint_http["get"] = r.status_code
-            if target == url and r.status_code in (404, 405, 501) and not any(
+            described = ask_post and verified_url is None and 200 <= r.status_code < 300
+            if target == url and (described or r.status_code in (404, 405, 501)) and not any(
                     t[0] == url and t[1] == "POST" for t in advertised_targets[:LIVE_QUOTE_MAX]):
                 try:
                     rp = _request_same_origin(c, "POST", url, origin, json_body={})
                 except public_http.UnsafeURL as exc:
-                    return unsafe(exc)
-                except Exception:
-                    net_error = True
+                    if not described:
+                        return unsafe(exc)
                     rp = None
+                except Exception:
+                    net_error = net_error or not described
+                    rp = None
+                if described and (rp is None or rp.status_code != 402):
+                    rp = None  # the GET answer stands
                 if rp is not None:
                     endpoint_http["post"] = rp.status_code
                 if rp is not None and _input_error(rp):

@@ -702,7 +702,8 @@ def _gather(conn, targets, limit, only_unverified):
 
 def _probe(task):
     try:
-        verdict = crawlers.verify_x402(task["endpoint"], task.get("well_known"))
+        verdict = crawlers.verify_x402(task["endpoint"], task.get("well_known"),
+                                       ask_post=task["table"] == "services")
     except Exception as e:  # never let one bad host kill the pool
         verdict = {"status": "error", "evidence": [repr(e)], "payment": None}
     task["verdict"] = verdict

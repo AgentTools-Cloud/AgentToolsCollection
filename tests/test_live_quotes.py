@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import httpx
 
-from directory import bazaar, crawlers, db, public_http
+from directory import bazaar, crawlers, db, public_http, reverify_x402
 from test_ingestion_pipeline import TemporaryDatabaseTestCase
 
 ORIGIN = "https://seller.example"
@@ -274,6 +274,55 @@ class VerifyLiveQuotesTests(unittest.TestCase):
         out = read(_bare_site(paths=("/report", "/plan", "/gone", "/put-only")))
         self.assertTrue(out["live_quotes_complete"])
         self.assertEqual(sorted(q["amount_usdc"] for q in out["live_quotes"]), [0.009, 3.0])
+
+    def test_a_route_that_describes_itself_to_get_and_charges_on_post_is_verified(self):
+        # Satport, 2026-12-29: its four routes answer GET with a free description and an unpaid POST with a 402, and
+        # its descriptor lists the bare addresses. Its submission was refused: "no 402 challenge from endpoint".
+        def site(listed, seen):
+            def handle(request):
+                path, method = request.url.path, request.method
+                seen.append((method, path))
+                if path == "/.well-known/x402" and listed:
+                    return httpx.Response(200, json={"version": 1, "resources": [ORIGIN + p for p in listed]})
+                if path.startswith("/.well-known/"):
+                    return httpx.Response(404)
+                if method == "GET":
+                    return httpx.Response(200, json={"method": "POST", "price": "0.01"})
+                if path == "/down":
+                    raise httpx.ConnectError("refused")
+                if path not in BARE_PRICES:
+                    return httpx.Response(405)
+                return httpx.Response(402, json={
+                    "x402Version": 2, "resource": {"url": ORIGIN + path, "description": BARE_WORDS[path]},
+                    "accepts": [{"scheme": "exact", "network": "eip155:8453", "amount": BARE_PRICES[path],
+                                 "asset": ASSET, "payTo": PAY_TO, "maxTimeoutSeconds": 60}]})
+            return handle
+
+        def read(path, listed=(), **kwargs):
+            seen = []
+            with _online(site(listed, seen)):
+                return crawlers.verify_x402(ORIGIN + path, **kwargs), [p for m, p in seen if m == "POST"]
+
+        out, posts = read("/plan", listed=("/report", "/plan", "/free"))
+        self.assertEqual((out["status"], out["verified_url"]), ("verified", ORIGIN + "/plan"))
+        self.assertEqual([(q["url"], q["method"], q["amount_usdc"]) for q in out["live_quotes"]],
+                         [(ORIGIN + "/report", "POST", 0.009), (ORIGIN + "/plan", "POST", 3.0)])
+        self.assertTrue(out["live_quotes_complete"])
+        self.assertEqual(posts, ["/report", "/plan", "/free"])  # once each, and the address itself not again
+        out, posts = read("/plan")  # no descriptor: the address itself is asked
+        self.assertEqual((out["status"], out["verified_url"], out["endpoint_http"]),
+                         ("verified", ORIGIN + "/plan", {"get": 200, "post": 402}))
+        for path in ("/free", "/down"):  # nothing to pay there: the finding is the one it was
+            out, posts = read(path)
+            self.assertEqual((out["status"], out["evidence"], out["endpoint_http"], posts),
+                             ("rejected", ["no /.well-known/x402 and no 402 challenge from endpoint"], {"get": 200}, [path]))
+        # The daily pass over MCP and A2A endpoints does not ask those for a price.
+        for table, asked in (("mcp_servers", []), ("a2a_agents", []), ("services", ["/plan"])):
+            seen = []
+            with _online(site((), seen)):
+                verdict = reverify_x402._probe({"table": table, "endpoint": ORIGIN + "/plan"})["verdict"]
+            self.assertEqual((verdict["status"], [p for m, p in seen if m == "POST"]),
+                             ("verified" if asked else "rejected", asked))
 
     def test_a_bare_address_also_listed_with_its_method_is_not_asked_twice(self):
         seen = []
