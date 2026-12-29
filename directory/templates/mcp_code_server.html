@@ -37,7 +37,8 @@
   <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm">
     {% if m.code.repository %}
     <div><dt class="text-xs text-slate-500">Repository</dt>
-      <dd class="mt-1 mono break-all"><a href="{{ m.code.repository }}" class="text-blue-600 hover:underline" rel="nofollow noopener" target="_blank">{{ m.code.repository|replace('https://', '') }}</a></dd></div>
+      <dd class="mt-1 mono break-all"><a href="{{ m.code.repository }}" class="text-blue-600 hover:underline" rel="nofollow noopener" target="_blank">{{ m.code.repository|replace('https://', '') }}</a>
+        {% if m.repository_gone_at %}<div class="font-sans break-normal text-xs text-rose-700 mt-1" data-repository-gone>GitHub no longer has this repository (last asked {{ m.repository_gone_at|ymd }}): it was deleted or made private.</div>{% endif %}</dd></div>
     {% endif %}
     {% if m.code.package_name %}
     <div><dt class="text-xs text-slate-500">Package</dt>

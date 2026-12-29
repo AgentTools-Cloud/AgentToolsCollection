@@ -530,6 +530,16 @@ def for_listing(conn, kind: str, row: dict) -> dict | None:
     return out or None
 
 
+def gone_repositories(conn, rows) -> dict[str, int]:
+    """Repositories the rows link as their source that GitHub no longer has -> when it said so. Deleted and
+    made private look the same; a renamed one is followed and is not gone."""
+    repos = sorted({r for r in (github_repo(row.get("source_code_url")) for row in rows) if r})
+    if not repos or not _table_exists(conn, "ext_github_repos"):
+        return {}
+    return dict(conn.execute("SELECT repo, fetched_at FROM ext_github_repos WHERE status='not_found' AND repo IN (%s)"
+                             % ",".join("?" * len(repos)), repos).fetchall())
+
+
 STAR_BANDS = ((0, "0"), (9, "1–9"), (99, "10–99"), (999, "100–999"), (9999, "1k–9.9k"), (None, "10k+"))
 RANK_BANDS = ((10_000, "Top 10k"), (100_000, "10k–100k"), (1_000_000, "100k–1M"))
 

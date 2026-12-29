@@ -35,6 +35,7 @@ from . import mailer as directory_mailer
 from . import limits
 from . import search_terms
 from . import measured as directory_measured
+from . import popularity as directory_popularity
 from . import auth as directory_auth
 from . import ownership as directory_ownership
 from . import public_http as directory_public_http
@@ -287,7 +288,8 @@ def _directory_page(request, kind, page, **filters):
         more = len(rows) > DIRECTORY_PAGE_SIZE
         visible = rows[:DIRECTORY_PAGE_SIZE]
         if kind == "code":
-            visible = [_code_view(row) for row in visible]
+            gone = directory_popularity.gone_repositories(conn, visible)
+            visible = [_code_view(row, gone) for row in visible]
         else:
             visible = db.attach_ratings(kind, visible)
             # The box above the results tells listings of one name apart. An address typed as the query says which one
@@ -997,6 +999,9 @@ def _maintenance(row: dict) -> dict:
     """Upkeep label for a code-only server from its last push / publish."""
     pop = (row.get("popularity") or {}).get("github") or {}
     pushed = row.get("repo_pushed_at") or pop.get("pushed_at")
+    if row.get("repository_gone_at") and not row["code"]["package_name"]:
+        return {"label": "repository gone", "css": "bg-rose-50 text-rose-700 ring-1 ring-rose-100",
+                "title": "GitHub no longer has this repository", "pushed_at": pushed}
     if pop.get("archived"):
         return {"label": "archived", "css": "bg-slate-200 text-slate-600",
                 "title": "The repository is archived", "pushed_at": pushed}
@@ -1020,8 +1025,10 @@ def _maintenance(row: dict) -> dict:
             "pushed_at": pushed, "days": days}
 
 
-def _code_view(row: dict) -> dict:
+def _code_view(row: dict, gone: dict) -> dict:
+    """`gone`: popularity.gone_repositories for the rows of the page."""
     row["code"] = directory_resources.code_install_hint(row)
+    row["repository_gone_at"] = gone.get(directory_popularity.github_repo(row.get("source_code_url")))
     row["maintenance"] = _maintenance(row)
     return row
 
@@ -1054,7 +1061,8 @@ def _hosted_for_repository(conn, repository) -> list:
 def _code_indexable(m: dict) -> bool:
     """Index only code pages with substance: a description and a repository
     with some following; the rest stay reachable but noindex."""
-    return bool(m.get("description")) and (m.get("github_stars") or 0) >= CODE_INDEX_MIN_STARS
+    return (bool(m.get("description")) and (m.get("github_stars") or 0) >= CODE_INDEX_MIN_STARS
+            and m["maintenance"]["label"] != "repository gone")
 
 
 @router.get("/_partials/mcp-code", response_class=HTMLResponse, include_in_schema=False)
@@ -1073,6 +1081,7 @@ def mcp_code_detail(request: Request, slug: str):
     with _conn() as c:
         m = db.get_mcp_by_slug(c, slug)
         hosted = _hosted_for_repository(c, m.get("source_code_url")) if m else []
+        gone = directory_popularity.gone_repositories(c, [m]) if m else {}
     if not m:
         retired = _retired_response(request, "mcp", slug)
         if retired is not None:
@@ -1081,7 +1090,7 @@ def mcp_code_detail(request: Request, slug: str):
     if (m.get("endpoint_url") or "").strip():
         return Response(status_code=301, headers={"Location": f"/mcp/servers/{slug}"})
     return TEMPLATES.TemplateResponse(request, "mcp_code_server.html", {
-        "request": request, "m": _code_view(m), "hosted": hosted,
+        "request": request, "m": _code_view(m, gone), "hosted": hosted,
         "noindex": not _code_indexable(m)},
         headers=_owned_detail_headers(m))
 

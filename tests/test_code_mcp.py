@@ -321,6 +321,24 @@ class ScopeTests(_TempDB):
         self.assertEqual((r.status_code, r.headers["location"]), (301, "/mcp/servers/weather-remote"))
         self.assertNotIn("weather-code-acme", self.client.get("/mcp").text)
 
+    def test_a_code_page_says_when_github_no_longer_has_the_repository(self):
+        # 2026-12-29: a retired service's repository was deleted; its page said "active" and linked to it.
+        with db.writer() as c:
+            rows, _ = code_mcp.merge([gh_item("acme/packaged", stars=3)], [], (set(), set()))
+            db.upsert_mcp_server(c, dict(rows[0]))
+            c.execute("UPDATE mcp_servers SET package_registry='npm', package_name='packaged-mcp' WHERE slug='packaged-acme'")
+            c.executemany("INSERT INTO ext_github_repos(repo, status, fetched_at) VALUES (?, ?, 1798500000)", [
+                ("acme/weather-code", "not_found"), ("acme/packaged", "not_found"), ("acme/tiny", "ok")])
+        pages = {slug: self.client.get("/mcp/code/" + slug).text for slug in ("weather-code-acme", "packaged-acme", "tiny-acme")}
+        self.assertIn(">repository gone<", pages["weather-code-acme"])
+        self.assertIn("(last asked 2026-12-28)", pages["weather-code-acme"].split("data-repository-gone", 1)[1])
+        self.assertIn("noindex", pages["weather-code-acme"])
+        # The package can still be installed: only the note.
+        self.assertNotIn(">repository gone<", pages["packaged-acme"])
+        self.assertIn("data-repository-gone", pages["packaged-acme"])
+        self.assertNotIn("data-repository-gone", pages["tiny-acme"])
+        self.assertEqual(self.client.get("/mcp/code").text.count(">repository gone<"), 1)
+
     def test_code_page_links_the_hosted_listings_that_name_its_repository(self):
         # 2026-12-22: 15,462 code pages said "no hosted endpoint" while a hosted listing named the repository.
         with db.writer() as c:
