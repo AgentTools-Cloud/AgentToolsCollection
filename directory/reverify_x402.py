@@ -60,19 +60,50 @@ _DESCRIPTOR_TTL = int(os.environ.get("AGENT_TOOLS_DESCRIPTOR_TTL", 20 * 3600))
 
 
 def _live_span(quotes, pay_to):
-    """(min, max) USD of the live 402 quotes paying `pay_to`; None if none."""
+    """(min, max) USD of the live 402 quotes paying `pay_to`; None if none. One 402 may sell a call
+    in several sizes (a subscription at 50, 100 or 300): each of its accepts counts."""
     target = str(pay_to or "").lower()
     amounts = []
     for q in quotes or []:
         if not isinstance(q, dict) or str(q.get("pay_to") or "").lower() != target:
             continue
-        try:
-            amount = float(q.get("amount_usdc"))
-        except (TypeError, ValueError):
-            continue
-        if amount > 0:
-            amounts.append(amount)
+        stated = [crawlers._bazaar_price_usd(a) for a in q.get("accepts") or [] if isinstance(a, dict)]
+        for amount in [a for a in stated if a] or [q.get("amount_usdc")]:
+            try:
+                amount = float(amount)
+            except (TypeError, ValueError):
+                continue
+            if amount > 0:
+                amounts.append(amount)
     return (min(amounts), max(amounts)) if amounts else None
+
+
+def _own_quote_span(conn, listing_id, endpoint, live):
+    """((min, max), whether that is all the listing sells) of a listing whose site publishes no
+    descriptor and whose own address asks for `live`.
+
+    Other resources that directories list for it were not asked. What they are said to cost stays
+    in the span; where they are not all priced, the span on file does."""
+    row = conn.execute("SELECT price_min, price_max, resource_count, resource_samples FROM services "
+                       "WHERE id=? AND url=?", (listing_id, endpoint)).fetchone()
+    if row is None:
+        return live, True
+    try:
+        samples = json.loads(row["resource_samples"] or "[]")
+    except (TypeError, ValueError):
+        samples = []
+    own = _endpoint_key(endpoint)
+    others = [s for s in samples if isinstance(s, dict) and s.get("url")
+              and (s.get("accepts") or s.get("kind") == "x402-resource")
+              and _endpoint_key(s["url"]) != own] if isinstance(samples, list) else []
+    count = row["resource_count"] or 0
+    if not others and count <= 1:
+        return live, True
+    spans = [_price_span([s]) for s in others]
+    if len(others) + 1 < count or any(lo is None for lo, _hi in spans):
+        spans = [(row["price_min"], row["price_max"])]
+    known = [live, *((lo, hi) for lo, hi in spans if lo is not None and hi is not None)]
+    return (min(lo for lo, _hi in known), max(hi for _lo, hi in known)), False
 
 
 def _price_span(samples):
@@ -1049,6 +1080,10 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                      _id, _endpoint) = update
                     if _owner_interface_current(c, _id, _endpoint):
                         continue
+                    price_fields = ("price_min", "price_max", "currency")
+                    if _live_at and not _observed:
+                        (_lo, _hi), sole = _own_quote_span(c, _id, _endpoint, (_lo, _hi))
+                        price_fields = price_fields if sole else ()
                     # A submitted price outranks descriptor text, but not the
                     # amount the seller's 402 actually charges right now
                     # (Hermes: submitted 0.05 on 11-05, charges 0.005-0.03).
@@ -1063,8 +1098,7 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                             (payment, chains, _count, samples, _lo, _hi,
                              _currency, _live_at, _updated, _id, _endpoint),
                         )
-                        db.mark_official(c, "services", _id, (
-                            "payment", "chains", "price_min", "price_max", "currency"))
+                        db.mark_official(c, "services", _id, ("payment", "chains", *price_fields))
                     else:
                         c.execute(
                             "UPDATE services SET payment=?, chains=?, "

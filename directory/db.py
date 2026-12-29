@@ -2324,13 +2324,24 @@ def _apply_resource_prices(d: dict) -> None:
     price). A sample priced only by such terms carries
     ``price_scheme: "upto"``; the listing carries ``price_upto``: "all" when
     every price it shows is such a ceiling, "some" when part of them are.
+
+    The listing's own address costs what its 402 asked for when it was last read
+    (`payment`, when live_quote_at is set), whatever a directory's copy says.
     """
     samples = d.get("resource_samples")
+    samples = [s for s in samples if isinstance(s, dict)] if isinstance(samples, list) else []
     prices: list[float] = []
     ceilings: list[bool] = []
-    for sample in samples if isinstance(samples, list) else []:
-        if not isinstance(sample, dict):
-            continue
+    payment = d.get("payment")
+    asked = payment.get("accepts") if d.get("live_quote_at") and isinstance(payment, dict) else None
+    if asked:
+        own_url = _exact_endpoint(d.get("url") or "")
+        at_own = [s for s in samples if _exact_endpoint(str(s.get("url") or "")) == own_url]
+        for sample in at_own:
+            sample.update(accepts=asked, accepts_source="402")
+        if not at_own:
+            samples = [*samples, {"accepts": asked}]
+    for sample in samples:
         own = []
         upto = 0
         for acc in sample.get("accepts") or []:
@@ -2349,7 +2360,6 @@ def _apply_resource_prices(d: dict) -> None:
             ceilings.append(upto == len(own))
     if not ceilings and d.get("price_min") is not None:
         # No resource is priced: the headline is the listing's own payment terms.
-        payment = d.get("payment")
         terms = payment.get("accepts") or [payment] if isinstance(payment, dict) else []
         named = [acc for acc in terms if isinstance(acc, dict) and acc.get("scheme")]
         if named:
@@ -6401,7 +6411,9 @@ def owner_edit_state(conn, kind, listing_id, user_id, ownership_id):
 
 # Fields reverify sets from the seller's live 402 quotes (crawlers.verify_x402
 # live_quotes). A directory's stored copy may only replace them when it is
-# newer than our read; a copy with no date is treated as older.
+# newer than our read; a copy with no date is treated as older. A price that is
+# not official covers resources that were not asked (reverify_x402._own_quote_span)
+# and keeps following the directories.
 LIVE_QUOTE_FIELDS = ("url", "price_min", "price_max", "currency", "payment", "chains")
 
 
@@ -6415,7 +6427,13 @@ def _keep_live_quote(row: dict, existing) -> None:
     source_at = _as_int(row.get("source_updated_at"))
     if source_at is not None and source_at > live_at:
         return
+    try:
+        official = json.loads(existing["official_fields"] or "[]")
+    except (IndexError, KeyError, TypeError, ValueError):
+        official = []
     for field in LIVE_QUOTE_FIELDS:
+        if "payment" in official and "price_min" not in official and field in ("price_min", "price_max", "currency"):
+            continue
         row[field] = existing[field]
 
 

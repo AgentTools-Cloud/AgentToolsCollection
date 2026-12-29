@@ -148,6 +148,7 @@ _STABLECOIN_NETWORKS = {
     "optimism": "eip155:10", "op": "eip155:10",
     "polygon": "eip155:137", "matic": "eip155:137",
     "arbitrum": "eip155:42161", "arbitrum-one": "eip155:42161",
+    "solana": _SOLANA_MAINNET_CAIP2, "solana:mainnet": _SOLANA_MAINNET_CAIP2,
 }
 
 
@@ -2652,6 +2653,12 @@ def _extract_payment(obj: Any) -> dict[str, Any] | None:
     candidates = [from_accept(item) for item in normalized_accepts]
     primary = next((item for item in candidates if _valid_payment(item)),
                    candidates[0])
+    if primary["max_amount_usdc"] is None:
+        # The accepts are ways to pay for one call: where the first is in a token without a known
+        # USD value, another in a stablecoin still says what the call costs.
+        primary["max_amount_usdc"] = next(
+            (item["max_amount_usdc"] for item in candidates
+             if item["max_amount_usdc"] is not None and _valid_payment(item)), None)
     networks: list[Any] = []
     for item in normalized_accepts:
         network = item.get("network") or item.get("chain")
@@ -3168,6 +3175,9 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
     `ask_post`: whether `url` is asked by POST as well when it answers GET with
     a page or a description and nothing has quoted. Off for the MCP and A2A
     endpoints of the daily pass: 87,000 addresses that are not paid resources.
+
+    `live_quotes`: what the advertised resources and `url` itself ask for now;
+    `live_quotes_complete`: whether that is everything the descriptor lists.
     """
     evidence: list[str] = []
     payment: dict[str, Any] | None = None
@@ -3211,6 +3221,7 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
                 "payment": None}
 
     origin = f"{parsed.scheme}://{parsed.netloc}"
+    own_key = _endpoint_url_key(url)
     wk_candidates = []
     if well_known and _same_origin(well_known, origin):
         wk_candidates.append(well_known)
@@ -3261,7 +3272,6 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
             # free address and left its payment terms and price span unread (86 of
             # the 93 such listings read on 2026-12-21; Plutonus kept one route's
             # fixed price as the price of both its routes).
-            own_key = _endpoint_url_key(url)
             own_pick = False
             for descriptor in docs_seen:
                 entries = _advertised_entries(descriptor)
@@ -3436,6 +3446,7 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
         for target in (url, origin):
             if not target:
                 continue
+            asked_by = "GET"
             try:
                 r = _request_same_origin(c, "GET", target, origin)
             except public_http.UnsafeURL as exc:
@@ -3466,7 +3477,7 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
                         f"endpoint {url} answers GET with {r.status_code} and an unpaid empty "
                         f"POST with {rp.status_code}: it checks its input before asking for payment")
                 elif rp is not None and rp.status_code == 402:
-                    r = rp
+                    r, asked_by = rp, "POST"
                 elif rp is not None:
                     evidence.append(
                         f"endpoint {url} answers GET with {r.status_code} and an unpaid empty "
@@ -3485,6 +3496,19 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
                     if target == url:
                         verified_url = target
                         payment = challenge
+                        if not any(_endpoint_url_key(q["url"]) == own_key for q in live_quotes):
+                            # Its price was kept in the payment terms only: on 2026-12-29, 559
+                            # listings of sites without a descriptor showed no price, and 141 one
+                            # a directory had copied that is not what they charge.
+                            if advertised_targets and not live_quotes:
+                                quotes_complete = False
+                            live_quotes.append({
+                                "url": target, "method": asked_by,
+                                "amount_usdc": challenge.get("max_amount_usdc"),
+                                "pay_to": challenge.get("pay_to"),
+                                "network": challenge.get("network"),
+                                "accepts": (challenge.get("accepts") or [])[:5],
+                            })
                     elif verified_url is None:
                         verified_url = target
                         payment = challenge

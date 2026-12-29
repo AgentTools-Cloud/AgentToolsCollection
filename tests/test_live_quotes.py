@@ -713,6 +713,105 @@ class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
                              ["seller-scan"])
 
 
+def _accept(amount, **over):
+    return {"scheme": "exact", "network": "eip155:8453", "amount": str(amount), "asset": ASSET,
+            "payTo": PAY_TO, "maxTimeoutSeconds": 60, **over}
+
+
+def _own_site(accepts, descriptor=None):
+    """/pay asks for `accepts`; nothing else answers, and the descriptor is there only when given."""
+    def handle(request):
+        if request.url.path == "/pay":
+            return httpx.Response(402, json={"x402Version": 2, "accepts": accepts})
+        if request.url.path == "/.well-known/x402" and descriptor is not None:
+            return httpx.Response(200, json=descriptor)
+        return httpx.Response(404)
+    return handle
+
+
+class OwnQuotePriceTests(TemporaryDatabaseTestCase):
+    """12-29: a listing whose site has no descriptor had its own 402 kept as payment terms and not as its
+    price. 559 showed no price at all, 141 one a directory had copied (cheaptokens.ai: $1 shown, $5 charged)."""
+
+    def _list(self, **row):
+        with db.writer() as c:
+            db.upsert_service(c, {"slug": "seller-scan", "name": "Seller", "url": ORIGIN + "/pay",
+                                  "source": "x402scan", "source_id": "o1", **json.loads(json.dumps(row))})
+            c.execute("UPDATE services SET health='ok' WHERE slug='seller-scan'")
+
+    def _read(self, handler):
+        with _online(handler):
+            reverify_x402.reverify(targets=("services",), workers=1)
+        return self._row()
+
+    def _row(self):
+        with closing(db.connect()) as c:
+            return dict(c.execute("SELECT * FROM services WHERE slug='seller-scan'").fetchone())
+
+    def test_the_only_address_of_a_site_without_a_descriptor_costs_what_its_402_says(self):
+        copy = {"price_min": 0.01, "price_max": 0.01, "resource_count": 1, "resource_samples": [
+            {"url": ORIGIN + "/pay", "kind": "x402-resource", "accepts": [_accept(10000)]}]}
+        for listed in ({}, copy):
+            with self.subTest(listed=listed):
+                self._list(**listed)
+                row = self._read(_own_site([_accept(50000)]))
+                self.assertEqual((row["price_min"], row["price_max"]), (0.05, 0.05))
+                self.assertIsNotNone(row["live_quote_at"])
+                self._list(**copy)   # the directory's nightly copy does not put its price back
+                shown = db.row_to_dict(self._row())
+                self.assertEqual((shown["price_min"], shown["price_max"]), (0.05, 0.05))
+                self.assertEqual([s["price_usd"] for s in shown["resource_samples"]], [0.05])
+                with db.writer() as c:
+                    c.execute("DELETE FROM services")
+
+    def test_other_resources_a_directory_lists_keep_what_it_says_they_cost(self):
+        own = {"url": ORIGIN + "/pay", "kind": "x402-resource", "accepts": [_accept(20000)]}
+        other = {"url": ORIGIN + "/other", "kind": "x402-resource"}
+        priced = {**other, "accepts": [_accept(5000)]}
+        for samples, count, on_file, read in (
+                ([own, priced], 2, (0.005, 0.02), (0.005, 0.1)),
+                ([other], 47, (0.15, 0.15), (0.1, 0.15)),
+                ([other], 47, (None, None), (0.1, 0.1))):
+            with self.subTest(on_file=on_file):
+                self._list(price_min=on_file[0], price_max=on_file[1], resource_count=count, resource_samples=samples)
+                row = self._read(_own_site([_accept(100000)]))
+                self.assertEqual((row["price_min"], row["price_max"]), read)
+                with db.writer() as c:
+                    c.execute("DELETE FROM services")
+
+    def test_a_directory_goes_on_pricing_the_other_resources_and_not_the_listing_s_own_address(self):
+        samples = [{"url": ORIGIN + path, "kind": "x402-resource", "accepts": [_accept(amount)]}
+                   for path, amount in (("/pay", 20000), ("/other", 5000))]
+        self._list(price_min=0.005, price_max=0.02, resource_count=2, resource_samples=samples)
+        self._read(_own_site([_accept(100000)]))
+        samples[1]["accepts"] = [_accept(7000)]
+        self._list(price_min=0.007, price_max=0.02, resource_count=2, resource_samples=samples)
+        self.assertEqual((self._row()["price_min"], self._row()["price_max"]), (0.007, 0.02))
+        shown = db.row_to_dict(self._row())
+        self.assertEqual([s["price_usd"] for s in shown["resource_samples"]], [0.1, 0.007])
+        self.assertEqual((shown["price_min"], shown["price_max"]), (0.007, 0.1))
+
+    def test_a_menu_that_did_not_quote_only_widens(self):
+        self._list()
+        row = self._read(_own_site([_accept(50000)], {"x402Version": 2, "resources": [
+            {"url": ORIGIN + "/report", "method": "GET", "accepts": [_accept(1000000)]}]}))
+        self.assertEqual((row["price_min"], row["price_max"]), (0.05, 1.0))
+
+    def test_every_size_one_402_sells_counts(self):
+        self._list()
+        row = self._read(_own_site([_accept(50000000), _accept(100000000), _accept(300000000)]))
+        self.assertEqual((row["price_min"], row["price_max"]), (50.0, 300.0))
+
+    def test_a_call_is_priced_by_whichever_way_to_pay_has_a_known_dollar_value(self):
+        token = _accept(10 ** 16, network="eip155:56", asset="0xcE24439F2D9C6a2289F741120FE202248B666666")
+        mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        solana = _accept(8000, network="solana", asset=mint, payTo=mint)
+        for accepts, usd in (([token, _accept(20000)], 0.02), ([solana], 0.008), ([token], None)):
+            with self.subTest(accepts=accepts):
+                payment = crawlers._extract_payment({"x402Version": 2, "accepts": accepts})
+                self.assertEqual((payment["network"], payment["max_amount_usdc"]), (accepts[0]["network"], usd))
+
+
 class LiveSpanTests(unittest.TestCase):
     def test_span_only_counts_the_listing_payee(self):
         from directory.reverify_x402 import _live_span
