@@ -1754,9 +1754,10 @@ def listing_fold_survivor(conn, kind: str, row: dict):
     """The A2A/MCP listing a copy was folded into, when a source sends that copy again.
 
     Looked up by the identity the copy had; an address folded into a listing at another address (a second
-    remote of one registry entry, listing_folds.registry_remote_plan) is also found when a source that never
-    listed the copy sends it. The address lookup is limited to those folds: a same-address copy is found by
-    the ordinary endpoint match, and its address may since have gone to another listing.
+    remote of one registry entry, listing_folds.registry_remote_plan, or the address the listing left,
+    listing_folds.left_address_plan) is also found when a source that never listed the copy sends it. The
+    address lookup is limited to those folds: a same-address copy is found by the ordinary endpoint match, and
+    its address may since have gone to another listing.
     """
     lookups = []
     if row.get("source") and row.get("source_id"):
@@ -1773,8 +1774,10 @@ def listing_fold_survivor(conn, kind: str, row: dict):
                                     (survivor_id,)).fetchone()
             if survivor is None:
                 continue
-            if other_address_only and same_listing_address(survivor["endpoint_url"] or "", endpoint):
-                continue
+            if other_address_only and (
+                    same_listing_address(survivor["endpoint_url"] or "", endpoint)
+                    or (survivor["source"], str(survivor["source_id"])) == (row.get("source"), str(row.get("source_id")))):
+                continue  # in the second case the listing's own source moves it to that address
             return survivor
     return None
 
@@ -2212,7 +2215,7 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
         row["quality"] = _keep_external_quality(row.get("quality"), existing["quality"])
         _keep_live_quote(row, existing)
         _restore_owner_edits(row, existing)
-        _keep_owned_slug(cur, "services", row, existing)
+        row["slug"] = existing["slug"]  # the page keeps its address when a source renames or moves the listing
         if not approved and intake_gate_on(conn):
             _intake_address_change(conn, "x402", existing, row, now, _src)
         set_clause = ",".join(f"{c}=?" for c in cols if c != "created_at")
@@ -4320,11 +4323,7 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
         )
         _record_source(conn, "a2a", existing["id"], _src)
         return False, int(existing["id"])
-    # A stable (source, source_id) identity should keep its public slug. Some
-    # crawlers derive slug from mutable Agent Card names; changing it can collide
-    # with another indexed agent and break the whole crawl batch.
-    if existing_by_source_id:
-        row["slug"] = existing["slug"]
+    row["slug"] = existing["slug"]  # the page keeps its address when a source renames or moves the listing
     # A metadata-only refresh has nothing to say about the last probe, and
     # "nothing to say" is not "wipe it". latency_ms feeds the perf component of
     # the score, so losing it silently cost verified-looking agents 20 points.
@@ -4340,7 +4339,6 @@ def upsert_a2a_agent(conn: sqlite3.Connection, row: dict) -> tuple:
     if not approved and intake_gate_on(conn):
         _intake_address_change(conn, "a2a", existing, row, now, _src)
     _restore_owner_edits(row, existing)
-    _keep_owned_slug(cur, "a2a_agents", row, existing)
     if (len(source_identity_rows) == 1 and existing["source"] == row.get("source")
             and existing["source_id"] == row.get("source_id")):
         from .source_lifecycle import record_primary_observation
@@ -4807,7 +4805,7 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
         row["quality"] = _keep_external_quality(row.get("quality"), existing["quality"])
     _restore_owner_edits(row, existing)
     row["kind"] = "callable" if (row.get("endpoint_url") or "").strip() else "catalog"
-    _keep_owned_slug(cur, "mcp_servers", row, existing)
+    row["slug"] = existing["slug"]  # the page keeps its address when a source renames or moves the listing
     # package_download_count is only provided by pulsemcp; don't let a re-crawl
     # from another source (which never carries it) wipe a stored value.
     if row.get("package_download_count") is None:
@@ -4829,8 +4827,6 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
         _intake_address_change(conn, "mcp", existing, row, now, _src)
         row["kind"] = "callable" if (row.get("endpoint_url") or "").strip() else "catalog"
     cols = [c for c in _MCP_COLS if c != "created_at"]
-    if row.get("slug") is None:
-        cols = [c for c in cols if c != "slug"]
     set_clause = ",".join(f"{c}=?" for c in cols)
     params = [row.get(c) for c in cols]
     params.append(existing["id"])
@@ -6475,23 +6471,6 @@ def mark_official(conn: sqlite3.Connection, table: str, listing_id: int, fields)
 
 
 _SLUG_TABLES = frozenset({"services", "mcp_servers", "a2a_agents"})
-
-
-def _keep_owned_slug(cur, table: str, row: dict, existing) -> None:
-    """Never rename a row onto a slug another row already owns.
-
-    Duplicate endpoints across sources mean the incoming slug can belong to a
-    different row; taking it breaks the UNIQUE constraint and the caller drops
-    the whole item, while keeping our own slug costs only the rename.
-    """
-    assert table in _SLUG_TABLES, table
-    slug = row.get("slug")
-    if not slug or slug == existing["slug"]:
-        return
-    taken = cur.execute(f"SELECT 1 FROM {table} WHERE slug=? AND id<>?",
-                        (slug, existing["id"])).fetchone()
-    if taken:
-        row["slug"] = existing["slug"]
 
 
 def apply_listing_edits(conn: sqlite3.Connection, kind: str, listing_id: int,

@@ -223,6 +223,64 @@ class ListingFoldTests(TemporaryDatabaseTestCase):
         self.assertEqual([r["id"] for r in self.query("SELECT id FROM mcp_servers ORDER BY id")],
                          sorted([keep, country, sandbox, brand, named] + twins))
 
+    def test_a_listing_at_an_address_another_left_is_folded_when_it_is_the_same_server(self):
+        # 2026-12-29: WTN's registry entry moved from workers.dev to its own domain, and within the hour a source
+        # still naming the old address was given a second listing. So were 98 of the 367 addresses left since 12-01.
+        import json
+        tools = json.dumps([{"name": "quote", "description": "Compare bundles"}])
+        full = json.dumps([{"name": "quote", "description": "Compare bundles"}, {"name": "order"}])
+
+        def pair(name, old, new, *, there=None, **columns):
+            """The registry's listing, approved at `old` and standing at `new`, and another source's listing at `old`."""
+            keep = self.legacy("mcp", _row("mcp", name, endpoint=new, source="mcp-registry"), **columns)
+            with db.writer() as conn:
+                conn.execute("INSERT INTO intake_candidates(kind,address,source,source_id,row_json,sources_json,state,"
+                             "listing_id,first_seen,last_seen) VALUES('mcp',?,'mcp-registry',?,'{}','[]','approved',?,1,1)",
+                             (old, "identity-" + name, keep))
+            copy = _row("mcp", name + "-copy", endpoint=old, source="census")
+            return keep, self.legacy("mcp", copy, **{**columns, **(there or {})})
+
+        domain = pair("domain", "https://wtn.acct.workers.dev/mcp", "https://wtn.example/mcp", tools_json=tools)
+        gated = pair("gated", "https://old-gated.example/mcp", "https://gated.example/api/mcp")   # neither shows its tools
+        pair("lite", "https://lite.example/mcp", "https://lite.example/mcp/lite", tools_json=tools, there={"tools_json": full})
+        pair("plugin", "https://plugin.example/mcp", "https://plugin.example/mcp/plugin")
+        pair("paid", "https://paid.example/mcp", "https://pay.example/mcp", tools_json=tools, there={"x402_supported": 1})
+        pair("claimed", "https://claimed.example/mcp", "https://claim.example/mcp", tools_json=tools,
+             there={"owner_verified": 1})
+        pair("broken", "https://broken.example/mcp", "https://broke.example/mcp", tools_json=tools, health="down",
+             there={"health": "ok"})
+        pair("declared", "https://declared.example/mcp", "https://declare.example/mcp", tools_json=tools)
+        with db.writer() as conn:
+            db.set_mcp_registry_remotes(conn, "identity-declared", ["https://declare.example/mcp", "https://declared.example/mcp"])
+        with closing(db.connect(read_only=True)) as conn:
+            plan = listing_folds.left_address_plan(conn)
+        self.assertEqual(plan, [domain, gated])
+        with db.writer(immediate=True) as conn:
+            self.assertEqual(listing_folds.fold_left_addresses(conn, plan)["folded"], 2)
+        # The old address vouches for the listing from now on, whoever names it.
+        keep, listed = domain[0], len(self.query("SELECT id FROM mcp_servers"))
+        for source in ("census", "registry-c"):
+            again = _row("mcp", "domain-copy", endpoint="https://wtn.acct.workers.dev/mcp/", source=source)
+            self.assertEqual(self.upsert("mcp", again), (False, keep))
+        self.assertEqual(self.row("mcp", keep)[0]["endpoint_url"], "https://wtn.example/mcp")
+        self.assertEqual(self.source_names("mcp", keep), {"mcp-registry", "census", "registry-c"})
+        # Its own source may take it back there.
+        back = _row("mcp", "domain", endpoint="https://wtn.acct.workers.dev/mcp", source="mcp-registry")
+        self.assertEqual(self.upsert("mcp", back), (False, keep))
+        self.assertEqual(self.row("mcp", keep)[0]["endpoint_url"], "https://wtn.acct.workers.dev/mcp")
+        self.assertEqual(len(self.query("SELECT id FROM mcp_servers")), listed)
+
+    def test_a_page_keeps_its_address_when_the_source_renames_and_moves_the_listing(self):
+        for kind, table in db.INTAKE_TABLES.items():
+            with self.subTest(kind=kind):
+                row = _row(kind, kind + "-at-old-host", endpoint=f"https://old-{kind}.example/rpc")
+                lid = self.seed(kind, row)
+                self.upsert(kind, {**row, "slug": kind + "-at-new-host", "name": "New name",
+                                   db.INTAKE_ADDRESS[kind]: f"https://new-{kind}.example/rpc"})
+                now = self.query(f"SELECT slug, name, {db.INTAKE_ADDRESS[kind]} AS at FROM {table} WHERE id=?", (lid,))[0]
+                self.assertEqual(dict(now), {"slug": kind + "-at-old-host", "name": "New name",
+                                             "at": f"https://new-{kind}.example/rpc"})
+
     def test_claimed_listings_are_never_folded_and_only_gain_a_source(self):
         copy = self.legacy("a2a", _row("a2a", "claimed-copy", endpoint="https://claimed.example/a2a/",
                                        source="registry-b"))

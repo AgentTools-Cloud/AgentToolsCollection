@@ -2050,21 +2050,26 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
     _maintain_down_since("mcp_servers")
     log.info("mcp health: ok=%d degraded=%d down=%d conformant=%d safety_flagged=%d",
              n_ok, n_deg, n_down, n_conf, n_flagged)
-    # After the pass every reachable listing has fresh tools: copies that are another address of one
-    # official MCP Registry entry and expose the same tools become one listing.
-    try:
-        with db.connect(read_only=True) as c:
-            plan, _left = listing_folds.registry_remote_plan(c)
-        folded = 0
-        for chunk in db.write_batches(plan, listing_folds.BATCH):
-            def fold(chunk=chunk):
-                with db.writer() as c:
-                    db.set_change_source(c, listing_folds.ACTOR)
-                    return listing_folds.fold_registry_remotes(c, chunk)["folded"]
-            folded += db.with_retry(fold)
-        log.info("mcp registry remotes: planned=%d folded=%d", len(plan), folded)
-    except Exception:  # noqa: BLE001 -- housekeeping must not fail the health job
-        log.exception("mcp registry remotes: fold failed")
+    # After the pass every reachable listing has fresh tools: copies that are another address of one official
+    # MCP Registry entry, or that stand at an address a listing left, and expose the same tools become one
+    # listing.
+    for what, plan_of, fold_of in (
+            ("registry remotes", lambda c: listing_folds.registry_remote_plan(c)[0],
+             listing_folds.fold_registry_remotes),
+            ("left addresses", listing_folds.left_address_plan, listing_folds.fold_left_addresses)):
+        try:
+            with db.connect(read_only=True) as c:
+                plan = plan_of(c)
+            folded = 0
+            for chunk in db.write_batches(plan, listing_folds.BATCH):
+                def fold(chunk=chunk, fold_of=fold_of):
+                    with db.writer() as c:
+                        db.set_change_source(c, listing_folds.ACTOR)
+                        return fold_of(c, chunk)["folded"]
+                folded += db.with_retry(fold)
+            log.info("mcp %s: planned=%d folded=%d", what, len(plan), folded)
+        except Exception:  # noqa: BLE001 -- housekeeping must not fail the health job
+            log.exception("mcp %s: fold failed", what)
     return 0
 
 

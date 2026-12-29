@@ -27,6 +27,11 @@ counts as that site when it is the entry's only site of its own. Remotes with ot
 own), with another resource in the path (one entry serves each dataset at its own path under the same two
 tools), on another site (one entry lists a shop per country, each with the same tools), or with no readable
 tools stay listed. The daily MCP health job runs this after its pass.
+
+--left-addresses (MCP) folds a listing at an address another listing left. A source moves its listing (a
+registry entry goes from workers.dev to its own domain); the next source that still names the old address
+found nobody there and was given a listing of its own (98 of the 367 addresses left from 12-01 to
+2026-12-29). See left_address_plan for when that is one server. The health job runs this too.
 """
 from __future__ import annotations
 
@@ -297,6 +302,63 @@ def fold_registry_remotes(conn, plan) -> dict:
     return {"planned": len(plan), "folded": len(folded), "sample": folded[:5]}
 
 
+LEFT_COLUMNS = "id, slug, endpoint_url, health, owner_verified, owner_edited, tools_json, x402_supported"
+
+
+def _moved_from(keep, there) -> bool:
+    """Whether the listing `there`, at an address `keep` left, is the server `keep` shows now.
+
+    It is when both serve the same tool definitions, or, when neither shows its tools (both want credentials),
+    when the two paths name the same resource. Other tools at the old address are another server: an entry
+    that named /mcp and names /mcp/lite now left the full set where it was. A listing that answers is not
+    given up for one that does not.
+    """
+    tools = _tool_definitions(keep["tools_json"])
+    return (tools == _tool_definitions(there["tools_json"])
+            and (bool(tools) or _resource(keep["endpoint_url"]) == _resource(there["endpoint_url"]))
+            and bool(keep["x402_supported"]) == bool(there["x402_supported"])
+            and (keep["health"] == "ok" or there["health"] != "ok")
+            and not _claimed(there) and not db.same_listing_address(keep["endpoint_url"], there["endpoint_url"]))
+
+
+def left_address_plan(conn) -> list:
+    """Read-only: [(survivor_id, absorbed_id)] for MCP listings at an address another listing left.
+
+    An approved address whose listing now stands elsewhere, by the word of the listing's own source, is an
+    address it left. One the registry entry still declares is not: registry_remote_plan judges those.
+    """
+    plan, gone = [], set()
+    for address, keep_id, source, source_id in conn.execute(
+            "SELECT c.address, k.id, k.source, k.source_id FROM intake_candidates c JOIN mcp_servers k "
+            "ON k.id=c.listing_id WHERE c.kind='mcp' AND c.state='approved' AND c.source=k.source "
+            "AND c.source_id=k.source_id AND COALESCE(k.endpoint_url,'') NOT IN ('', c.address) ORDER BY k.id").fetchall():
+        forms = db._slash_variants(db._exact_endpoint(address))
+        marks = ",".join("?" * len(forms))
+        if source == "mcp-registry" and conn.execute(
+                "SELECT 1 FROM mcp_registry_remotes WHERE source_id=? AND endpoint IN (%s)" % marks,
+                [source_id, *forms]).fetchone():
+            continue
+        keep = conn.execute("SELECT %s FROM mcp_servers WHERE id=?" % LEFT_COLUMNS, (keep_id,)).fetchone()
+        for there in conn.execute("SELECT %s FROM mcp_servers WHERE endpoint_url IN (%s) AND id<>?"
+                                  % (LEFT_COLUMNS, marks), [*forms, keep_id]).fetchall():
+            if not {keep_id, there["id"]} & gone and _moved_from(keep, there):
+                plan.append((int(keep_id), int(there["id"])))
+                gone.add(there["id"])
+    return plan
+
+
+def fold_left_addresses(conn, plan) -> dict:
+    """Fold a plan of left_address_plan; each pair is re-read and skipped if it no longer qualifies."""
+    folded = []
+    for survivor_id, absorbed_id in plan:
+        rows = {r["id"]: r for r in conn.execute(
+            "SELECT %s FROM mcp_servers WHERE id IN (?,?)" % LEFT_COLUMNS, (survivor_id, absorbed_id))}
+        keep, there = rows.get(survivor_id), rows.get(absorbed_id)
+        if keep is not None and there is not None and _moved_from(keep, there):
+            folded.append(fold_into(conn, "mcp", survivor_id, absorbed_id))
+    return {"planned": len(plan), "folded": len(folded), "sample": folded[:5]}
+
+
 def _snapshot(retirement) -> dict:
     snap = retirement["snapshot"]
     return json.loads(snap) if isinstance(snap, str) else (snap or {})
@@ -374,18 +436,21 @@ def main(argv=None) -> int:
     ap.add_argument("--retired", action="store_true", help="fold copies already retired as duplicates")
     ap.add_argument("--registry-remotes", action="store_true",
                     help="fold MCP copies at other remotes of one official MCP Registry entry (same tools)")
+    ap.add_argument("--left-addresses", action="store_true",
+                    help="fold MCP listings at an address another listing left (same tools)")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
-    if a.registry_remotes:
+    if a.registry_remotes or a.left_addresses:
         if a.kind != "mcp":
-            ap.error("--registry-remotes is for --kind mcp")
+            ap.error("--registry-remotes and --left-addresses are for --kind mcp")
+        fold = fold_registry_remotes if a.registry_remotes else fold_left_addresses
         with closing(db.connect(read_only=True)) as ro:
-            plan, left = registry_remote_plan(ro)
+            plan, left = registry_remote_plan(ro) if a.registry_remotes else (left_address_plan(ro), [])
         out = {"planned": len(plan), "folded": 0, "left_alone": left, "sample": []}
         for start in range(0, len(plan), BATCH):
             with db.writer(immediate=True) as conn:
                 db.set_change_source(conn, ACTOR)
-                part = fold_registry_remotes(conn, plan[start:start + BATCH])
+                part = fold(conn, plan[start:start + BATCH])
                 db._reset_change_source(conn)
                 if not a.apply:
                     conn.rollback()
