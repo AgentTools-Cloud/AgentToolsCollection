@@ -1,5 +1,6 @@
 import time
 import unittest
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -55,6 +56,103 @@ class DownAfterDaysTests(TemporaryDatabaseTestCase):
         s = self._state()
         self.assertEqual(s["late"], ("down", old))
         self.assertEqual(s["fresh"], ("degraded", now - 3 * DAY))
+
+
+class AskedAgainTests(TemporaryDatabaseTestCase):
+    """One request without an answer used to be the verdict of the day: a listing that answered in the last
+    week is asked up to twice more after the pass (2026-12-29)."""
+
+    def setUp(self):
+        super().setUp()
+        self.asked = []
+        self.answers = {}
+        self.enterContext(patch.object(jobs, "_wait_for_host"))
+
+    def answer(self, url):
+        self.asked.append(url)
+        left = self.answers[url]
+        code = left.pop(0) if len(left) > 1 else left[0]
+        return {"status": "ok" if code == 200 else "down", "latency_ms": 5, "http_status": code}
+
+    def add_mcp(self, slug, *codes, down_since=None):
+        url = "https://%s.example/mcp" % slug
+        with db.writer() as conn:
+            db.upsert_mcp_server(conn, _row("mcp", slug, endpoint=url))
+            conn.execute("UPDATE mcp_servers SET down_since=? WHERE slug=?", (down_since, slug))
+        self.answers[url] = list(codes)
+        return url
+
+    def run_mcp(self):
+        with patch.object(jobs.crawlers, "probe_mcp_health",
+                          side_effect=lambda url, discover_modern=False: self.answer(url)):
+            self.assertEqual(jobs.cmd_health_mcp(), 0)
+        history = {}
+        for r in self.query("SELECT m.slug, h.status FROM mcp_health_history h "
+                            "JOIN mcp_servers m ON m.id=h.server_id ORDER BY h.id"):
+            history.setdefault(r["slug"], []).append(r["status"])
+        return {r["slug"]: (r["health"], history.get(r["slug"]))
+                for r in self.query("SELECT slug, health FROM mcp_servers")}
+
+    def test_an_mcp_server_that_answers_a_repeat_is_healthy_and_recorded_once(self):
+        now = int(time.time())
+        asleep = self.add_mcp("asleep", None, 503, 200)
+        lost = self.add_mcp("lost", None, 200, down_since=now - 2 * DAY)
+        gone = self.add_mcp("gone", None)
+        long_gone = self.add_mcp("longgone", None, 200, down_since=now - (jobs.ASK_AGAIN_DAYS + 1) * DAY)
+        suspended = self.add_mcp("suspended", 402, 200)
+        up = self.add_mcp("up", 200)
+        self.assertEqual(self.run_mcp(), {
+            "asleep": ("ok", ["ok"]), "lost": ("ok", ["ok"]), "gone": ("degraded", ["down"]),
+            "longgone": ("degraded", ["down"]), "suspended": ("degraded", ["down"]), "up": ("ok", ["ok"])})
+        self.assertEqual({u: self.asked.count(u) for u in self.answers},
+                         {asleep: 3, lost: 2, gone: 3, long_gone: 1, suspended: 1, up: 1})
+        self.assertEqual(set(self.asked[6:]), {asleep, lost, gone})  # only after every listing had its turn
+
+    def test_the_second_repeat_waits_for_the_first_to_have_started_the_service(self):
+        self.add_mcp("asleep", None, None, 200)
+        with patch.dict("os.environ", {"AGENT_TOOLS_ASK_AGAIN_GAP": "60"}), \
+                patch.object(jobs.time, "sleep") as sleep:
+            self.assertEqual(self.run_mcp()["asleep"], ("ok", ["ok"]))
+        self.assertEqual([round(c.args[0]) for c in sleep.call_args_list], [60])
+
+    def test_a_platform_that_is_down_is_not_asked_again_for_every_listing(self):
+        urls = [self.add_mcp("same/%d" % n, 503) for n in range(3)]
+        with patch.object(jobs, "ASK_AGAIN_PER_HOST", 1), \
+                patch.object(jobs, "_probe_host", return_value="same.example"):
+            self.assertEqual({v[1][0] for v in self.run_mcp().values()}, {"down"})
+        self.assertEqual(sorted(self.asked.count(u) for u in urls), [1, 1, 3])
+
+    def test_a_listing_that_moved_before_the_repeat_keeps_the_verdict_of_its_new_address(self):
+        old = self.add_mcp("moved", None)
+        self.add_mcp("up", 200)
+        answer = self.answer
+
+        def moves_meanwhile(url):
+            if url == old and self.asked.count(old) == 1:
+                with db.writer() as conn:
+                    conn.execute("UPDATE mcp_servers SET endpoint_url='https://new.example/mcp', health='ok' "
+                                 "WHERE slug='moved'")
+            return answer(url)
+
+        self.answer = moves_meanwhile
+        self.assertEqual(self.run_mcp()["moved"], ("ok", None))
+
+    def test_an_x402_listing_is_asked_again_too(self):
+        with db.writer() as conn:
+            for slug, codes in (("asleep", (503, 200)), ("gone", (None,)), ("missing", (404, 200))):
+                url = "https://%s.example/pay" % slug
+                db.upsert_service(conn, {"slug": slug, "name": slug, "url": url, "source": "test",
+                                         "source_id": slug, "health": "unknown"})
+                self.answers[url] = list(codes)
+        with patch.object(jobs.crawlers, "probe_health",
+                          side_effect=lambda url, *_a, **_k: dict(self.answer(url), x402=False)), \
+                patch.object(jobs, "cmd_address_check"), patch.object(jobs, "cmd_ownership_recheck"), \
+                patch.object(jobs, "cmd_rescore"):
+            self.assertEqual(jobs.cmd_health(only_unknown=True), 0)
+        self.assertEqual({r["slug"]: (r["status"], r["http_status"]) for r in self.query(
+            "SELECT s.slug, h.status, h.http_status FROM health_history h JOIN services s ON s.id=h.service_id")},
+            {"asleep": ("ok", 200), "gone": ("down", None), "missing": ("down", 404)})
+        self.assertEqual(len(self.query("SELECT 1 FROM health_history")), 3)
 
 
 class ShutDownHostTests(TemporaryDatabaseTestCase):

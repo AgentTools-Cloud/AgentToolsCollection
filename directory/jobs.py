@@ -235,6 +235,83 @@ def _maintain_down_since(table: str) -> None:
     db.with_retry(op)
 
 
+# A listing that gave a pass no answer, or a 5xx, and has not been failing for ASK_AGAIN_DAYS is asked up to
+# twice more when the pass is over. One request used to be the verdict of the day: of 1,522 such listings on
+# 2026-12-29, 238 answered when asked again that afternoon and 27 more at the next repeat (8 at a third). The
+# first repeat starts a service that was put to sleep, the second, at least a minute later, finds it running.
+ASK_AGAIN_DAYS = 7
+ASK_AGAIN_PER_HOST = 200  # listings of one host; of a platform that is down the others keep the first outcome
+_ASK_AGAIN_GAP_DEFAULT = "60"  # seconds; read on use like _HOST_GAP_DEFAULT
+
+
+def _failing_lately(down_since, now: int) -> bool:
+    return down_since is None or down_since > now - ASK_AGAIN_DAYS * 86400
+
+
+def _wait_ask_again_gap(began: float) -> None:
+    """Sleeps until the second repeat may begin; `began`: time.monotonic() at the start of the first."""
+    try:
+        gap = float(os.environ.get("AGENT_TOOLS_ASK_AGAIN_GAP", _ASK_AGAIN_GAP_DEFAULT))
+    except ValueError:
+        gap = float(_ASK_AGAIN_GAP_DEFAULT)
+    time.sleep(max(0.0, began + gap - time.monotonic()))
+
+
+def _probe_rounds(rows, probe, verdict, address: str, what: str, batch_size: int = 100, workers: int = 16):
+    """Probes the listings of a pass and yields them in lists of (row, outcome), each listing once: those asked
+    again (see above) come last, with the outcome of their last probe.
+
+    `verdict(outcome)`: the (status, HTTP status) in what `probe(row)` returned. `address`: the column asked."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(batch):
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(zip(batch, ex.map(probe, batch)))
+
+    def silent(outcome) -> bool:
+        status, code = verdict(outcome)
+        return status == "down" and (code is None or code >= 500)
+
+    now = int(time.time())
+    waiting: list = []
+    held: dict = {}
+    for start in range(0, len(rows), batch_size):
+        judged = []
+        for row, outcome in ask(rows[start:start + batch_size]):
+            host = _probe_host(row[address])
+            if (silent(outcome) and _failing_lately(row["down_since"], now)
+                    and held.get(host, 0) < ASK_AGAIN_PER_HOST):
+                held[host] = held.get(host, 0) + 1
+                waiting.append(row)
+            else:
+                judged.append((row, outcome))
+        if judged:
+            yield judged
+    asked, began = len(waiting), None
+    for last in (False, True):
+        if not waiting:
+            break
+        if began is not None:
+            _wait_ask_again_gap(began)
+        began = time.monotonic()
+        still: list = []
+        n_silent = 0
+        for start in range(0, len(waiting), batch_size):
+            judged = []
+            for row, outcome in ask(waiting[start:start + batch_size]):
+                n_silent += silent(outcome)
+                if silent(outcome) and not last:
+                    still.append(row)
+                else:
+                    judged.append((row, outcome))
+            if judged:
+                yield judged
+        waiting = still
+    if asked:
+        log.info("%s health: %d listing(s) gave no answer in the pass and were asked again, %d still silent",
+                 what, asked, n_silent)
+
+
 def cmd_health_quarantined() -> int:
     """Daily low-frequency probe of quarantined (down > QUARANTINE_DAYS) entries.
 
@@ -866,19 +943,19 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
     if ids is not None:
         sql = (
             "SELECT id, url, well_known_url, mcp_url, x402_ok, "
-            "resource_samples,call_info,owner_verified,owner_declaration,declared FROM services "
+            "resource_samples,call_info,owner_verified,owner_declaration,declared,down_since FROM services "
             "WHERE id IN (%s)" % ",".join(str(i) for i in sorted({int(i) for i in ids}))
         )
     elif quarantined_only:
         sql = (
             "SELECT id, url, well_known_url, mcp_url, x402_ok, "
-            "resource_samples,call_info,owner_verified,owner_declaration,declared FROM services "
+            "resource_samples,call_info,owner_verified,owner_declaration,declared,down_since FROM services "
             f"WHERE down_since IS NOT NULL AND down_since <= {_qc}"
         )
     else:
         sql = (
             "SELECT id, url, well_known_url, mcp_url, x402_ok, "
-            "resource_samples,call_info,owner_verified,owner_declaration,declared FROM services "
+            "resource_samples,call_info,owner_verified,owner_declaration,declared,down_since FROM services "
             f"WHERE (down_since IS NULL OR down_since > {_qc})"
         )
         if only_unknown:
@@ -892,7 +969,6 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
             log.info("no new (unknown-health) services to probe")
         return 0
 
-    from concurrent.futures import ThreadPoolExecutor
     declared_seen: dict[int, dict] = {}
 
     def _ask_listing_address(r, row):
@@ -974,23 +1050,21 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
 
     # Concurrent probes (network-I/O bound). 16 workers keeps this shared VPS
     # responsive; sqlite writes stay single-thread below.
-    batch_size = 100
-    workers = 16
-    for start in range(0, len(rows), batch_size):
-        batch_rows = rows[start:start + batch_size]
+    checked = 0
+    for batch in _probe_rounds(rows, _probe, lambda out: (out[0], out[1][3]), "url", "x402"):
+        batch_rows = [r for r, _out in batch]
         updates = []
         history = []
         now = int(time.time())
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for h, upd, hist in ex.map(_probe, batch_rows):
-                updates.append(upd)
-                history.append(hist)
-                if h == "ok":
-                    n_ok += 1
-                elif h == "down":
-                    n_down += 1
-                else:
-                    n_degraded += 1
+        for _r, (h, upd, hist) in batch:
+            updates.append(upd)
+            history.append(hist)
+            if h == "ok":
+                n_ok += 1
+            elif h == "down":
+                n_down += 1
+            else:
+                n_degraded += 1
 
         def op(updates=updates, history=history):
             with db.writer() as c:
@@ -1022,8 +1096,9 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
                         db.merge_service_declarations(
                             c, listing_id, declared_seen[listing_id], "challenge")
         db.with_retry(op)
+        checked += len(batch)
         log.info("health progress: checked=%d/%d ok=%d degraded=%d down=%d",
-                 min(start + batch_size, len(rows)), len(rows), n_ok, n_degraded, n_down)
+                 checked, len(rows), n_ok, n_degraded, n_down)
 
     # What the probes above leave open about the listing address itself (an MCP handshake at another
     # address, an answer to HEAD): ask it the way the call example does.
@@ -1357,7 +1432,6 @@ def cmd_readiness(kinds=("mcp", "x402")) -> int:
     return 0
 
 
-A2A_ENDPOINT_RETRY_PAUSE = 2.0  # seconds before each repeat of an A2A probe whose endpoint gave no answer
 A2A_ROUND = 32  # listings whose cards are asked for together before each that answered is asked alone
 
 
@@ -1365,8 +1439,9 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
     """Liveness-probe indexed A2A agents: the card, then the JSON-RPC address it names.
 
     A card that cannot be read is a failed probe, and so is a readable card whose JSON-RPC address gives no
-    answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed. A listing whose
-    endpoint gave no answer is probed once more after the pass, one listing at a time, before it is judged.
+    answer (a2a_readiness.probe_jsonrpc "no_answer"). Other transports are not probed. A listing that
+    failed and has not been failing for ASK_AGAIN_DAYS is probed up to twice more after the pass before it is
+    judged.
 
     Latency is measured one listing at a time. The worker pool only finds out, a round of listings at a time,
     which of them answer at all, so that the dead ones and their timeouts are done with together; every
@@ -1466,7 +1541,6 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
         """`res`: an answer for the card already in hand, judged instead of asking for the card again."""
         card_refresh.pop(r["id"], None)  # a repeat after the pass starts from nothing
         address_moves.pop(r["id"], None)
-        silent = False
         res = res or a2a_mod.probe_a2a_health(r["card_url"], r["endpoint_url"])
         card_answers[r["id"]] = _answered(res)
         h = res["status"]
@@ -1509,13 +1583,13 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
             if h == "ok" and rpc.get("no_answer"):
                 # 2026-12-15: a readable card used to be "ok" by itself. 18 listings showed healthy while
                 # nothing answered at the address their card names (host gone, timeouts, 502/503).
-                h, silent = "down", True
+                h = "down"
         stored = r["endpoint_url"] or ""
         if h != "down" and r["id"] not in address_moves and host_shut_down(stored):
             # Its operator shut the host down: a card still served elsewhere does not keep the stored address
             # alive. Down unless that address itself still answers as A2A.
             if _ask_endpoint(stored, flavour).get("state") not in ("live", "auth_gated"):
-                h, silent = "down", True
+                h = "down"
         last_ok = now if h == "ok" else None
         access = _access_check(r, parsed, rpc, res.get("card_url"))
         ok_prev, n_prev = history.get(r["id"], (0, 0))
@@ -1534,7 +1608,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                 res.get("http_status"))
         return h, res.get("conformance"), (h, now, res["latency_ms"],
                                            res.get("conformance"), last_ok,
-                                           card, res.get("endpoint"), r["id"]), readiness, hist, access, silent
+                                           card, res.get("endpoint"), r["id"]), readiness, hist, access
 
     def _access_check(r, parsed, rpc, card_url):
         """Unsigned-message check (a2a_access.py) -> row update tuple or None."""
@@ -1580,53 +1654,63 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
     # Those that failed their last probe go first and together: their timeouts overlap in a few rounds
     # instead of holding up one round each (about 200 of 4,300 listings; 7 to 38 a day fail for the first time).
     order = sorted(rows, key=lambda r: (r["down_since"] is None and r["health"] in ("ok", "degraded"), r["id"]))
-    asked_alone = 0
-    rounds_started = time.monotonic()
-    for start in range(0, len(order), A2A_ROUND):
-        chunk = order[start:start + A2A_ROUND]
-        answered = []
-        with ThreadPoolExecutor(max_workers=min(32, max(4, len(chunk)))) as ex:
-            futs = {ex.submit(_first, r): r for r in chunk}
-            for fut in as_completed(futs):
-                r = futs[fut]
+
+    def _ask_all(listings):
+        asked_alone = 0
+        started = time.monotonic()
+        for start in range(0, len(listings), A2A_ROUND):
+            chunk = listings[start:start + A2A_ROUND]
+            answered = []
+            with ThreadPoolExecutor(max_workers=min(32, max(4, len(chunk)))) as ex:
+                futs = {ex.submit(_first, r): r for r in chunk}
+                for fut in as_completed(futs):
+                    r = futs[fut]
+                    try:
+                        res, judged = fut.result()
+                    except Exception:
+                        log.exception("a2a health probe failed")
+                        continue
+                    if judged is None:
+                        answered.append((r, res))
+                    else:
+                        results[r["id"]] = judged
+            for r, res in sorted(answered, key=lambda pair: pair[0]["id"]):
+                asked_alone += 1
                 try:
-                    res, judged = fut.result()
+                    judged = _probe(r)
+                    if not card_answers.get(r["id"]):
+                        # It answered in the pool a moment ago and not now. One answer out of two is an answer:
+                        # judged on the card read then, with the latency of the last probe that was made alone.
+                        judged = _probe(r, dict(res, latency_ms=r["latency_ms"]))
+                    results[r["id"]] = judged
                 except Exception:
                     log.exception("a2a health probe failed")
-                    continue
-                if judged is None:
-                    answered.append((r, res))
-                else:
-                    results[r["id"]] = judged
-        for r, res in sorted(answered, key=lambda pair: pair[0]["id"]):
-            asked_alone += 1
-            try:
-                judged = _probe(r)
-                if not card_answers.get(r["id"]):
-                    # It answered in the pool a moment ago and not now. One answer out of two is an answer:
-                    # judged on the card read then, with the latency of the last probe that was made alone.
-                    judged = _probe(r, dict(res, latency_ms=r["latency_ms"]))
-                results[r["id"]] = judged
-            except Exception:
-                log.exception("a2a health probe failed")
-        done = start + len(chunk)
-        if done == len(order) or (done // A2A_ROUND) % 16 == 0:
-            log.info("a2a health progress: checked=%d/%d asked alone=%d (%.0f s)",
-                     done, len(order), asked_alone, time.monotonic() - rounds_started)
-    # 2026-12-16: a listing whose endpoint gave no answer is probed once more here, after the pass and one
-    # at a time. The repeat used to come two seconds later, inside the pass: 12 of one platform's 100
-    # listings answered 5xx to both asks, and each of them answered when asked alone a few minutes later.
-    silent_rows = [r for r in rows if r["id"] in results and results[r["id"]][-1]]
-    for r in silent_rows:
-        time.sleep(A2A_ENDPOINT_RETRY_PAUSE)
-        try:
-            results[r["id"]] = _probe(r)
-        except Exception:
-            log.exception("a2a health probe failed")
-    if silent_rows:
-        log.info("a2a health: %d endpoint(s) gave no answer in the pass; asked again one at a time, %d still silent",
-                 len(silent_rows), sum(bool(results[r["id"]][-1]) for r in silent_rows))
-    for h, conf, upd, readiness, hist, access, _silent in results.values():
+            done = start + len(chunk)
+            if done == len(listings) or (done // A2A_ROUND) % 16 == 0:
+                log.info("a2a health progress: checked=%d/%d asked alone=%d (%.0f s)",
+                         done, len(listings), asked_alone, time.monotonic() - started)
+
+    def _to_ask_again() -> list:
+        return [r for r in rows if r["id"] in results and results[r["id"]][0] == "down"
+                and _failing_lately(r["down_since"], now)]
+
+    _ask_all(order)
+    # 2026-12-16: a listing whose endpoint gave no answer is probed again here, after the pass. The repeat
+    # used to come two seconds later, inside the pass: 12 of one platform's 100 listings answered 5xx to
+    # both asks, and each of them answered when asked alone a few minutes later. 2026-12-29: so is one whose
+    # card gave none, and what still fails is asked once more (see ASK_AGAIN_DAYS).
+    began = None
+    for _ in range(2):
+        silent_rows = _to_ask_again()
+        if not silent_rows:
+            break
+        if began is not None:
+            _wait_ask_again_gap(began)
+        began = time.monotonic()
+        _ask_all(silent_rows)
+        log.info("a2a health: %d listing(s) gave no answer in the pass and were asked again, %d still silent",
+                 len(silent_rows), len(_to_ask_again()))
+    for h, conf, upd, readiness, hist, access in results.values():
         if access is not None:
             access_rows.append(access)
         updates.append(upd)
@@ -1886,7 +1970,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
     """
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     sql = ("SELECT id, endpoint_url, name, description, tools_text, tool_count, auth_discovery_checked, "
-           "protocol_version FROM mcp_servers WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
+           "protocol_version, down_since FROM mcp_servers WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
     params: list = []
     if ids is not None:
         ids = [int(i) for i in ids]
@@ -1908,7 +1992,6 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
     n_ok = n_deg = n_down = n_conf = 0
     n_flagged = 0
     now = int(time.time())
-    from concurrent.futures import ThreadPoolExecutor
 
     def _probe(r):
         _wait_for_host(r["endpoint_url"])
@@ -1967,29 +2050,33 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
 
     # Concurrent probes (network-I/O bound). 16 workers keeps this VPS — which
     # is shared with other sites — responsive; sqlite writes stay single-thread.
-    batch_size = 100
-    workers = 16
-    for start in range(0, len(rows), batch_size):
-        batch = rows[start:start + batch_size]
+    checked = 0
+    for batch in _probe_rounds(rows, _probe, lambda out: (out[1], out[3][1]), "endpoint_url", "mcp"):
+        checked += len(batch)
+        # A listing asked again is judged hours after it was read: one that got another address meanwhile has
+        # been, or will be, probed there.
+        with db.connect(read_only=True) as c:
+            batch = [(r, out) for r, out in batch
+                     if (c.execute("SELECT endpoint_url FROM mcp_servers WHERE id=?", (r["id"],)).fetchone()
+                         or (None,))[0] == r["endpoint_url"]]
         updates = []
         hist = []
         official = []
         tool_sets = []
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for sid, h, conf, (lat, sc), scan, upd, (off, names, ttext, page1) in ex.map(_probe, batch):
-                updates.append(upd)
-                if off:
-                    official.append((sid, off))
-                if names is not None:
-                    tool_sets.append((sid, names, ttext, page1))
-                hist.append((sid, now, h, lat, sc))
-                n_ok += h == "ok"; n_deg += h == "degraded"; n_down += h == "down"
-                n_conf += conf == "pass"
-                if scan.verdict != "clean":
-                    n_flagged += 1
-                    log.warning("mcp safety: server id=%s verdict=%s score=%d rules=%s",
-                                sid, scan.verdict, scan.score,
-                                ",".join(f.rule for f in scan.reasons))
+        for _r, (sid, h, conf, (lat, sc), scan, upd, (off, names, ttext, page1)) in batch:
+            updates.append(upd)
+            if off:
+                official.append((sid, off))
+            if names is not None:
+                tool_sets.append((sid, names, ttext, page1))
+            hist.append((sid, now, h, lat, sc))
+            n_ok += h == "ok"; n_deg += h == "degraded"; n_down += h == "down"
+            n_conf += conf == "pass"
+            if scan.verdict != "clean":
+                n_flagged += 1
+                log.warning("mcp safety: server id=%s verdict=%s score=%d rules=%s",
+                            sid, scan.verdict, scan.score,
+                            ",".join(f.rule for f in scan.reasons))
 
         def op(updates=updates, hist=hist, official=official, tool_sets=tool_sets):
             with db.writer() as c:
@@ -2020,7 +2107,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
         # P95 + 0..100 quality score per server (over the just-written history)
         def op2(batch=batch):
             with db.writer() as c:
-                for r in batch:
+                for r, _out in batch:
                     p95 = db.mcp_p95_latency(c, r["id"])
                     srow = c.execute(
                         "SELECT health, conformance, tool_count, tools_json, "
@@ -2036,7 +2123,7 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
                         (p95, score, r["id"]))
         db.with_retry(op2)
         log.info("mcp health progress: checked=%d/%d ok=%d degraded=%d down=%d conformant=%d",
-                 min(start + batch_size, len(rows)), len(rows), n_ok, n_deg, n_down, n_conf)
+                 checked, len(rows), n_ok, n_deg, n_down, n_conf)
 
     if ids is not None:
         return 0  # history pruning and the 14-day down sweep are the daily run's

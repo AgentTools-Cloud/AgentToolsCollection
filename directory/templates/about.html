@@ -127,7 +127,8 @@
     answered; <span class="mono">degraded</span> — it answered only in part, or it has stopped
     answering for less than 14 days in a row; <span class="mono">down</span> — it has not answered
     for 14 days or more, or it stopped answering and its operator has shut the host down for good;
-    <span class="mono">unknown</span> — not probed yet. Scores follow the
+    <span class="mono">unknown</span> — not probed yet. An endpoint that stops answering is asked up
+    to twice more the same day before that counts. Scores follow the
     probe itself, so an endpoint that is not answering scores as down even while it is shown as
     degraded.</p>
 

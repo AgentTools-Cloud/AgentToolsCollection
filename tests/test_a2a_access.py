@@ -137,8 +137,7 @@ class HealthRoundTests(unittest.TestCase):
                 patch.object(jobs.a2a_readiness, "probe_jsonrpc", asked), \
                 patch.object(jobs.a2a_access, "probe",
                              MagicMock(return_value={"access": "unknown", "detail": ""})), \
-                patch.object(jobs.public_http, "client", MagicMock()), \
-                patch.object(jobs, "A2A_ENDPOINT_RETRY_PAUSE", 0):
+                patch.object(jobs.public_http, "client", MagicMock()):
             jobs.cmd_health_a2a()
         with closing(db.connect(read_only=True)) as c:
             last = c.execute("SELECT status, rpc_state FROM a2a_health_history WHERE agent_id=? "
@@ -151,8 +150,8 @@ class HealthRoundTests(unittest.TestCase):
         live = {"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}
         not_found = {"state": "unreachable", "latency_ms": 5, "http_status": 404, "detail": "HTTP 404"}
 
-        # Asked in the pass and again after it, still nothing: failed. Younger than 14 days: shown as degraded.
-        self.assertEqual(self.run_round(silent, silent), (2, ("down", "unreachable")))
+        # Asked in the pass and twice after it, still nothing: failed. Younger than 14 days: shown as degraded.
+        self.assertEqual(self.run_round(silent, silent, silent), (3, ("down", "unreachable")))
         row = self.row()
         self.assertEqual(row["health"], "degraded")
         self.assertIsNotNone(row["down_since"])
@@ -198,8 +197,7 @@ class HealthRoundTests(unittest.TestCase):
                 patch.object(jobs.a2a_readiness, "probe_jsonrpc", side_effect=reply), \
                 patch.object(jobs.a2a_access, "probe",
                              MagicMock(return_value={"access": "unknown", "detail": ""})), \
-                patch.object(jobs.public_http, "client", MagicMock()), \
-                patch.object(jobs, "A2A_ENDPOINT_RETRY_PAUSE", 0):
+                patch.object(jobs.public_http, "client", MagicMock()):
             jobs.cmd_health_a2a(ids=[self.id, other_id])
         self.assertEqual(events.count("asked"), 2)
         self.assertEqual(events[-1], "asked")  # the repeat came after the last probe of the pass
@@ -208,6 +206,40 @@ class HealthRoundTests(unittest.TestCase):
             rows = c.execute("SELECT status, rpc_state FROM a2a_health_history WHERE agent_id=?",
                              (self.id,)).fetchall()
         self.assertEqual([tuple(r) for r in rows], [("ok", "wrong_shape")])  # one record: the repeat's
+
+    def test_a_card_that_gave_no_answer_is_asked_again_after_the_pass_unless_it_has_failed_for_long(self):
+        # 12-29: only a silent endpoint was asked again. A service asleep behind its card was down for the day.
+        asked = []
+
+        def card_probe(card_url, endpoint_url):
+            asked.append(card_url)
+            if len(asked) < 3:
+                return {"status": "down", "latency_ms": None, "http_status": None, "conformance": None,
+                        "card_url": None}
+            return {"status": "ok", "latency_ms": 90, "http_status": 200, "conformance": "pass",
+                    "card_url": card_url, "card": card(), "callable": True, "endpoint": ENDPOINT}
+
+        def run():
+            asked.clear()
+            with patch.object(jobs.a2a_mod, "probe_a2a_health", side_effect=card_probe), \
+                    patch.object(jobs.a2a_readiness, "probe_jsonrpc",
+                                 return_value={"state": "live", "latency_ms": 5, "http_status": 200, "detail": ""}), \
+                    patch.object(jobs.a2a_access, "probe",
+                                 MagicMock(return_value={"access": "unknown", "detail": ""})), \
+                    patch.object(jobs.public_http, "client", MagicMock()):
+                jobs.cmd_health_a2a(ids=[self.id])
+            with closing(db.connect(read_only=True)) as c:
+                return self.row()["health"], [r[0] for r in c.execute(
+                    "SELECT status FROM a2a_health_history WHERE agent_id=? ORDER BY id", (self.id,))]
+
+        # The first repeat finds it still starting, the second finds it up: one record, a healthy one.
+        self.assertEqual(run(), ("ok", ["ok"]))
+
+        with db.writer() as c:
+            c.execute("UPDATE a2a_agents SET down_since=? WHERE id=?",
+                      (int(time.time()) - (jobs.ASK_AGAIN_DAYS + 1) * 86400, self.id))
+        self.assertEqual(run(), ("degraded", ["ok", "down"]))
+        self.assertEqual(len(asked), 1)
 
     def test_latency_is_measured_one_listing_at_a_time(self):
         # 2026-12-22: the whole probe ran inside the pool of 32 workers and the latencies seen there were stored.
@@ -328,8 +360,7 @@ class HealthRoundTests(unittest.TestCase):
                 patch.object(jobs.a2a_readiness, "probe_jsonrpc", side_effect=reply), \
                 patch.object(jobs.a2a_access, "probe",
                              MagicMock(return_value={"access": "unknown", "detail": ""})), \
-                patch.object(jobs.public_http, "client", MagicMock()), \
-                patch.object(jobs, "A2A_ENDPOINT_RETRY_PAUSE", 0):
+                patch.object(jobs.public_http, "client", MagicMock()):
             jobs.cmd_health_a2a(ids=[self.id])
         return asked
 
@@ -365,9 +396,9 @@ class HealthRoundTests(unittest.TestCase):
             db.set_meta(c, "intake_gate", "on")
 
         # The card names a web page: the listing stays, and the stored address is the one asked and judged
-        # (in the pass and, having given no answer, once more after it).
+        # (in the pass and, having given no answer, twice more after it).
         asked = self.run_card_round(moved_to, {moved_to: page, ENDPOINT: silent})
-        self.assertEqual(asked, [moved_to, ENDPOINT, moved_to, ENDPOINT])
+        self.assertEqual(asked, [moved_to, ENDPOINT] * 3)
         row = self.row()
         self.assertEqual((row["endpoint_url"], row["health"]), (ENDPOINT, "degraded"))
 
