@@ -850,7 +850,8 @@ A2A_LEAD_SOURCES: dict[str, Callable[[], list[dict]]] = {
 # re-add it here once a new dated release appears on radixia.ai/census/data.
 # Assay is paused (2026-12-30): its service answered 503 on 12-29 and is gone since (Cloud Run says 404 to every
 # path), like the other services of its operator. fetch_assay_mcp, fetch_assay_x402 and assay_split stay ready:
-# re-add them here, in X402_FETCHERS and in A2A_LEAD_SOURCES when ASSAY_API answers again.
+# re-add them here, in X402_FETCHERS and in A2A_LEAD_SOURCES when ASSAY_API answers again, and take them out of
+# notices.RETIRED_CRAWL_SOURCES.
 MCP_FETCHERS = {
     "csoai-census": fetch_csoai_census,
     "brick-blue": fetch_brickblue_mcp,
