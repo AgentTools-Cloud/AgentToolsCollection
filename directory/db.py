@@ -2278,7 +2278,7 @@ def _resource_accept_usd(acc: dict) -> float | None:
     ``max_amount_required``); an ``estimated_usd`` written by an older crawl is
     ignored because it divided any token, SOL included, by 10**6.
     """
-    from .crawlers import _stablecoin_metadata
+    from .crawlers import CALL_USD_MAX, _stablecoin_metadata
     raw = acc.get("amount")
     for key in ("maxAmountRequired", "max_amount_required"):
         if raw in (None, ""):
@@ -2292,13 +2292,15 @@ def _resource_accept_usd(acc: dict) -> float | None:
     if amount <= 0:
         return None
     meta = _stablecoin_metadata(acc)
-    if meta is not None:
-        return amount / (10 ** meta[1])
     network = str(acc.get("network") or "").lower()
-    if (str(acc.get("asset") or "") == _SOLANA_USDC_MINT
+    if meta is not None:
+        usd = amount / (10 ** meta[1])
+    elif (str(acc.get("asset") or "") == _SOLANA_USDC_MINT
             and (network == "solana" or network.startswith("solana:5eykt4"))):
-        return amount / 1e6
-    return None
+        usd = amount / 1e6
+    else:
+        return None
+    return usd if usd <= CALL_USD_MAX else None
 
 
 def _is_upto(acc: dict) -> bool:
@@ -6419,15 +6421,20 @@ LIVE_QUOTE_FIELDS = ("url", "price_min", "price_max", "currency", "payment", "ch
 
 def _keep_live_quote(row: dict, existing) -> None:
     try:
+        official = json.loads(existing["official_fields"] or "[]")
+    except (IndexError, KeyError, TypeError, ValueError):
+        official = []
+    if "payment" in official and "price_min" in official and existing["price_min"] is None:
+        # Its own 402 is on file and asks for nothing with a dollar price we know: a testnet token, a mistyped
+        # contract. A directory that divides any amount by a million put one back every night.
+        row["price_min"] = row["price_max"] = None
+        row["currency"] = existing["currency"]
+    try:
         live_at = _as_int(existing["live_quote_at"])
     except (IndexError, KeyError):
         return
     if not live_at:
         return
-    try:
-        official = json.loads(existing["official_fields"] or "[]")
-    except (IndexError, KeyError, TypeError, ValueError):
-        official = []
     fields = LIVE_QUOTE_FIELDS
     if "payment" in official and "price_min" not in official:
         # Written as the directory has them, the price and the currency went back and forth between the

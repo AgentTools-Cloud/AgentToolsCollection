@@ -791,6 +791,20 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
         self.assertEqual([s["price_usd"] for s in shown["resource_samples"]], [0.1, 0.007])
         self.assertEqual((shown["price_min"], shown["price_max"]), (0.007, 0.1))
 
+    def test_a_directory_does_not_price_a_token_that_has_no_dollar_price(self):
+        """12-30: a testnet token and a mistyped contract, "$0.25" from x402scan every night, none after noon."""
+        copy = {"price_min": 0.25, "price_max": 0.25}
+        menu = {"x402Version": 2, "resources": [{"url": ORIGIN + "/pay", "method": "GET"}]}
+        self._list(**copy)
+        self._read(_own_site([_accept(250000, asset="0x036CbD53842c5426634e7929541eC2318f3dCF7e")], menu))
+        self._list(**copy)
+        self.assertEqual((self._row()["price_min"], self._row()["price_max"]), (None, None))
+        with db.writer() as c:
+            c.execute("UPDATE services SET descriptor_checked_at=NULL")   # a day later the contract is put right
+        self._read(_own_site([_accept(250000)], menu))
+        self._list(**copy)
+        self.assertEqual((self._row()["price_min"], self._row()["price_max"]), (0.25, 0.25))
+
     def test_what_noon_wrote_stays_when_a_directory_writes_the_same_copy_again(self):
         """12-30: the price of such a listing, and its currency, went back and forth between the two every day."""
         own = {"url": ORIGIN + "/pay", "kind": "x402-resource", "accepts": [_accept(20000)]}
@@ -883,10 +897,17 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
         mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
         solana = _accept(8000, network="solana", asset=mint, payTo=mint)
         robinhood = _accept(3300, network="eip155:4663", asset="0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168")
-        for accepts, usd in (([token, _accept(20000)], 0.02), ([solana], 0.008), ([robinhood], 0.0033), ([token], None)):
+        avalanche = _accept(300000, network="eip155:43114", asset="0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E")
+        # Arc's own coin has 18 decimals and its USDC contract 6: a seller wrote 0.01 the first way (10 billion dollars).
+        arc = _accept(10 ** 16, network="eip155:5042", asset="0x3600000000000000000000000000000000000000")
+        for accepts, usd in (([token, _accept(20000)], 0.02), ([solana], 0.008), ([robinhood], 0.0033),
+                             ([avalanche], 0.3), ([arc, _accept(10000)], 0.01), ([token], None)):
             with self.subTest(accepts=accepts):
                 payment = crawlers._extract_payment({"x402Version": 2, "accepts": accepts})
                 self.assertEqual((payment["network"], payment["max_amount_usdc"]), (accepts[0]["network"], usd))
+                shown = {"url": ORIGIN + "/pay", "live_quote_at": 1, "payment": payment}
+                db._apply_resource_prices(shown)
+                self.assertEqual((shown.get("price_min"), shown.get("price_max")), (usd, usd))
                 self.assertTrue(crawlers._valid_payment(payment))
 
 

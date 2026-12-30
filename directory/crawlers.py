@@ -142,6 +142,17 @@ _BAZAAR_STABLECOINS = {
         ("USDT0", 6),  # X Layer
     ("eip155:4663", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"):
         ("USDG", 6),  # Robinhood Chain (docs.paxos.com/guides/stablecoin/usdg/mainnet)
+    # Circle's own USDC on the other chains listings are paid on (developers.circle.com/stablecoins/
+    # usdc-contract-addresses); symbol and decimals read from each contract on 2026-12-30.
+    ("eip155:43114", "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e"): ("USDC", 6),  # Avalanche
+    ("eip155:5042", "0x3600000000000000000000000000000000000000"): ("USDC", 6),  # Arc
+    ("eip155:143", "0x754704bc059f8c67012fed69bc8a327a5aafb603"): ("USDC", 6),  # Monad
+    ("eip155:480", "0x79a02482a880bce3f13e09da970dc34db4cd24d1"): ("USDC", 6),  # World Chain
+    ("eip155:42220", "0xceba9300f2b948710d2653dd7b07f33a8b32118c"): ("USDC", 6),  # Celo
+    ("eip155:1329", "0xe15fc38f6d8c56af07bbcbe3baf5708a2bf42392"): ("USDC", 6),  # Sei
+    ("eip155:130", "0x078d782b760474a361dda0af3839290b0ef57ad6"): ("USDC", 6),  # Unichain
+    ("eip155:146", "0x29219dd400f2bf60e5a23d13be72b486d4038894"): ("USDC", 6),  # Sonic
+    ("eip155:196", "0xb6ceceab302e2e4948951ee7843fc24e92933061"): ("USDC", 6),  # X Layer
     (_SOLANA_MAINNET_CAIP2, SOLANA_USDC_MINT): ("USDC", 6),
 }
 
@@ -166,6 +177,11 @@ def _stablecoin_metadata(accept: dict) -> tuple[str, int] | None:
     return _BAZAAR_STABLECOINS.get((network, asset))
 
 
+# More than this for one call is an amount written with the wrong number of decimals, not a price: two
+# listings showed 1 and 50 billion dollars (2026-12-30). The dearest real one is a million.
+CALL_USD_MAX = 1_000_000
+
+
 def _bazaar_price_usd(accept: dict):
     """USD price from a registered stablecoin's atomic amount."""
     amt = accept.get("amount")
@@ -181,7 +197,8 @@ def _bazaar_price_usd(accept: dict):
     if metadata is None:
         return None
     _symbol, decimals = metadata
-    return (amt / (10 ** decimals)) or None
+    usd = amt / (10 ** decimals)
+    return usd if 0 < usd <= CALL_USD_MAX else None
 
 
 _PRICE_NUM = re.compile(r"\d+(?:\.\d+)?")
