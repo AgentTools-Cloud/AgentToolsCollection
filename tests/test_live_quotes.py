@@ -791,6 +791,28 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
         self.assertEqual([s["price_usd"] for s in shown["resource_samples"]], [0.1, 0.007])
         self.assertEqual((shown["price_min"], shown["price_max"]), (0.007, 0.1))
 
+    def test_a_site_that_sends_other_paths_to_its_docs_is_still_verified_at_the_paid_one(self):
+        away = httpx.Response(302, headers={"location": "https://docs.seller.example/"})
+        menu = {"x402Version": 2, "resources": [{"url": ORIGIN + "/moved", "method": "GET"}, {"url": ORIGIN + "/pay", "method": "GET"}]}
+
+        def site(paid, descriptor):
+            def handle(request):
+                path = request.url.path
+                if path == "/pay" and paid:
+                    return httpx.Response(402, json={"x402Version": 2, "accepts": [_accept(50000)]})
+                return httpx.Response(200, json=descriptor) if descriptor and path == "/.well-known/x402" else away
+            return handle
+
+        for name, registered, paid, descriptor, status in (
+                ("nothing but the paid address is on this host", "/pay", True, None, "verified"),
+                ("one advertised route moved away", "/pay", True, menu, "verified"),
+                ("a root that moved, its paid route here", "/", True, menu, "verified"),
+                ("the registered address itself moved", "/pay", False, None, "rejected")):
+            with self.subTest(name), _online(site(paid, descriptor)):
+                verdict = crawlers.verify_x402(ORIGIN + registered)
+                self.assertEqual((verdict["status"], verdict.get("verified_url"), bool(verdict.get("unsafe_url"))),
+                                 (status, ORIGIN + "/pay" if paid else None, not paid))
+
     def test_a_menu_that_did_not_quote_only_widens(self):
         self._list()
         row = self._read(_own_site([_accept(50000)], {"x402Version": 2, "resources": [

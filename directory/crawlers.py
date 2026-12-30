@@ -3241,8 +3241,8 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
             seen_wk.add(wk)
             try:
                 _st, obj = fetch_well_known(c, wk, expected_origin=origin)
-            except public_http.UnsafeURL as exc:
-                return unsafe(exc)
+            except public_http.UnsafeURL:
+                continue  # leads off the site: no descriptor of this site (see step 2)
             if _st == 0:
                 net_error = True
                 continue
@@ -3343,8 +3343,9 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
                 try:
                     status, r, challenge, facts = _live_quote(
                         c, res_method, res_url, origin, {} if undeclared else probe_body)
-                except public_http.UnsafeURL as exc:
-                    return unsafe(exc)
+                except public_http.UnsafeURL:
+                    quotes_complete = False
+                    continue
                 except Exception:
                     net_error = True
                     quotes_complete = False
@@ -3445,6 +3446,11 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
         # no input, so no work is done. After a description only a 402 counts
         # (2026-12-29: 26 listings that are up and two refused submissions
         # charged on POST alone and were never seen asking for payment).
+        # Only the registered URL itself is refused for leading off the site. A
+        # root, an unknown path or a route that goes to the documentation on
+        # another host is not followed and says nothing about the paid address
+        # (TensorGrid, 2026-12-30: 10 of the 194 addresses refused for a redirect
+        # verify when only their own counts, five of them listed and never priced).
         for target in (url, origin):
             if not target:
                 continue
@@ -3452,7 +3458,9 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
             try:
                 r = _request_same_origin(c, "GET", target, origin)
             except public_http.UnsafeURL as exc:
-                return unsafe(exc)
+                if target == url and verified_url is None:
+                    return unsafe(exc)
+                continue
             except Exception:
                 net_error = True
                 continue
