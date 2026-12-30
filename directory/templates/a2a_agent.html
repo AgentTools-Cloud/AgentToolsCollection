@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, access_badge, down_badge, down_note %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, access_badge, down_badge, down_note, address %}
 {% block title %}{{ a.name }} — A2A agent — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (a.description or a.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}<script type="application/ld+json">{{ {
@@ -39,10 +39,10 @@
     </div>
     {% endif %}
     {% if a.provider_name %}
-      <div class="text-slate-500 text-sm mt-1">{{ a.provider_name }}{% if a.provider_url %} · <a href="{{ a.provider_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline">{{ a.provider_url }}</a>{% endif %}</div>
+      <div class="text-slate-500 text-sm mt-1">{{ a.provider_name }}{% if a.provider_url %} · {{ address(a.provider_url, a.health == "down", '') }}{% endif %}</div>
     {% endif %}
     {% if a.card_url %}
-      <a href="{{ a.card_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all mt-2 inline-block">{{ a.card_url }}</a>
+      {{ address(a.card_url, a.health == 'down', "text-sm mono break-all mt-2 inline-block") }}
     {% endif %}
     {% if a.health_checked %}<p class="mt-1 text-xs text-slate-600">Last checked {{ a.health_checked|utc_minute }}.</p>{% endif %}
     {% if a.endpoint_url %}<p class="mt-1 text-sm">Endpoint: <code class="break-all">{{ a.endpoint_url }}</code></p>{% endif %}
@@ -123,19 +123,19 @@
     {% if a.card_url %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">Agent card</div>
-      <a href="{{ a.card_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ a.card_url }}</a>
+      {{ address(a.card_url, a.health == 'down') }}
     </div>
     {% endif %}
     {% if a.documentation_url %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">Documentation</div>
-      <a href="{{ a.documentation_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ a.documentation_url }}</a>
+      {{ address(a.documentation_url, a.health == 'down') }}
     </div>
     {% endif %}
     {% if a.homepage_url %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">Homepage</div>
-      <a href="{{ a.homepage_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ a.homepage_url }}</a>
+      {{ address(a.homepage_url, a.health == 'down') }}
     </div>
     {% endif %}
   </div>

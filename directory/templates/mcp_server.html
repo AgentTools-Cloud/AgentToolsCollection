@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, down_badge, down_note %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, down_badge, down_note, address %}
 {% block title %}{{ m.name }} — MCP server{% if m.measured and m.measured.tools_total %} with {{ m.measured.tools_total }} tool{{ "s" if m.measured.tools_total != 1 }}{% endif %} — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (m.description or m.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}{% set schema = {
@@ -45,7 +45,7 @@
     </div>
     {% endif %}
     {% if m.endpoint_url %}
-      <a href="{{ m.endpoint_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all mt-2 inline-block">{{ m.endpoint_url }}</a>
+      {{ address(m.endpoint_url, m.health == 'down', "text-sm mono break-all mt-2 inline-block") }}
     {% endif %}
     <p class="mt-1 text-xs text-slate-600" data-access>Access:
       {%- if _auth_refused %} {{ ('listed as "' ~ _stated ~ '"') if _stated else 'not declared' }}; the endpoint refused our probe (HTTP 403)
@@ -150,13 +150,13 @@
     {% if m.homepage_url %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">Homepage</div>
-      <a href="{{ m.homepage_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ m.homepage_url }}</a>
+      {{ address(m.homepage_url, m.health == 'down') }}
     </div>
     {% endif %}
     {% if m.source_code_url %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">Source code</div>
-      <a href="{{ m.source_code_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ m.source_code_url }}</a>
+      {{ address(m.source_code_url, m.health == 'down') }}
     </div>
     {% endif %}
   </div>

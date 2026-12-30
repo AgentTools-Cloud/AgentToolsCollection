@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, down_badge, down_note %}
+{% from "_macros.html" import readiness_section, peer_section, popularity_section, measured_section, price_text, down_badge, down_note, address %}
 {% block title %}{{ svc.name_zh or svc.name }} — agent-tools.cloud{% endblock %}
 {% block desc %}{{ meta_desc or (svc.description_zh or svc.description or svc.name)|truncate(140) }}{% endblock %}
 {% block head_extra %}<script type="application/ld+json">{{ {
@@ -22,7 +22,7 @@
     {% if svc.name_zh and svc.name != svc.name_zh %}
       <div class="text-slate-500 text-sm mt-1">{{ svc.name }}</div>
     {% endif %}
-    <a href="{{ svc.url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all mt-2 inline-block">{{ svc.url }}</a>
+    {{ address(svc.url, svc.health == 'down', "text-sm mono break-all mt-2 inline-block") }}
     {% if svc.health_checked %}<p class="mt-1 text-xs text-slate-600">Endpoint last checked {{ svc.health_checked|utc_minute }}.</p>{% endif %}
     <div class="mt-3 hidden" data-edit-host="{{ url_host(svc.url) }}" data-edit-kind="x402" data-edit-slug="{{ svc.slug }}">
       <a data-edit-link
@@ -356,13 +356,13 @@
     {% if svc.openapi_url %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">OpenAPI spec</div>
-      <a href="{{ svc.openapi_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ svc.openapi_url }}</a>
+      {{ address(svc.openapi_url, svc.health == 'down') }}
     </div>
     {% endif %}
     {% if svc.well_known_url %}
     <div>
       <div class="text-xs text-slate-500 mb-1.5">/.well-known/x402.json</div>
-      <a href="{{ svc.well_known_url }}" target="_blank" rel="noopener" class="text-blue-600 hover:underline text-sm mono break-all">{{ svc.well_known_url }}</a>
+      {{ address(svc.well_known_url, svc.health == 'down') }}
     </div>
     {% endif %}
   </div>

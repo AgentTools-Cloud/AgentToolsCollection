@@ -1,3 +1,4 @@
+import re
 import time
 import unittest
 from unittest.mock import patch
@@ -243,6 +244,33 @@ class DownPageTests(TemporaryDatabaseTestCase):
                     self.assertIn(badge, page)
                     section = page.split(">%s</h2>" % heading, 1)[1].split("</section>", 1)[0]
                     self.assertIn(note, section.split("data-down-note", 1)[1].split("</p>", 1)[0])
+
+
+    def test_an_address_on_a_shut_down_host_is_text_and_any_other_stays_a_link(self):
+        # 2026-12-30: an operator asked that the agent card of its retired service be shown without a link.
+        gone, elsewhere = "https://slop-checker.lazynext.com", "https://github.com/lazynext/slop-checker"
+        fields = {"x402": {"url": gone, "openapi_url": gone + "/openapi.json", "well_known_url": gone + "/.well-known/x402"},
+                  "a2a": {"card_url": gone + "/card.json", "homepage_url": elsewhere, "documentation_url": gone + "/docs",
+                          "provider_name": "Lazynext", "provider_url": gone + "/about"},
+                  "mcp": {"homepage_url": gone + "/home", "source_code_url": elsewhere}}
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app)
+        for kind, (table, path, _heading) in self.PAGES.items():
+            with db.writer() as conn:
+                _upsert(kind)(conn, _row(kind, "gone-" + kind, endpoint=gone + "/" + kind))
+                conn.execute("UPDATE %s SET %s WHERE slug=?" % (table, ", ".join(k + "=?" for k in fields[kind])),
+                             (*fields[kind].values(), "gone-" + kind))
+            on_host = {v for v in fields[kind].values() if v.startswith(gone)}
+            for health, linked in (("down", set()), ("ok", on_host)):
+                with self.subTest(kind=kind, health=health):
+                    with db.writer() as conn:
+                        conn.execute("UPDATE %s SET health=? WHERE slug=?" % table, (health, "gone-" + kind))
+                    page = client.get(path + "gone-" + kind).text
+                    links = set(re.findall(r'<a [^>]*href="(https://[^"]+)"', page))
+                    self.assertEqual({u for u in links if u.startswith(gone)} & on_host, linked)
+                    self.assertTrue(all(">%s<" % u in page for u in on_host))   # still shown
+                    self.assertEqual(elsewhere in links, elsewhere in fields[kind].values())
 
 
 class ProbeVerdictTests(unittest.TestCase):

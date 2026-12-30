@@ -15,7 +15,9 @@
           <a href="{{ match.listings[0].detail_url }}" class="text-sm font-semibold text-slate-900 hover:text-blue-600">
             {{ match.name }}
           </a>
-          {% if match.url %}
+          {% if match.url and match.health_status == 'down' and host_shut_down(match.url) %}
+          <div class="mt-1 text-xs mono text-slate-500 break-all">{{ match.url }}</div>
+          {% elif match.url %}
           <a href="{{ match.url }}" rel="nofollow noopener" class="block mt-1 text-xs mono text-blue-700 hover:underline break-all">
             {{ match.url }}
           </a>
