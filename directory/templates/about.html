@@ -78,7 +78,8 @@
     <span class="mono">payTo</span>, so funds go straight to the service and Agent Tools never holds them.
     We re-check the live price just before relaying and abort if the price or recipient changed; the call is sent
     once and never retried. Limits: Base USDC only, at most $1.00, GET endpoints
-    or POST endpoints with a declared public JSON <span class="mono">probe_body</span> up to 16 KiB, 256 KiB response cap.</p>
+    or POST endpoints with a declared public JSON <span class="mono">probe_body</span> up to 16 KiB, 256 KiB response cap.
+    A listing outside these limits says so where the button would be.</p>
     <p class="text-sm mt-2">A fixed price (x402 <span class="mono">exact</span>) is signed as an EIP-3009 authorization. A metered price
     (<span class="mono">upto</span>) is signed through Permit2 as a maximum, and the seller's facilitator charges what the call used;
     your wallet first has to approve Permit2 for that USDC with one on-chain transaction, for which you pay the gas in ETH on Base.

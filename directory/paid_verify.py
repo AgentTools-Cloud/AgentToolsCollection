@@ -461,6 +461,44 @@ def select_requirement(challenge: dict, endpoint_url: str) -> dict:
     raise VerifyError("unsupported_payment", "No Base USDC exact or upto (Permit2) payment option is offered")
 
 
+# Shown on a listing in place of the button, when a run could only fail.
+CANNOT_PAY = {
+    "unsupported_payment": "This check pays in USDC on Base only, and this service does not take it.",
+    "amount_too_high": "This check pays at most $1.00, and a call here costs more.",
+    "unsupported_challenge": "This check pays on x402 version 2 only, and this service answers with version 1.",
+    "missing_probe_body": "This service takes a JSON body and publishes no example of one, so this check has nothing to send.",
+}
+
+
+def cannot_pay(service: dict) -> str | None:
+    """Why prepare() could only refuse this listing (a key of CANNOT_PAY); None when it may go through.
+
+    Judged by what the service itself states: the version and terms of its own 402 and the request example it
+    publishes. A directory's copy of the terms does not count; one of 137 was out of date on 2026-12-30.
+    """
+    if service.get("x402_version") == 1:
+        return "unsupported_challenge"
+    read = service.get("official_fields") or []
+    payment = service.get("payment") if isinstance(service.get("payment"), dict) else {}
+    accepts = payment.get("accepts")
+    terms = [t for t in (accepts if isinstance(accepts, list) and accepts else [payment]) if isinstance(t, dict)]
+    if ("payment" in (json.loads(read) if isinstance(read, str) else read)
+            and all(t.get("network") and t.get("asset") for t in terms)):
+        on_base = [t for t in terms if str(t["network"]).lower() in (BASE_NETWORK, "base")
+                   and _addr(t["asset"]) == BASE_USDC]
+        if not on_base:
+            return "unsupported_payment"
+        amounts = [str(next((t[k] for k in ("amount", "amount_raw", "maxAmountRequired", "max_amount_required")
+                             if t.get(k) is not None), "")) for t in on_base]
+        if all(a.isascii() and a.isdecimal() and int(a) > MAX_AMOUNT_ATOMIC for a in amounts):
+            return "amount_too_high"
+    try:
+        request_template(service)
+    except VerifyError as exc:
+        return exc.code if exc.code in CANNOT_PAY else None
+    return None
+
+
 def _fetch(url: str, headers: dict | None = None,
            request: dict | None = None) -> tuple[httpx.Response, bytes, int]:
     request = _request((request or {}).get("method"), (request or {}).get("body"))

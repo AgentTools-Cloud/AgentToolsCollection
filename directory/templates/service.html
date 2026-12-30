@@ -102,6 +102,9 @@
   {% else %}
     <p class="text-sm text-slate-500 mb-2">No sponsored paid call yet.</p>
   {% endif %}
+  {% if paid_refusal %}
+  <p class="text-sm text-slate-600">{{ paid_refusal }}</p>
+  {% else %}
   <p class="text-xs text-slate-500 mb-3">
     Pay this endpoint once from your own wallet (Base USDC, up to $1.00) and we call it and record what came back.
     Your wallet pays the listed recipient directly; Agent Tools never holds funds. Sponsored checks prove delivery; they do not count as demand.
@@ -223,6 +226,7 @@
     });
   })();
   </script>
+  {% endif %}
 </section>
 
 <section class="svc-card p-6 mb-6">

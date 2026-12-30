@@ -491,7 +491,8 @@ def service_detail(request: Request, slug: str):
     return TEMPLATES.TemplateResponse(request, "service.html", {
         "request": request, "svc": svc, "rating": db.score_breakdown(svc),
         "noindex": _detail_noindex("x402", svc["id"]), "meta_desc": directory_measured.meta_description("x402", svc),
-        "paid_summary": paid_summary, "changes": _listing_changes("x402", svc["id"]),
+        "paid_summary": paid_summary, "paid_refusal": paid_verify.CANNOT_PAY.get(paid_verify.cannot_pay(svc)),
+        "changes": _listing_changes("x402", svc["id"]),
         "call_template": cards.build_call_template(svc),
         "sample_declared": _sample_declarations(svc),
         "interface_declaration": directory_auth.owner_declarations.public_state(svc)},

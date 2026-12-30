@@ -260,6 +260,37 @@ class PaidVerifyTests(TemporaryDatabaseTestCase):
                         pv.prepare(self.uid, self.svc, ACCOUNT.address)
                 self.assertEqual(caught.exception.code, code)
 
+    def test_a_listing_a_run_could_only_fail_on_says_why_instead_of_the_button(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from directory import routes
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app, base_url="https://agent-tools.cloud")
+        base = challenge()["accepts"][0]
+        solana = {**base, "network": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+                  "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"}
+        post = {"primary_url": URL, "method": "POST"}
+        for change, said in (
+                ({}, None),
+                ({"payment": {"accepts": [solana, base]}}, None),
+                ({"payment": {"accepts": [solana]}}, "unsupported_payment"),
+                ({"payment": {"accepts": [solana]}, "official_fields": []}, None),  # as a directory copied it
+                ({"payment": {"accepts": [{**base, "amount": "1000001"}]}}, "amount_too_high"),
+                ({"x402_version": 1}, "unsupported_challenge"),
+                ({"call_info": post}, "missing_probe_body"),
+                ({"call_info": {**post, "probe_body": {"q": "tea"}}}, None)):
+            with self.subTest(change=change):
+                row = {"payment": {"accepts": [base]}, "official_fields": ["payment"], "x402_version": 2, "call_info": {},
+                       **change}
+                with db.writer() as conn:
+                    conn.execute("UPDATE services SET payment=?, official_fields=?, x402_version=?, call_info=? WHERE id=?",
+                                 (*(json.dumps(row[k]) for k in ("payment", "official_fields", "x402_version", "call_info")),
+                                  self.sid))
+                page = client.get("/services/vendor").text
+                self.assertEqual('id="pv-start"' in page, said is None)
+                self.assertEqual([k for k, text in pv.CANNOT_PAY.items() if text in page], [said] if said else [])
+
     def test_non_https_and_bad_payer(self):
         with self.assertRaises(pv.VerifyError) as c1:
             pv.prepare(self.uid, {"id": self.sid, "url": "http://api.vendor.example/x"}, ACCOUNT.address)
