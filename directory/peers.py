@@ -840,7 +840,6 @@ def agentalog_fetch_leads(pause: float = 1.5) -> list[dict]:
 # free_allowance_exceeded to anonymous reads) and is back 2026-12-06: a full
 # anonymous pass at the crawler's pace read 147 pages / 7,306 agents with no 402.
 A2A_LEAD_SOURCES: dict[str, Callable[[], list[dict]]] = {
-    "assay": lambda: assay_split(_assay_board())[1],
     "agentindex": agentindex_fetch_leads,
     "brick-blue": brickblue_fetch_leads,
     "agentalog": agentalog_fetch_leads,
@@ -849,16 +848,17 @@ A2A_LEAD_SOURCES: dict[str, Callable[[], list[dict]]] = {
 # MCPCensus is paused (2026-11-15): its last downloadable release is 2026-09-13
 # and the repo has had no commit since 09-18. fetch_mcp_census stays ready;
 # re-add it here once a new dated release appears on radixia.ai/census/data.
+# Assay is paused (2026-12-30): its service answered 503 on 12-29 and is gone since (Cloud Run says 404 to every
+# path), like the other services of its operator. fetch_assay_mcp, fetch_assay_x402 and assay_split stay ready:
+# re-add them here, in X402_FETCHERS and in A2A_LEAD_SOURCES when ASSAY_API answers again.
 MCP_FETCHERS = {
     "csoai-census": fetch_csoai_census,
-    "assay": fetch_assay_mcp,
     "brick-blue": fetch_brickblue_mcp,
 }
 
 X402_FETCHERS = {
     "x402lint": fetch_x402lint,
     "agentindex": fetch_agentindex_x402,
-    "assay": fetch_assay_x402,
 }
 
 

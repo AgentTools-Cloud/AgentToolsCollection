@@ -283,11 +283,11 @@ class PeerGateTests(unittest.TestCase):
 
     def test_registered_in_jobs(self):
         from directory import jobs  # noqa: F401 -- registration happens on import
-        for name in ("csoai-census", "assay"):
-            self.assertIn(name, crawlers.MCP_CRAWLERS)
-        self.assertNotIn("mcp-census", crawlers.MCP_CRAWLERS)  # paused
-        for name in ("x402lint", "agentindex", "assay"):
+        self.assertIn("csoai-census", crawlers.MCP_CRAWLERS)
+        for name in ("x402lint", "agentindex"):
             self.assertIn(name, crawlers.ALL_CRAWLERS)
+        for paused in ("mcp-census", "assay"):
+            self.assertNotIn(paused, {**crawlers.MCP_CRAWLERS, **crawlers.ALL_CRAWLERS, **peers.A2A_LEAD_SOURCES})
 
 
 if __name__ == "__main__":
