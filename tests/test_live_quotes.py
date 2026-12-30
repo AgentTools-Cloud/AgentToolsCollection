@@ -806,10 +806,12 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
         token = _accept(10 ** 16, network="eip155:56", asset="0xcE24439F2D9C6a2289F741120FE202248B666666")
         mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
         solana = _accept(8000, network="solana", asset=mint, payTo=mint)
-        for accepts, usd in (([token, _accept(20000)], 0.02), ([solana], 0.008), ([token], None)):
+        robinhood = _accept(3300, network="eip155:4663", asset="0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168")
+        for accepts, usd in (([token, _accept(20000)], 0.02), ([solana], 0.008), ([robinhood], 0.0033), ([token], None)):
             with self.subTest(accepts=accepts):
                 payment = crawlers._extract_payment({"x402Version": 2, "accepts": accepts})
                 self.assertEqual((payment["network"], payment["max_amount_usdc"]), (accepts[0]["network"], usd))
+                self.assertTrue(crawlers._valid_payment(payment))
 
 
 class LiveSpanTests(unittest.TestCase):

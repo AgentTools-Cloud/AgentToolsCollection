@@ -140,6 +140,8 @@ _BAZAAR_STABLECOINS = {
         ("USDC", 6),
     ("eip155:196", "0x779ded0c9e1022225f8e0630b35a9b54be713736"):
         ("USDT0", 6),  # X Layer
+    ("eip155:4663", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"):
+        ("USDG", 6),  # Robinhood Chain (docs.paxos.com/guides/stablecoin/usdg/mainnet)
     (_SOLANA_MAINNET_CAIP2, SOLANA_USDC_MINT): ("USDC", 6),
 }
 
@@ -2341,7 +2343,7 @@ def _payment_incomplete(payment) -> bool:
 
 _LIVE_EVM_IDS = frozenset({
     1, 10, 56, 100, 130, 137, 143, 146, 196, 480, 999, 1329,
-    2741, 3338, 5042, 8453, 42161, 42220, 42793, 43114,
+    2741, 3338, 4663, 5042, 8453, 42161, 42220, 42793, 43114,
 })
 _LEGACY_EVM_IDS = {
     "base": 8453, "ethereum": 1, "eth": 1, "optimism": 10,

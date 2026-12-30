@@ -56,7 +56,8 @@ CHAIN_NAMES = {
     "arbitrum": "Arbitrum", "eip155:10": "Optimism", "optimism": "Optimism",
     "eip155:43114": "Avalanche", "avalanche": "Avalanche", "eip155:56": "BNB Chain",
     "bsc": "BNB Chain", "eip155:196": "X Layer", "xlayer": "X Layer",
-    "solana": "Solana", "eip155:5042": "Arc", "stripe": "Stripe", "sui": "Sui",
+    "solana": "Solana", "eip155:5042": "Arc", "eip155:4663": "Robinhood Chain",
+    "stripe": "Stripe", "sui": "Sui",
 }
 # Internal source ids that are our own crawls, not an outside directory.
 SOURCE_LABELS = {
