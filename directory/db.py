@@ -6412,8 +6412,8 @@ def owner_edit_state(conn, kind, listing_id, user_id, ownership_id):
 # Fields reverify sets from the seller's live 402 quotes (crawlers.verify_x402
 # live_quotes). A directory's stored copy may only replace them when it is
 # newer than our read; a copy with no date is treated as older. A price that is
-# not official covers resources that were not asked (reverify_x402._own_quote_span)
-# and keeps following the directories.
+# not official covers resources that were not asked (reverify_x402._own_quote_span):
+# it follows the directories, with what the listing's own address asks kept in it.
 LIVE_QUOTE_FIELDS = ("url", "price_min", "price_max", "currency", "payment", "chains")
 
 
@@ -6424,16 +6424,24 @@ def _keep_live_quote(row: dict, existing) -> None:
         return
     if not live_at:
         return
-    source_at = _as_int(row.get("source_updated_at"))
-    if source_at is not None and source_at > live_at:
-        return
     try:
         official = json.loads(existing["official_fields"] or "[]")
     except (IndexError, KeyError, TypeError, ValueError):
         official = []
-    for field in LIVE_QUOTE_FIELDS:
-        if "payment" in official and "price_min" not in official and field in ("price_min", "price_max", "currency"):
-            continue
+    fields = LIVE_QUOTE_FIELDS
+    if "payment" in official and "price_min" not in official:
+        # Written as the directory has them, the price and the currency went back and forth between the
+        # night's copy and the daily pass, and so did the listing's history (from 2026-12-29 to 12-30).
+        from . import reverify_x402
+        span = reverify_x402.span_in_directory_copy(row, existing)
+        if span:
+            row["price_min"], row["price_max"] = span
+        row["currency"] = existing["currency"] or row.get("currency")
+        fields = ("url", "payment", "chains")
+    source_at = _as_int(row.get("source_updated_at"))
+    if source_at is not None and source_at > live_at:
+        return
+    for field in fields:
         row[field] = existing[field]
 
 

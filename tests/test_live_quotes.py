@@ -786,10 +786,38 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
         self._read(_own_site([_accept(100000)]))
         samples[1]["accepts"] = [_accept(7000)]
         self._list(price_min=0.007, price_max=0.02, resource_count=2, resource_samples=samples)
-        self.assertEqual((self._row()["price_min"], self._row()["price_max"]), (0.007, 0.02))
+        self.assertEqual((self._row()["price_min"], self._row()["price_max"]), (0.007, 0.1))
         shown = db.row_to_dict(self._row())
         self.assertEqual([s["price_usd"] for s in shown["resource_samples"]], [0.1, 0.007])
         self.assertEqual((shown["price_min"], shown["price_max"]), (0.007, 0.1))
+
+    def test_what_noon_wrote_stays_when_a_directory_writes_the_same_copy_again(self):
+        """12-30: the price of such a listing, and its currency, went back and forth between the two every day."""
+        own = {"url": ORIGIN + "/pay", "kind": "x402-resource", "accepts": [_accept(20000)]}
+        other = {"url": ORIGIN + "/other", "kind": "x402-resource"}
+        fields = ("price_min", "price_max", "currency", "payment", "live_quote_at")
+        priced = {"price_min": 0.005, "price_max": 0.02, "resource_count": 2,
+                  "resource_samples": [own, {**other, "accepts": [_accept(5000)]}]}
+        unasked = {"price_min": 0.15, "price_max": 0.15, "resource_count": 47, "resource_samples": [other]}
+        for copy, span in ((priced, (0.005, 0.1)), (unasked, (0.1, 0.15)),
+                           ({**unasked, "price_min": None, "price_max": None}, (0.1, 0.1)),
+                           ({**priced, "source_updated_at": 2 ** 33}, (0.005, 0.1))):
+            with self.subTest(copy=copy):
+                self._list(**copy)
+                noon = self._read(_own_site([_accept(100000)]))
+                self.assertEqual((noon["price_min"], noon["price_max"], noon["currency"]), (*span, "USDC"))
+                with db.writer() as c:
+                    c.execute("DELETE FROM listing_changes")
+                    c.execute("UPDATE services SET descriptor_checked_at=NULL")   # a day later
+                self._list(**copy)
+                self.assertEqual([self._row()[f] for f in fields], [noon[f] for f in fields])
+                with closing(db.connect()) as c:
+                    self.assertEqual([r[0] for r in c.execute("SELECT field FROM listing_changes")], [])
+                self._read(_own_site([_accept(300000)]))   # a new price of its own replaces the old one by the next copy
+                self._list(**copy)
+                self.assertEqual(self._row()["price_max"], 0.3)
+                with db.writer() as c:
+                    c.execute("DELETE FROM services")
 
     def test_the_call_shown_for_an_address_that_quotes_on_post_only_is_a_post(self):
         from directory import cards

@@ -78,16 +78,12 @@ def _live_span(quotes, pay_to):
     return (min(amounts), max(amounts)) if amounts else None
 
 
-def _own_quote_span(conn, listing_id, endpoint, live):
+def _own_quote_span(row, endpoint, live):
     """((min, max), whether that is all the listing sells) of a listing whose site publishes no
-    descriptor and whose own address asks for `live`.
+    descriptor and whose own address asks for `live`. `row` is the listing as stored.
 
     Other resources that directories list for it were not asked. What they are said to cost stays
     in the span; where they are not all priced, the span on file does."""
-    row = conn.execute("SELECT price_min, price_max, resource_count, resource_samples FROM services "
-                       "WHERE id=? AND url=?", (listing_id, endpoint)).fetchone()
-    if row is None:
-        return live, True
     try:
         samples = json.loads(row["resource_samples"] or "[]")
     except (TypeError, ValueError):
@@ -104,6 +100,19 @@ def _own_quote_span(conn, listing_id, endpoint, live):
         spans = [(row["price_min"], row["price_max"])]
     known = [live, *((lo, hi) for lo, hi in spans if lo is not None and hi is not None)]
     return (min(lo for lo, _hi in known), max(hi for _lo, hi in known)), False
+
+
+def span_in_directory_copy(row, existing):
+    """(min, max) for `row`, what a directory is about to write over a listing whose own address we asked and
+    whose other resources only directories price: its span with our quote in it, worked out as the daily pass
+    does. None where our quote has no USD price."""
+    try:
+        payment = json.loads(existing["payment"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    live = _live_span([{"pay_to": payment.get("pay_to"), "accepts": (payment.get("accepts") or [])[:5],
+                        "amount_usdc": payment.get("max_amount_usdc")}], payment.get("pay_to"))
+    return _own_quote_span(row, existing["url"], live)[0] if live else None
 
 
 def _price_span(samples):
@@ -1082,8 +1091,11 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                         continue
                     price_fields = ("price_min", "price_max", "currency")
                     if _live_at and not _observed:
-                        (_lo, _hi), sole = _own_quote_span(c, _id, _endpoint, (_lo, _hi))
-                        price_fields = price_fields if sole else ()
+                        on_file = c.execute("SELECT price_min, price_max, resource_count, resource_samples "
+                                            "FROM services WHERE id=? AND url=?", (_id, _endpoint)).fetchone()
+                        if on_file is not None:
+                            (_lo, _hi), sole = _own_quote_span(on_file, _endpoint, (_lo, _hi))
+                            price_fields = price_fields if sole else ()
                     # A submitted price outranks descriptor text, but not the
                     # amount the seller's 402 actually charges right now
                     # (Hermes: submitted 0.05 on 11-05, charges 0.005-0.03).
