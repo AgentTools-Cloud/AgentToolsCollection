@@ -64,7 +64,7 @@ def primary_http_request(row: dict[str, Any]) -> dict[str, Any]:
         or any(str(sample.get('method') or '').upper() == 'POST' and sample.get('probe_body') == {} for sample in matching)
         or info_matches and str(info['method']).upper() == 'POST' and info.get('probe_body') == {})
     return {'url': url, 'method': method, 'method_known': known, 'empty_post_probe': empty_probe,
-            'declared': declared}
+            'quoted_empty_post': quoted_empty, 'declared': declared}
 
 
 # A live 402 quote this recent (the daily re-verification writes live_quote_at) still says that the
@@ -517,6 +517,8 @@ def build_call_template(row: dict[str, Any]) -> dict[str, Any]:
             "method_hint": (
                 f"The seller declares {primary_method} with the example input below "
                 "(x402 Bazaar extension of its 402 response)." if declared_here
+                else "The seller names no method; this address asked for payment on an unpaid POST with an empty "
+                     "JSON body, not on GET." if request['quoted_empty_post']
                 else f"Use the {primary_method} method advertised for the primary endpoint." if method_known
                 else "No unambiguous primary method is recorded; GET is a fallback. Check the linked request schema."),
             "flow": [

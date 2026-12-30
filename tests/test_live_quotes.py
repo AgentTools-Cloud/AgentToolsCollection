@@ -811,7 +811,9 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
                     c.execute("UPDATE services SET resource_samples=?", (json.dumps(copy["resource_samples"]),))
                 row = db.row_to_dict(self._row())
                 self.assertEqual(cards.address_request(row), (ORIGIN + "/pay", "POST", "{}"))
-                self.assertIn("curl -sS -i -X POST", cards.build_call_template(row)["http_x402"]["curl_probe"])
+                call = cards.build_call_template(row)["http_x402"]
+                self.assertIn("curl -sS -i -X POST", call["curl_probe"])
+                self.assertIn("names no method", call["method_hint"])
                 with db.writer() as c:
                     c.execute("DELETE FROM services")
 
