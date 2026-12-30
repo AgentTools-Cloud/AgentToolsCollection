@@ -2955,6 +2955,15 @@ def _quoted_bodies(live_quotes) -> dict[tuple[str, str], dict]:
     return bodies
 
 
+def _quoted_by_post(terms: dict) -> dict:
+    """Payment terms of the address being verified, marked as the answer to an empty POST.
+
+    Often nothing else names its method: the call example of 156 listings that quote on POST alone
+    showed a GET, which their address does not answer with a price (2026-12-30).
+    """
+    return {**terms, "method": "POST"}
+
+
 def _may_take_post(response) -> bool:
     """False only when a 405 names the methods it allows and POST is not one of them."""
     if response.status_code != 405:
@@ -3430,7 +3439,8 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
                 if own_pick or (probed_402 and not own
                                 and not (template_pick and not is_template)):
                     continue
-                payment = challenge
+                payment = (_quoted_by_post(challenge) if own and res_method == "POST" and not probe_body
+                           else challenge)
                 evidence.append(
                     f"advertised resource {res_url} returns HTTP 402 "
                     f"with payment requirements")
@@ -3505,7 +3515,7 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
                     evidence.append(f"endpoint {target} returns HTTP 402 with payment requirements")
                     if target == url:
                         verified_url = target
-                        payment = challenge
+                        payment = _quoted_by_post(challenge) if asked_by == "POST" else challenge
                         if not any(_endpoint_url_key(q["url"]) == own_key for q in live_quotes):
                             # Its price was kept in the payment terms only: on 2026-12-29, 559
                             # listings of sites without a descriptor showed no price, and 141 one

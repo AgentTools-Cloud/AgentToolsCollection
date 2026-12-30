@@ -791,6 +791,30 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
         self.assertEqual([s["price_usd"] for s in shown["resource_samples"]], [0.1, 0.007])
         self.assertEqual((shown["price_min"], shown["price_max"]), (0.007, 0.1))
 
+    def test_the_call_shown_for_an_address_that_quotes_on_post_only_is_a_post(self):
+        from directory import cards
+        copy = {"resource_count": 1, "resource_samples": [{"url": ORIGIN + "/pay", "kind": "x402-resource"}]}
+        for descriptor in (None, {"x402Version": 2, "resources": [ORIGIN + "/pay"]}):
+            def site(request):
+                if request.url.path == "/pay":
+                    if request.method == "POST":
+                        return httpx.Response(402, json={"x402Version": 2, "accepts": [_accept(50000)]})
+                    return httpx.Response(405)
+                if descriptor and request.url.path == "/.well-known/x402":
+                    return httpx.Response(200, json=descriptor)
+                return httpx.Response(404)
+
+            with self.subTest(descriptor=descriptor):
+                self._list(**copy)
+                self._read(site)
+                with db.writer() as c:   # what names no method, a directory's copy of the resources, is on file
+                    c.execute("UPDATE services SET resource_samples=?", (json.dumps(copy["resource_samples"]),))
+                row = db.row_to_dict(self._row())
+                self.assertEqual(cards.address_request(row), (ORIGIN + "/pay", "POST", "{}"))
+                self.assertIn("curl -sS -i -X POST", cards.build_call_template(row)["http_x402"]["curl_probe"])
+                with db.writer() as c:
+                    c.execute("DELETE FROM services")
+
     def test_a_site_that_sends_other_paths_to_its_docs_is_still_verified_at_the_paid_one(self):
         away = httpx.Response(302, headers={"location": "https://docs.seller.example/"})
         menu = {"x402Version": 2, "resources": [{"url": ORIGIN + "/moved", "method": "GET"}, {"url": ORIGIN + "/pay", "method": "GET"}]}

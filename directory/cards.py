@@ -54,8 +54,14 @@ def primary_http_request(row: dict[str, Any]) -> dict[str, Any]:
     if info_matches:
         method = str(info['method']).upper()
         known = True
+    # Where none of them names it: the method its own 402 answered to (crawlers.verify_x402, an empty POST).
+    payment = row.get('payment') if isinstance(row.get('payment'), dict) else {}
+    quoted_empty = not known and payment.get('method') == 'POST'
+    if quoted_empty:
+        method, known = 'POST', True
     empty_probe = method == 'POST' and (
-        any(str(sample.get('method') or '').upper() == 'POST' and sample.get('probe_body') == {} for sample in matching)
+        quoted_empty
+        or any(str(sample.get('method') or '').upper() == 'POST' and sample.get('probe_body') == {} for sample in matching)
         or info_matches and str(info['method']).upper() == 'POST' and info.get('probe_body') == {})
     return {'url': url, 'method': method, 'method_known': known, 'empty_post_probe': empty_probe,
             'declared': declared}
