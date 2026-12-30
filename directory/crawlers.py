@@ -153,6 +153,10 @@ _BAZAAR_STABLECOINS = {
     ("eip155:130", "0x078d782b760474a361dda0af3839290b0ef57ad6"): ("USDC", 6),  # Unichain
     ("eip155:146", "0x29219dd400f2bf60e5a23d13be72b486d4038894"): ("USDC", 6),  # Sonic
     ("eip155:196", "0xb6ceceab302e2e4948951ee7843fc24e92933061"): ("USDC", 6),  # X Layer
+    ("eip155:8453", "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca"): ("USDbC", 6),  # USDC bridged to Base
+    # tether.to/en/supported-protocols
+    ("eip155:42220", "0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e"): ("USDT", 6),  # Celo
+    (_SOLANA_MAINNET_CAIP2, "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"): ("USDT", 6),
     (_SOLANA_MAINNET_CAIP2, SOLANA_USDC_MINT): ("USDC", 6),
 }
 
@@ -171,6 +175,8 @@ def _stablecoin_metadata(accept: dict) -> tuple[str, int] | None:
     if network.isdecimal():
         network = f"eip155:{int(network)}"
     network = _STABLECOIN_NETWORKS.get(network, network)
+    if "/erc20:" in asset:  # a CAIP-19 id names the chain as well
+        network, _sep, asset = asset.partition("/erc20:")
     # EVM addresses are case-insensitive. Solana mints use case-sensitive base58.
     if network.startswith("eip155:"):
         asset = asset.lower()
@@ -531,19 +537,6 @@ X402SCAN_ORIGINS_URL = (
 )
 X402SCAN_ID_BATCH = 100
 
-# USDC and most x402 stablecoins have 6 decimals.
-_X402_TOKEN_DECIMALS = 6
-
-
-def _max_amount_to_usd(raw: Any) -> float | None:
-    if raw is None:
-        return None
-    try:
-        amount = float(str(raw))
-    except (TypeError, ValueError):
-        return None
-    return amount / (10**_X402_TOKEN_DECIMALS)
-
 
 def _resource_accepts(res: dict[str, Any]) -> list[dict[str, Any]]:
     accepts: list[dict[str, Any]] = []
@@ -559,16 +552,13 @@ def _resource_accepts(res: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _accept_summary(accept: dict[str, Any], resource_url: str | None = None) -> dict[str, Any]:
     extra = accept.get("extra") if isinstance(accept.get("extra"), dict) else {}
-    price_usd = _max_amount_to_usd(accept.get("maxAmountRequired"))
-    if price_usd is None:
-        price_usd = _bazaar_price_usd(accept)
     return {
         "scheme": accept.get("scheme"),
         "network": str(accept.get("network")).lower() if accept.get("network") else None,
         "asset": accept.get("asset"),
         "pay_to": accept.get("payTo"),
         "max_amount_required": accept.get("maxAmountRequired"),
-        "estimated_usd": price_usd,
+        "estimated_usd": _bazaar_price_usd(accept),
         "resource": accept.get("resource") or resource_url,
         "description": accept.get("description"),
         "mime_type": accept.get("mimeType"),
@@ -721,13 +711,10 @@ def fetch_x402scan() -> list:
                     continue
                 if accept.get("network"):
                     chains.add(str(accept["network"]).lower())
-                price = _max_amount_to_usd(accept.get("maxAmountRequired"))
-                if price is None:
-                    # x402 v2 accepts carry `amount`, not maxAmountRequired;
-                    # skipping them priced a multi-tier origin by its first
-                    # (v1) resource only.
-                    price = _bazaar_price_usd(accept)
-                if price is not None and price > 0:
+                # Only a known dollar token has a price: until 2026-12-30 the amount of any token
+                # was divided by a million, so SOL, euros and testnet coins read as dollars.
+                price = _bazaar_price_usd(accept)
+                if price is not None:
                     prices.append(price)
                 if accept.get("description"):
                     local_description = str(accept["description"]).strip()

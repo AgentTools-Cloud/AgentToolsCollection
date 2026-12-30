@@ -126,6 +126,20 @@ class ResourcePriceTests(unittest.TestCase):
         summary = crawlers._accept_summary(_accept(3_000_000), "https://example.test/c")
         self.assertEqual(summary["estimated_usd"], 3.0)
 
+    def test_only_a_known_dollar_token_gives_a_v1_amount_a_price(self):
+        """12-30: any token's amount was divided by a million; 0.001 ETH was shown as a billion dollars."""
+        for network, asset, amount, usd in (
+                ("base", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", 10_000, 0.01),
+                ("base", "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", 10_000, 0.01),
+                ("base", "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", 100_000, 0.1),
+                ("solana", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", 20_000, 0.02),
+                ("base", "0x0000000000000000000000000000000000000000", 10 ** 15, None),
+                ("solana", "So11111111111111111111111111111111111111112", 1_000_000, None),
+                ("base", "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42", 100_000, None)):  # euros
+            with self.subTest(network=network, asset=asset):
+                accept = {"scheme": "exact", "network": network, "asset": asset, "maxAmountRequired": str(amount)}
+                self.assertEqual(crawlers._accept_summary(accept, "https://example.test/c")["estimated_usd"], usd)
+
 
 if __name__ == "__main__":
     unittest.main()
