@@ -143,6 +143,47 @@ class McpModernRevisionTests(unittest.TestCase):
         self.assertNotIn("server/discover", [m for m, _ in seen])
 
 
+class McpNegotiatedVersionHeaderTests(unittest.TestCase):
+    """After initialize an HTTP client names the negotiated revision in every request (MCP since 2025-06-18).
+    The probe did not: about 120 servers that insist on it were shown without tools (2026-12-31)."""
+
+    def probe(self, tools_for, answered="2025-11-25"):
+        """`tools_for`: whether the server lists its tools to a request with this MCP-Protocol-Version header."""
+        seen = []
+
+        def handle(request):
+            body, sent = json.loads(request.content), request.headers.get("mcp-protocol-version")
+            seen.append((body["method"], sent))
+            if body["method"] == "initialize":
+                return httpx.Response(200, request=request, json={"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": answered}})
+            if not tools_for(sent):
+                return httpx.Response(400, request=request, json={"jsonrpc": "2.0", "id": 2, "error": {"code": -32020, "message": "no"}})
+            if body["method"] != "tools/list":
+                return httpx.Response(202, request=request)
+            page = {"tools": [{"name": "a"}], "nextCursor": "p2"} if "cursor" not in body["params"] else {"tools": [{"name": "b"}]}
+            return httpx.Response(200, request=request, json={"jsonrpc": "2.0", "id": 2, "result": page})
+
+        with patch.object(crawlers.public_http, "client",
+                          side_effect=lambda **k: httpx.Client(transport=httpx.MockTransport(handle))):
+            return crawlers.probe_mcp_health("https://mcp.example/mcp"), seen
+
+    def test_requests_after_initialize_name_the_negotiated_revision(self):
+        res, seen = self.probe(lambda sent: sent == "2025-11-25")
+        self.assertEqual((res["conformance"], res["tool_count"], res["tools_complete"]), ("pass", 2, True))
+        self.assertEqual(seen, [("initialize", None), ("notifications/initialized", "2025-11-25"),
+                                ("tools/list", "2025-11-25"), ("tools/list", "2025-11-25")])
+
+    def test_a_server_that_refuses_the_header_is_asked_without_it(self):
+        res, seen = self.probe(lambda sent: sent is None)
+        self.assertEqual((res["conformance"], res["tool_count"], res["tools_complete"]), ("pass", 2, True))
+        self.assertEqual(seen[-3:], [("notifications/initialized", None), ("tools/list", None), ("tools/list", None)])
+
+    def test_only_a_revision_is_sent_back_as_a_header(self):
+        res, seen = self.probe(lambda sent: sent is None, answered="v1 beta")
+        self.assertEqual((res["conformance"], res["tool_count"]), ("pass", 2))
+        self.assertEqual({sent for _method, sent in seen}, {None})
+
+
 class McpPagedToolsTests(unittest.TestCase):
     """tools/list may come in pages. Until 2026-12-23 the probe read the first one only: a server with 1,253
     tools on 32 pages was shown with 40."""

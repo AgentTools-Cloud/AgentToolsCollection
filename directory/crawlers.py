@@ -4471,41 +4471,47 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
                 h2["Mcp-Session-Id"] = sid
             conformance = "partial"
             tool_count = None
-            try:
-                if not modern:
-                    c.post(endpoint, json={"jsonrpc": "2.0",
-                                           "method": "notifications/initialized"},
-                           headers=h2)
-            except public_http.UnsafeURL:
-                raise
-            except Exception:
-                pass
             tool_list = first_page = None
             complete = True
-            try:
-                if modern:
-                    list_params = {"_meta": _mcp_meta(modern)}
-                    list_headers = {**headers, "MCP-Protocol-Version": modern,
-                                    "Mcp-Method": "tools/list"}
-                else:
-                    list_params, list_headers = {}, h2
-                rt = c.post(endpoint, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list",
-                                            "params": list_params}, headers=list_headers)
-                if rt.status_code < 300:
-                    parsed = _mcp_parse_response(rt)
-                    if isinstance(parsed, dict) and not parsed.get("error"):
-                        result = parsed.get("result") or {}
-                        if isinstance(result.get("tools"), list):
-                            conformance = "pass"
-                            tools, tool_count, complete = _mcp_all_tools(
-                                c, endpoint, list_headers, list_params, result)
-                            tool_list = _summarize_tools(tools)
-                            if result.get("nextCursor"):
-                                first_page = sorted({t["name"] for t in _summarize_tools(result["tools"])})
-            except public_http.UnsafeURL:
-                raise
-            except Exception:
-                pass
+            if modern:
+                asks = [({"_meta": _mcp_meta(modern)},
+                         {**headers, "MCP-Protocol-Version": modern, "Mcp-Method": "tools/list"})]
+            else:
+                # Every request after initialize names the negotiated revision (MCP since 2025-06-18), and some
+                # servers insist on it. One that refuses the header is asked once more without it.
+                asks = [({}, h2)]
+                negotiated = _result.get("protocolVersion") if isinstance(_result, dict) else None
+                if isinstance(negotiated, str) and _MCP_REVISION_RE.fullmatch(negotiated):
+                    asks.insert(0, ({}, {**h2, "MCP-Protocol-Version": negotiated}))
+            for list_params, list_headers in asks:
+                try:
+                    if not modern:
+                        c.post(endpoint, json={"jsonrpc": "2.0",
+                                               "method": "notifications/initialized"},
+                               headers=list_headers)
+                except public_http.UnsafeURL:
+                    raise
+                except Exception:
+                    pass
+                try:
+                    rt = c.post(endpoint, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                                                "params": list_params}, headers=list_headers)
+                    parsed = _mcp_parse_response(rt) if rt.status_code < 300 else None
+                    result = parsed.get("result") if isinstance(parsed, dict) and not parsed.get("error") else None
+                    if isinstance(result, dict) and isinstance(result.get("tools"), list):
+                        conformance = "pass"
+                        tools, tool_count, complete = _mcp_all_tools(
+                            c, endpoint, list_headers, list_params, result)
+                        tool_list = _summarize_tools(tools)
+                        if result.get("nextCursor"):
+                            first_page = sorted({t["name"] for t in _summarize_tools(result["tools"])})
+                        break
+                    if rt.status_code in (401, 402, 403, 429) or rt.status_code >= 500:
+                        break  # not about the header
+                except public_http.UnsafeURL:
+                    raise
+                except Exception:
+                    break
             info = (_result or {}).get("serverInfo") if isinstance(_result, dict) else None
             server_info = ({k: info[k] for k in ("name", "title", "version", "description",
                                                   "websiteUrl")
