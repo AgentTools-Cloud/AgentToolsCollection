@@ -19,7 +19,7 @@ def assert_on_copy(copy_path):
     db = sys.modules.get("directory.db") or importlib.import_module("directory.db")
     stem = os.path.splitext(copy_path)[0]
     paths = [base + suffix for base in (copy_path, stem + "-rate-limits.db")
-             for suffix in ("", "-wal", "-shm", "-journal", ".lock")]
+             for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".write-priority")]
 
     def cleanup():
         for path in paths:
