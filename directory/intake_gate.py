@@ -9,9 +9,10 @@ where every proposed address keeps one row and its outcome. This job decides the
 - the directory's own probe confirms the protocol (MCP initialize, A2A answer, x402 verifier): written,
   no model call;
 - otherwise two model reviewers judge one thing only, whether the address is an endpoint of its kind:
-  yes -> written; both say no -> "rejected", not written; a crawl proposing the address again is skipped,
-  a submission of it is reviewed again; nothing answered -> "unreachable", looked at again when proposed
-  after a week; anything else -> "manual", counted in Notice and decided with `jobs intake-resolve`,
+  yes -> written; both say no -> "rejected", not written; a crawl proposing the address again is skipped (an
+  x402 one for a month), a submission of it is reviewed again; nothing answered -> "unreachable", looked at
+  again when proposed after a week; anything else -> "manual", counted in Notice and decided with
+  `jobs intake-resolve`,
   except (2026-12-17) when nothing answers at the address and the second reviewer did not find the service
   there either: "unreachable" too, unless it was submitted.
 - an "unreachable" one looked at again (2026-12-10): when the probe still gets no answer for a service
@@ -34,6 +35,9 @@ where every proposed address keeps one row and its outcome. This job decides the
 - what neither reviewer settles is probed once more when they are done, minutes later (2027-01-01): confirmed,
   it is written. Otherwise, unless one of them did take it for the service or someone submitted it, it is set
   aside as "unreachable" for a week, or refused when the second one is certain that it is not MCP or A2A (decide).
+- an x402 site refused a month or more ago that a crawl names again (2027-01-01) is asked once more, also at the
+  addresses where the reviewer of then had read a payment requirement, without a model call. Nothing asks for a
+  payment: refused for another month.
 - a verified x402 proposal is listed once per business (2026-12-19; the owner's rule the same day: different
   businesses are listed separately). It is refused, without a model call, only when a listing on another host
   is seen to be the same business: the same seller, the same path, the same words about itself in its 402
@@ -646,10 +650,23 @@ def _payees(payment):
     return out
 
 
+def _sells_at(url, samples, path):
+    """Where a listing sells at `path`: its own address, or one of its resources on its own site; else None.
+    2027-01-01: one seller's 21 deployments of a listed service, each registered at its front page, were seen
+    to be that service only by hand, the listing standing at another of its 269 paid paths."""
+    if urlsplit(url or "").path.rstrip("/") == path:
+        return url
+    for sample in _samples({"resource_samples": samples}):
+        other = sample.get("url")
+        if isinstance(other, str) and _site(other) == _site(url) and urlsplit(other).path.rstrip("/") == path:
+            return other
+    return None
+
+
 def _twins(conn, address, payment, site):
-    """Listings on other hosts that could be the business at `address`, listed already: at the same path, and
-    by the same seller, which is one paid to the same address or one under the same registrable domain (one
-    hosting account: 78 hosts of one Cloudflare account, each paid to an address of its own).
+    """Listings on other hosts that could be the business at `address`, listed already: selling at the same
+    path, and by the same seller, which is one paid to the same address or one under the same registrable domain
+    (one hosting account: 78 hosts of one Cloudflare account, each paid to an address of its own).
     [(listing id, url, PAID_ALIKE or SAME_DOMAIN, the words the daily pass last read in its 402)]: first those
     the daily pass confirmed and the health check reads as up, which are the ones that can be asked."""
     path = urlsplit(address).path.rstrip("/")
@@ -658,16 +675,19 @@ def _twins(conn, address, payment, site):
     found = {}
 
     def add(rows, how, same):
-        for listing_id, url, stored, confirmed, health, words in rows:
-            if (listing_id not in found and _site(url) != site
-                    and urlsplit(url or "").path.rstrip("/") == path and same(url, stored)):
+        for listing_id, url, stored, confirmed, health, words, samples in rows:
+            if listing_id in found or _site(url) == site or not same(url, stored):
+                continue
+            sells_at = _sells_at(url, samples, path)
+            if sells_at:
                 found[listing_id] = ((not confirmed, health != "ok", how != PAID_ALIKE, int(listing_id)),
-                                     (int(listing_id), url, how, words or ""))
+                                     (int(listing_id), sells_at, how, words or ""))
 
     def fold(payee):
         return payee.lower() if payee.startswith("0x") else payee
 
-    columns = "SELECT id, url, payment, x402_ok, health, challenge_description FROM services WHERE "
+    columns = ("SELECT id, url, payment, x402_ok, health, challenge_description, resource_samples FROM services "
+               "WHERE ")
     for payee in _payees(payment):
         if len(payee) < 20 or "%" in payee or "_" in payee:
             continue
@@ -889,6 +909,16 @@ UNCHANGED = "一周后重查，探测看到的和上次一样；不交模型审�
 _X402_NOTHING = re.compile(r"host did not resolve|no x402 evidence; network errors during probe$|"
                            r"no /\.well-known/x402 and no 402 challenge from endpoint$|"
                            r"endpoint \S+ answers GET with \d+ and an unpaid empty POST with \d+$")
+
+
+STILL_REFUSED = "一个月后重查，地址上仍然没有 x402 付款要求；不交模型审，继续不收录。上次的理由："
+
+
+def _refused(cand):
+    """An x402 proposal refused before for want of a payment requirement; db.intake_hold made it pending again
+    when a crawl named the address a month or more later."""
+    return (cand["kind"] == "x402" and bool(cand.get("reviewed_at")) and cand.get("verdict") in db.INTAKE_NO_PAYMENT
+            and not _submitted(cand))
 
 
 def _parked(cand):
@@ -1284,6 +1314,17 @@ def run(limit=300, workers=4):
             count("apify")
             apply(cand, decision, verdict_obj, {"evidence": dict(payload, APIFY=facts)}, {},
                   address=facts.get("mcp_address") if decision == "write" else None)
+            return
+        if _refused(cand):
+            last = _last_review(cand)
+            if _place_found(cand, row, rec, last.get("trace")):
+                settle(cand, rec, payload, {k: last[k] for k in ("first", "second", "trace") if k in last})
+                return
+            count("still_refused")
+            reason = cand.get("reason") or "无"
+            if not reason.startswith(STILL_REFUSED):
+                reason = STILL_REFUSED + reason
+            apply(cand, "refuse", {"verdict": cand["verdict"], "reason": reason}, dict(last, evidence=payload), {})
             return
         quiet = silent(cand["kind"], rec)
         parked = _parked(cand)

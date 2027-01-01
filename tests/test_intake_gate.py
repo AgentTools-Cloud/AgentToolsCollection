@@ -210,6 +210,40 @@ class OutcomeTests(GateTestCase):
             self.propose("x402", _row("x402", "down"))
         self.assertEqual(self.candidates()[0]["state"], "pending")
 
+    def test_an_x402_site_refused_for_want_of_a_payment_is_asked_again_after_a_month(self):
+        """2027-01-01: 242 of 4,744 refused sites asked for a payment by then; a refusal was for good."""
+        for label, kind, verdict, later in (
+                ("nopay", "x402", "not_x402", "pending"), ("nosite", "x402", "not_a_service", "pending"),
+                ("closed", "x402", "service_discontinued", "rejected"), ("server", "mcp", "not_mcp", "rejected"),
+                ("asked", "x402", "not_x402", "rejected"),    # someone submitted it: they submit it again
+                ("byhand", "x402", "not_x402", "rejected")):  # a person's refusal stands
+            with self.subTest(label=label):
+                cid = self.held(kind, label, **({"source": "submission"} if label == "asked" else {}))
+                if label == "byhand":
+                    intake_gate.resolve(cid, False, reason="不重复收录：另一个部署")
+                else:
+                    intake_gate.refuse_candidate(cid, verdict, "不收")
+                for after, state in ((29 * 86400, "rejected"), (60 * 86400, later)):
+                    with patch.object(db.time, "time", return_value=time.time() + after), self.assertRaises(db.IntakeHeld):
+                        self.propose(kind, _row(kind, label))
+                    self.assertEqual({c["id"]: c["state"] for c in self.candidates()}[cid], state)
+
+    def test_what_was_refused_in_one_night_does_not_come_due_in_one(self):
+        ids = [self.held("x402", "night-%d" % n) for n in range(3)]
+        for cid in ids:
+            intake_gate.refuse_candidate(cid, "not_x402", "不收")
+        due = {}
+        for day in range(29, 61):
+            for n, cid in enumerate(ids):
+                with patch.object(db.time, "time", return_value=time.time() + day * 86400 + 60), \
+                        self.assertRaises(db.IntakeHeld):
+                    self.propose("x402", _row("x402", "night-%d" % n))
+            for cand in self.candidates():
+                if cand["state"] == "pending":
+                    due.setdefault(cand["id"], day)
+        self.assertEqual((len(due), len(set(due.values()))), (3, 3))
+        self.assertTrue(all(30 <= day < 60 for day in due.values()))
+
     def test_a_person_can_reverse_a_refusal(self):
         cid = self.held("a2a", "person")
         intake_gate.refuse_candidate(cid, "not_a2a", "不是 A2A")
@@ -1031,6 +1065,28 @@ class RecordedResourceTests(GateTestCase):
         self.assertEqual(json.loads(listing["declared"])[url]["decl"]["body"], example)
         self.assertEqual(json.loads(listing["payment"])["pay_to"], self.PAY_TO)
 
+    def test_a_site_refused_a_month_ago_is_asked_without_the_reviewers(self):
+        paid = "https://found.example/v1/pay"
+        kept = {"second": {"verdict": "not_x402", "reason": "a free page"}, "trace": [
+            {"id": "T1", "tool": "probe_x402", "url": paid, "result": {"status": "verified", "verified_url": paid}}]}
+        for label in ("sells", "found", "free"):
+            cid, _row_ = self.site(label, [])
+            intake_gate.refuse_candidate(cid, "not_x402", "根地址是免费网页", kept if label == "found" else {}, {})
+            with db.writer() as conn:   # what intake_hold does when a crawl names it again
+                conn.execute("UPDATE intake_candidates SET state='pending' WHERE id=?", (cid,))
+        own = "https://sells.example/"
+        for attempt in (1, 2):
+            result, _asked, reviewed = self.review({own: self.paid(own), paid: self.paid(paid, pay_to="0x" + "cD" * 20)})
+            self.assertEqual((reviewed, result.get("tokens_in", 0), result["still_refused"]), ([], 0, 1))
+            self.assertEqual({label: self.candidate(label)["state"] for label in ("sells", "found", "free")},
+                             {"sells": "approved", "found": "redirected", "free": "rejected"})
+            free = self.candidate("free")
+            self.assertEqual((free["verdict"], free["reason"]), ("not_x402", intake_gate.STILL_REFUSED + "根地址是免费网页"))
+            with db.writer() as conn:
+                conn.execute("UPDATE intake_candidates SET state='pending' WHERE id=?", (free["id"],))
+        self.assertEqual({r["url"] for r in self.listings("x402")}, {own, paid})
+        self.assertEqual(json.loads(self.candidate("found")["review_json"])["second"]["reason"], "a free page")
+
     def test_what_is_not_asked_at_its_recorded_resources(self):
         paid = "https://%s.example/v1/pay"
         self.listed("has-one-listed", "https://has-one.example/v1/other")
@@ -1123,6 +1179,28 @@ class RecordedResourceTests(GateTestCase):
         self.site("pkg-mirror", [paid % "pkg-mirror"])
         again = self.review(answers)
         self.assertEqual((again[0]["selected"], again[1], self.candidate("pkg-mirror")["state"]), (0, [], "rejected"))
+
+    def test_another_deployment_is_compared_with_the_resources_of_the_listing_too(self):
+        """2027-01-01: one service on 21 more hosts, each registered at its front page; its listing stands at another
+        of its paid addresses."""
+        def at(host, path):
+            return "https://%s.example%s" % (host, path)
+
+        first = self.listed("kit", at("kit", "/v1/audit"), pay_to=self.PAY_TO)
+        with db.writer() as conn:
+            conn.execute("UPDATE services SET resource_samples=? WHERE id=?", (json.dumps(
+                [{"url": at("kit", "/v1/audit")}, {"url": at("kit", "/v1/preflight")}]), first))
+        answers, words = {}, {at("kit", "/v1/preflight"): "Checks a payment first."}
+        for label in ("kit-2", "shop"):   # verified at the front page, through the descriptor of the site
+            self.site(label, [])
+            answers[at(label, "/")] = dict(self.paid(at(label, "/v1/preflight")), endpoint_http={"get": 200})
+            words[at(label, "/v1/preflight")] = "Checks a payment first."
+        result, _asked, _reviewed = self.review(answers, words, fronts={"shop.example": "200 title a shop"})
+        self.assertEqual((result["write"], result["same_business"]), (1, 1))
+        self.assertEqual({r["url"] for r in self.listings("x402")}, {at("kit", "/v1/audit"), at("shop", "/")})
+        copy = self.candidate("kit-2")
+        self.assertEqual((copy["state"], copy["reason"]), ("rejected", intake_gate.SAME_BUSINESS % (
+            first, at("kit", "/v1/preflight"), intake_gate.PAID_ALIKE)))
 
     def test_where_it_cannot_be_seen_to_be_the_same_business_it_is_listed(self):
         run, go, be = "https://%s.example/v1/run", "https://%s.example/v1/go", "https://%s.example/v1/be"

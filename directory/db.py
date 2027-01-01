@@ -1926,6 +1926,13 @@ def _ensure_unique_slug(conn, table: str, row: dict, identity: str) -> None:
 INTAKE_TABLES = {"x402": "services", "mcp": "mcp_servers", "a2a": "a2a_agents"}
 INTAKE_ADDRESS = {"x402": "url", "mcp": "endpoint_url", "a2a": "endpoint_url"}
 INTAKE_UNREACHABLE_RECHECK = 7 * 86400  # an address that did not answer is looked at again when re-proposed
+# A site without an x402 payment requirement is refused as it was that day. Of 4,744 such sites still without a
+# listing 242 asked for a payment on 2027-01-01: some had begun to sell since, at the very address refused. A
+# crawl that names one again after this long has it asked once more, without the model (intake_gate). Not what a
+# person refused: their reason is often another one (a second deployment of a listed service, a staging host).
+# They come due over the 30 days after that, by their id: 3,000 refusals are of the three days from 12-01.
+INTAKE_REFUSED_RECHECK = 30 * 86400
+INTAKE_NO_PAYMENT = ("not_x402", "not_a_service")  # the verdicts that say so; a takedown or a tunnel stays refused
 
 
 def intake_gate_on(conn) -> bool:
@@ -1981,7 +1988,10 @@ def intake_hold(conn, kind: str, row: dict, now: int, src: tuple, listing_id: in
             return int(target[0])
     reopen = cand["state"] in ("redirected", "error") or (
         cand["state"] == "unreachable" and now - int(cand["reviewed_at"] or 0) >= INTAKE_UNREACHABLE_RECHECK) or (
-        cand["state"] == "rejected" and row.get("source") == "submission")  # crawls skip it; a submission asks again
+        cand["state"] == "rejected" and row.get("source") == "submission") or (  # a submission asks again
+        kind == "x402" and cand["state"] == "rejected" and cand["verdict"] in INTAKE_NO_PAYMENT
+        and '"submission"' not in (cand["sources_json"] or "") and '"resolved_by"' not in (cand["review_json"] or "")
+        and now - int(cand["reviewed_at"] or 0) >= INTAKE_REFUSED_RECHECK + int(cand["id"]) % 30 * 86400)
     same_source = (cand["source"], cand["source_id"]) == (row.get("source"), row.get("source_id"))
     # An approval writes the row of the candidate's own source. Once that source has a listing, another one
     # naming the old address must not put its old row back to review: the listing moved back to it (three
