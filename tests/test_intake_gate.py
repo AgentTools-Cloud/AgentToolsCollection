@@ -1647,6 +1647,35 @@ class X402SubmissionTests(GateTestCase):
         self.assertEqual([r["url"] for r in self.listings("x402")], ["https://paid.example/api"])
         approval.assert_called_once()
 
+    def test_a_submission_of_an_address_another_source_had_proposed_is_finished_with_it(self):
+        """2026-12-29: the address was listed by way of the seller's MCP server; the submission stayed "queued"."""
+        for label, decide, status, mails in (
+                ("listed", lambda cid: intake_gate.write_candidate(cid, verdict="x402"), "approved", 1),
+                ("moved", lambda cid: intake_gate.write_candidate(cid, address="https://moved.example/v1/pay",
+                                                                  verdict="x402"), "approved", 1),
+                ("refused", lambda cid: intake_gate.refuse_candidate(cid, "not_x402", "没有付款要求"), "rejected", 0)):
+            with self.subTest(label=label):
+                url = "https://%s.example/api" % label
+                with self.assertRaises(db.IntakeHeld) as held:
+                    self.propose("x402", _row("x402", label, url))
+                cid = held.exception.candidate_id
+                with db.writer() as conn:
+                    sub_id = db.create_submission(conn, {"name": "Paid", "url": url, "contact": "x@%s.example" % label,
+                                                         "_source": "rest-submit"})
+                verdict = {"status": "verified", "evidence": ["402"], "verified_url": url,
+                           "payment": {"max_amount_usdc": 0.01, "pay_to": "0xabc"}}
+                with (patch.object(jobs.crawlers, "verify_x402", return_value=verdict),
+                      patch.object(jobs.crawlers, "fetch_wellknown_resources", return_value={}),
+                      patch.object(jobs, "cmd_health"),
+                      patch.object(jobs.mailer, "send_admin_notification"),
+                      patch.object(jobs.mailer, "send_approval_email") as approval):
+                    self.assertEqual(jobs.review_submission(sub_id, "auto-review (test)")["status"], "queued_for_review")
+                    decide(cid)
+                row = self.query("SELECT status, note FROM submissions WHERE id=?", (sub_id,))[0]
+                self.assertEqual((row["status"], approval.call_count), (status, mails), row["note"])
+        self.assertEqual({r["url"] for r in self.listings("x402")},
+                         {"https://listed.example/api", "https://moved.example/v1/pay"})
+
 
 def test_mcp_and_a2a_submissions_are_queued(tmp_path, monkeypatch):
     database = tmp_path / "directory.db"

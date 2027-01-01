@@ -578,7 +578,10 @@ def join_candidate(cand_id, listing_id, verdict, reason, review=None, usage=None
                          [*values.values(), int(listing_id)])
             _mark(conn, cand_id, "redirected", verdict, reason, review, usage, int(listing_id))
             return True
-    return db.with_retry(op)
+    joined = db.with_retry(op)
+    if joined:
+        _settle_attached(cand_id)
+    return joined
 
 
 # ---------------------------------------------------------------- one business, one listing
@@ -1055,6 +1058,33 @@ def _submission_id(cand):
     return None
 
 
+def _settle_attached(cand_id, refused=None):
+    """Finish the submissions that came in for the address while another source's proposal of it was waiting.
+
+    db.intake_hold keeps them among the sources of the candidate and the submission says "queued"; the review
+    finished only the submission a candidate was made from. 2026-12-29: a seller submitted an MCP server and, 29
+    seconds later, the x402 address that server had named. The address was listed, the submission stayed queued
+    and the seller was told nothing. Listed now: its own approval finds the listing and writes to the submitter.
+    `refused`: the reason, when the address is not listed."""
+    with closing(db.connect(read_only=True)) as conn:
+        cand = dict(conn.execute("SELECT * FROM intake_candidates WHERE id=?", (cand_id,)).fetchone())
+        waiting = []
+        for src in json.loads(cand["sources_json"] or "[]"):
+            sub_id = _submission_id(dict(cand, source=src[0], source_id=src[1])) if len(src) > 1 else None
+            if sub_id is not None and conn.execute("SELECT 1 FROM submissions WHERE id=? AND status='queued'",
+                                                   (sub_id,)).fetchone():
+                waiting.append(sub_id)
+    for sub_id in waiting:
+        def op(sub_id=sub_id):
+            with db.writer() as conn:
+                db.mark_submission(conn, sub_id, "rejected" if refused else "pending",
+                                   note=refused or "intake review approved")
+        db.with_retry(op)
+        if not refused:
+            from . import jobs
+            jobs.review_submission(sub_id, "intake-review")
+
+
 def _mark(conn, cand_id, state, verdict, reason, review, usage, listing_id=None):
     conn.execute(
         "UPDATE intake_candidates SET state=?,verdict=?,reason=?,review_json=?,tokens_in=COALESCE(tokens_in,0)+?,"
@@ -1129,6 +1159,7 @@ def write_candidate(cand_id, *, address=None, verdict=None, reason=None, review=
     if sub_id is not None and listing_id is None:
         from . import jobs  # the submission's own approval lists it and sends its confirmation
         jobs.review_submission(sub_id, "intake-review")
+    _settle_attached(cand_id)
     return listing_id
 
 
@@ -1142,8 +1173,10 @@ def refuse_candidate(cand_id, verdict, reason, review=None, usage=None):
             _mark(conn, cand_id, "rejected", verdict, reason, review, usage)
             sub_id = _submission_id(cand)
             if sub_id is not None:
-                db.mark_submission(conn, sub_id, "rejected", note=("收录前审查不收录：%s" % (reason or verdict))[:500])
+                db.mark_submission(conn, sub_id, "rejected", note=note)
+    note = ("收录前审查不收录：%s" % (reason or verdict))[:500]
     db.with_retry(op)
+    _settle_attached(cand_id, refused=note)
 
 
 def drop_candidate(cand_id, rule):
