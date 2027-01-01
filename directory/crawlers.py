@@ -2726,9 +2726,10 @@ def _challenge_payment(response, url: str,
 
 
 def challenge_facts(response) -> dict[str, Any]:
-    """The x402 version and resource description a 402 challenge states: the v2
-    PAYMENT-REQUIRED header first, then a JSON body (v2 `resource.description`,
-    v1 `accepts[].description`). Keys are present only when stated."""
+    """The x402 version, resource description and service name a 402 challenge states:
+    the v2 PAYMENT-REQUIRED header first, then a JSON body (v2 `resource.description`
+    and `resource.serviceName`, v1 `accepts[].description`). Keys are present only when
+    stated."""
     facts: dict[str, Any] = {}
     try:
         header = _decode_payment_required_header(getattr(response, "headers", None))
@@ -2753,6 +2754,9 @@ def challenge_facts(response) -> dict[str, Any]:
                          and a["description"].strip()), None)
         if "description" not in facts and isinstance(text, str) and text.strip():
             facts["description"] = text.strip()[:600]
+        name = resource.get("serviceName") if isinstance(resource, dict) else None
+        if "service_name" not in facts and isinstance(name, str) and name.strip():
+            facts["service_name"] = " ".join(name.split())[:120]
         if "bazaar" not in facts:
             from . import bazaar
             declared = bazaar.extract(obj)

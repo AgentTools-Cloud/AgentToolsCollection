@@ -971,6 +971,7 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
         return 0
 
     declared_seen: dict[int, dict] = {}
+    named_seen: dict[int, str] = {}
 
     def _ask_listing_address(r, row):
         from . import cards
@@ -1044,6 +1045,8 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
         now = int(time.time())
         if res.get("bazaar"):
             declared_seen[int(r["id"])] = {crawlers._bazaar_mod.key(r["url"]): res["bazaar"]}
+        if res.get("service_name"):
+            named_seen[int(r["id"])] = res["service_name"]
         return (h,
                 (h, now, res["latency_ms"], res["http_status"], x, conf,
                  res.get("x402_version"), res.get("description"), r["id"]),
@@ -1092,6 +1095,8 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
                 )
                 for current, text in described:
                     db.describe_by_challenge(c, current, text)
+                c.executemany("UPDATE services SET challenge_name=? WHERE id=?",
+                              [(named_seen[i], i) for i in accepted if i in named_seen])
                 _record_failures(c, "services", accepted, now)
                 c.executemany(
                     "INSERT INTO health_history "
@@ -1107,6 +1112,15 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
         checked += len(batch)
         log.info("health progress: checked=%d/%d ok=%d degraded=%d down=%d",
                  checked, len(rows), n_ok, n_degraded, n_down)
+
+    def _name():
+        with db.writer() as c:
+            db.set_change_source(c, "official:x402-probe")
+            return len(db.name_by_challenge(c, ids=[r["id"] for r in rows]))
+    try:
+        log.info("health: %d listing(s) named as their own 402 names them", db.with_retry(_name))
+    except Exception as e:  # noqa: BLE001 - the health job goes on without it
+        log.warning("naming by the 402 failed: %r", e)
 
     # What the probes above leave open about the listing address itself (an MCP handshake at another
     # address, an answer to HEAD): ask it the way the call example does.

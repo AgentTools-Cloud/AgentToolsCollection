@@ -1021,6 +1021,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             # What the endpoint's own 402 challenge states (daily health probe).
             "ALTER TABLE services ADD COLUMN x402_version INTEGER",
             "ALTER TABLE services ADD COLUMN challenge_description TEXT",
+            "ALTER TABLE services ADD COLUMN challenge_name TEXT",
             # Links the owner adds (official site, docs, related listings); crawls never write them.
             "ALTER TABLE services ADD COLUMN links TEXT",
             "ALTER TABLE mcp_servers ADD COLUMN links TEXT",
@@ -6551,6 +6552,60 @@ def describe_by_challenge(conn: sqlite3.Connection, existing, text: str | None) 
     conn.execute("UPDATE services SET description=? WHERE id=?", (text, existing["id"]))
     mark_official(conn, "services", existing["id"], ("description",))
     return True
+
+
+_GENERIC_NAMES = frozenset("a an and api apis app agent agents content data demo endpoint example for mcp of paid protected "
+                           "resource resources server service services test the to tool tools with x402".split())
+
+
+def _host_named(name, host: str) -> bool:
+    bare = re.sub(r"^https?://", "", (name or "").strip().lower())
+    return " " not in bare and bare.split("/")[0].removeprefix("www.") == host.removeprefix("www.")
+
+
+def _names_a_service(name: str, host: str, resources: int) -> bool:
+    """Whether a stated name is one of the service and tells more than the host: not a host, an identifier, a
+    generic word, or a slug the host contains already ("hdx" at hdx.example.workers.dev). On a site with more paid
+    resources a name that has no word of the host is taken for the one resource's ("Factorial" at
+    combinatorics.example.com)."""
+    words = re.findall(r"[^\W_]+", name.lower())
+    told = [w for w in words if w not in _GENERIC_NAMES]
+    if not 3 <= len(name) <= 80 or not told:
+        return False
+    if " " not in name and ("_" in name or "://" in name or re.fullmatch(r"[\w-]+(\.[\w-]+)+/?", name)):
+        return False
+    plain = re.sub(r"[^a-z0-9]", "", host)
+    if resources > 1 and not any(len(w) >= 3 and w in plain for w in told):
+        return False
+    return name != name.lower() or " " in name or "".join(words) not in plain
+
+
+def name_by_challenge(conn: sqlite3.Connection, ids=None) -> list:
+    """Name the x402 listings that have only their host for a name as their own 402 names the service
+    (`resource.serviceName`, kept by the health check). `ids`: only these. Returns the ids named.
+
+    A name that two hosts under one parent domain state is the seller's, not the service's ("Locus x402 Services" on
+    each host of paywithlocus.com), and the hosts tell those listings apart better. 2027-01-01: 3,533 of 12,251
+    verified listings in service were named by their host; 116 of 300 asked state a name."""
+    from urllib.parse import urlsplit
+    rows, hosts = [], {}
+    for row in conn.execute("SELECT id, url, name, challenge_name, resource_count, owner_edited FROM services "
+                            "WHERE COALESCE(challenge_name,'')<>''").fetchall():
+        host = (urlsplit(row["url"] or "").hostname or "").lower()
+        stated = plain_text(row["challenge_name"]).strip()
+        key = (stated.casefold(), host.partition(".")[2])
+        hosts.setdefault(key, set()).add(host)
+        rows.append((row, host, stated, key))
+    wanted, named = None if ids is None else {int(i) for i in ids}, []
+    for row, host, stated, key in rows:
+        if ((wanted is not None and row["id"] not in wanted) or '"name"' in (row["owner_edited"] or "")
+                or not _host_named(row["name"], host) or len(hosts[key]) > 1
+                or not _names_a_service(stated, host, _as_int(row["resource_count"]) or 0)):
+            continue
+        conn.execute("UPDATE services SET name=? WHERE id=?", (stated, row["id"]))
+        mark_official(conn, "services", row["id"], ("name",))
+        named.append(row["id"])
+    return named
 
 
 def apply_listing_edits(conn: sqlite3.Connection, kind: str, listing_id: int,

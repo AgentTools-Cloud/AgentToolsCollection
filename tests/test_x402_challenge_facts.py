@@ -51,6 +51,10 @@ class ChallengeFacts(unittest.TestCase):
         self.assertEqual(crawlers.challenge_facts(answer(body=V1)),
                          {"x402_version": 1, "description": "Weather by city"})
 
+    def test_the_service_is_named_in_the_resource(self):
+        named = dict(V2, resource=dict(V2["resource"], serviceName="  Page \n Reader "))
+        self.assertEqual(crawlers.challenge_facts(answer(header=named))["service_name"], "Page Reader")
+
     def test_nothing_stated_gives_nothing(self):
         self.assertEqual(crawlers.challenge_facts(answer(body={"error": "pay first"})), {})
         broken = httpx.Response(402, headers={"PAYMENT-REQUIRED": "not base64!"},
@@ -154,6 +158,56 @@ class Description(_TempDB):
         for text in ("Payment of 0.005000 USDC on Base to 0x" + "ab" * 20, "Paid resource", "GET /v1/agent-repos",
                      "Route"):
             self.assertEqual(self.health(text), "Data & utilities")
+
+
+class Name(_TempDB):
+    """A listing that has only its host for a name is named as its own 402 names the service."""
+
+    def listing(self, host, name=None, **columns):
+        with db.writer() as c:
+            _, sid = db.upsert_service(c, {"slug": host, "name": name or host, "url": "https://%s/api/read" % host,
+                                           "source": "test", "source_id": host, "health": "unknown"})
+            for column, value in columns.items():
+                c.execute("UPDATE services SET %s=? WHERE id=?" % column, (value, sid))
+        return sid
+
+    def health(self, stated):
+        """One pass in which each host's 402 names the service as given."""
+        def probe(url, *args, **kwargs):
+            out = {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True, "x402_version": 2}
+            name = stated.get(url.split("/")[2])
+            return dict(out, service_name=name) if name else out
+
+        with db.writer() as c:
+            c.execute("UPDATE services SET health='unknown'")
+        with patch.object(jobs.crawlers, "probe_health", side_effect=probe), \
+                patch.object(jobs, "cmd_address_check"), patch.object(jobs, "cmd_ownership_recheck"), \
+                patch.object(jobs, "cmd_rescore"), patch.object(jobs, "_maintain_down_since"):
+            jobs.cmd_health(only_unknown=True)
+        return {r["slug"]: r["name"] for r in self.q("SELECT slug, name FROM services")}
+
+    def test_it_is_named_once_and_a_directory_does_not_take_it_back(self):
+        self.listing("api.tides.test")
+        self.listing("www.reader.test", name="https://reader.test")
+        self.listing("named.test", name="Named by its source")
+        self.listing("owned.test", owner_edited='["name"]')
+        stated = {"api.tides.test": "Tides &amp; Currents", "www.reader.test": "PageReader", "named.test": "Other",
+                  "owned.test": "Somebody Else"}
+        want = {"api.tides.test": "Tides & Currents", "www.reader.test": "PageReader",
+                "named.test": "Named by its source", "owned.test": "owned.test"}
+        self.assertEqual(self.health(stated), want)
+        self.listing("api.tides.test")   # the source crawled again knows the host only
+        self.assertEqual(self.health({}), want)
+
+    def test_a_name_that_says_no_more_than_the_host_is_not_used(self):
+        stated = {"hdx.sheets.workers.test": "hdx", "one.test": "other.host.test", "two.test": "lp_range_optimizer",
+                  "three.test": "x402 Protected Content", "four.test": "ab", "a.pay.test": "Pay Services",
+                  "b.pay.test": "Pay Services", "c.shop.test": "Pay Services", "maths.test": "Factorial",
+                  "tax-calc.test": "US Tax Calculators"}
+        for host in stated:
+            self.listing(host, **({"resource_count": 5} if host in ("maths.test", "tax-calc.test") else {}))
+        self.assertEqual({host: name for host, name in self.health(stated).items() if host != name},
+                         {"c.shop.test": "Pay Services", "tax-calc.test": "US Tax Calculators"})
 
 
 class Approval(_TempDB):
