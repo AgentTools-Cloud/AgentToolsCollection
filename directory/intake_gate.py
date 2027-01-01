@@ -28,6 +28,12 @@ where every proposed address keeps one row and its outcome. This job decides the
   source recorded on that site are asked as well, and when one verifies the listing is written at that
   address, no model call (recorded_resource). Sources that name single resources are kept one row per site,
   registered at the site root; a free root without a descriptor was refused although the site sells.
+- an x402 site whose registered address is not what it sells (2027-01-01): the second reviewer probes the paid
+  address the site names, and when the verifier confirms it there the listing is written at that address
+  (found_resource). Before, 57 such sites had been refused and others waited for a person.
+- what neither reviewer settles is probed once more when they are done, minutes later (2027-01-01): confirmed,
+  it is written. Otherwise, unless one of them did take it for the service or someone submitted it, it is set
+  aside as "unreachable" for a week, or refused when the second one is certain that it is not MCP or A2A (decide).
 - a verified x402 proposal is listed once per business (2026-12-19; the owner's rule the same day: different
   businesses are listed separately). It is refused, without a model call, only when a listing on another host
   is seen to be the same business: the same seller, the same path, the same words about itself in its 402
@@ -55,7 +61,7 @@ from contextlib import closing
 from urllib.parse import urljoin, urlsplit
 
 from . import agent_review as ar
-from . import crawlers, db, ingestion, notices, popularity, public_http, source_lifecycle
+from . import bazaar, crawlers, db, ingestion, notices, popularity, public_http, source_lifecycle
 
 log = logging.getLogger(__name__)
 ACTOR = "agent:intake"
@@ -120,7 +126,7 @@ Worth checking: the publisher's documentation naming this address as its A2A end
 Worth checking: the publisher's documentation naming this address as its MCP endpoint. Do not repeat probes that are already in the input.""",
     "x402": """- fetch_page(url): GET a page on the listing's own sites, its source registry page, or GitHub.
 - probe_x402(url, body?): the directory's x402 verifier on a URL; with body, one unpaid POST of that JSON object instead.
-Worth checking: the publisher's documentation naming this URL's method and inputs. Do not repeat checks that are already in the input.""",
+Worth checking: the publisher's documentation naming this URL's method and inputs. When this URL is a free page of a site (a home page, an index, a description) and the page, its documentation or its descriptor names a paid address on the same site, call probe_x402 on one such address too, with the inputs it asks for: the verdict is still about this URL, and the directory lists the site at the address you saw asking for payment. Do not repeat checks that are already in the input.""",
 }
 NAME = {"a2a": "an A2A", "mcp": "an MCP", "x402": "an x402-paid"}
 
@@ -209,6 +215,7 @@ def evidence(cand, row, rec):
 
 RECORDED_MAX = 3  # how many of the resources a source recorded are asked for one candidate
 RECORDED_WRITE = "登记的地址没有确认是 x402；来源记录的付费资源回了合规的 402，按这个地址收录：%s"
+FOUND_WRITE = "登记的地址不是付费接口；审查在同一站点探到的付费资源回了合规的 402，按这个地址收录：%s"
 DESCRIPTOR_WRITE = "登记的地址自己不通（GET 回 %s）；站点描述文件里的付费资源回了合规的 402，按这个地址收录：%s"
 _NOT_REACHED = ("host did not resolve", "no x402 evidence; network errors during probe")
 
@@ -227,10 +234,25 @@ def _not_reached(verify):
     return bool(lines) and all(line.startswith(_NOT_REACHED) for line in lines)
 
 
+def _own_site_address(cand, url):
+    """`url` as another address of the candidate's own site. None for the registered address itself, another
+    site, and anything an address rule refuses (a template, a tunnel, a private host ...)."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        ingestion.validate_endpoint(url.strip())
+        key = db._exact_endpoint(url.strip())
+    except ValueError:  # MetadataValidationError is one
+        return None
+    if not key or _site(key) != _site(cand["address"]) or key.rstrip("/") == cand["address"].rstrip("/"):
+        return None
+    return key
+
+
 def _recorded_addresses(cand, row):
-    """The paid resources the proposing source recorded on the candidate's own site, in its order: not the
-    registered address, nothing an address rule refuses, at most RECORDED_MAX."""
-    site, registered, out = _site(cand["address"]), cand["address"].rstrip("/"), []
+    """The paid resources the proposing source recorded on the candidate's own site, in its order, at most
+    RECORDED_MAX."""
+    out = []
     samples = row.get("resource_samples")
     if isinstance(samples, str):  # the stored row keeps them the way the listing does, as JSON text
         try:
@@ -238,19 +260,26 @@ def _recorded_addresses(cand, row):
         except ValueError:
             samples = None
     for sample in samples if isinstance(samples, list) else []:
-        url = sample.get("url") if isinstance(sample, dict) else sample
-        if not isinstance(url, str) or not url.strip():
-            continue
-        try:
-            ingestion.validate_endpoint(url.strip())
-            key = db._exact_endpoint(url.strip())
-        except ValueError:  # MetadataValidationError is one: a template, a tunnel, a private host ...
-            continue
-        if not key or _site(key) != site or key.rstrip("/") == registered or key in out:
+        key = _own_site_address(cand, sample.get("url") if isinstance(sample, dict) else sample)
+        if key is None or key in out:
             continue
         out.append(key)
         if len(out) == RECORDED_MAX:
             break
+    return out
+
+
+def _found_addresses(cand, trace):
+    """The addresses of the candidate's own site where a probe of the second reviewer read a valid payment
+    requirement, in its order, at most RECORDED_MAX: {address: the body it had sent, or None}."""
+    out = {}
+    for step in trace or []:
+        seen = step.get("result") or {}
+        if step.get("tool") != "probe_x402" or not (seen.get("status") == "verified" or seen.get("x402_valid")):
+            continue
+        key = _own_site_address(cand, seen.get("verified_url") or step.get("url"))
+        if key is not None and len(out) < RECORDED_MAX:
+            out.setdefault(key, step.get("body"))
     return out
 
 
@@ -282,7 +311,50 @@ def recorded_resource(cand, row, rec):
     if (cand["kind"] != "x402" or cand.get("listing_id") or _submitted(cand)
             or _not_reached(rec.get("verify"))):
         return None
-    urls = _recorded_addresses(cand, row)
+    return _ask_for_payment(cand, row, rec, dict.fromkeys(_recorded_addresses(cand, row)))
+
+
+def found_resource(cand, row, rec, trace):
+    """An x402 site nobody recorded a paid resource of, asked at the addresses the second reviewer came across.
+
+    Asked whether a site's free front page is an x402 endpoint, the reviewer rightly says no, and the site was
+    refused or left for a person although that reviewer had read a valid payment requirement at another
+    address of it (2026-12-02 to 2027-01-01: 57 refused sites still without a listing, 42 of them copies of one
+    clock). The verifier is asked at that address, under the same exceptions as recorded_resource, and returns in
+    the same form.
+
+    An address that checks its input before it quotes does not show its price to the verifier's empty request.
+    The reviewer's input got a quote, which names the seller's own example of a call: when that example gets
+    one too it is kept with the listing ("declared"), for the daily checks to send."""
+    if cand["kind"] != "x402" or cand.get("listing_id") or _submitted(cand):
+        return None
+    return _ask_for_payment(cand, row, rec, _found_addresses(cand, trace))
+
+
+def _quoted_with_example(url, body):
+    """(payment, what the seller declares of the call) of an address that quotes once its input is right."""
+    sp = urlsplit(url)
+
+    def post(client, content):
+        r = crawlers._request_same_origin(client, "POST", url, "%s://%s" % (sp.scheme, sp.netloc),
+                                          json_body=content)
+        payment = crawlers._challenge_payment(r, url) if r.status_code == 402 else None
+        return (payment if crawlers._valid_payment(payment) else None), crawlers.challenge_facts(r).get("bazaar")
+
+    try:
+        with public_http.client(timeout=crawlers._VERIFY_TIMEOUT, follow_redirects=False,
+                                headers={"User-Agent": crawlers.UA, "Accept": "application/json"}) as client:
+            example = bazaar.probe_body(post(client, body)[1])
+            if example is None:
+                return None, None
+            return post(client, example)
+    except Exception as exc:  # noqa: BLE001 - not confirmed
+        log.info("x402 example not asked at %s: %s", sp.netloc, type(exc).__name__)
+        return None, None
+
+
+def _ask_for_payment(cand, row, rec, urls):
+    """`urls`: {address: an input that got a quote there, or None}, asked in order until one is confirmed."""
     if not urls:
         return None
     site = _site(cand["address"])
@@ -290,15 +362,22 @@ def recorded_resource(cand, row, rec):
         if _listed_on(conn, site):
             return None
     out = {"asked": [], "address": None}
-    for url in urls:
+    for url, body in urls.items():
         verify = ar._verify(url)
         out["asked"].append({"url": url, "status": verify.get("status"),
                              "checked": [str(e)[:200] for e in (verify.get("evidence") or [])[:4]]})
         if _not_reached(verify):
             break  # the host stopped answering: the other resources would wait for the same timeouts
         address = verify.get("verified_url") if verify.get("status") == "verified" else None
+        declared = None
+        if address is None and isinstance(body, dict):
+            payment, declared = _quoted_with_example(url, body)
+            if payment:
+                address, verify = url, {"payment": payment}
         if not address or _site(address) != site or not _writable(row, address):
             continue
+        if declared:
+            out["declared"] = {bazaar.key(url): declared}
         out["address"] = db._exact_endpoint(address)
         out["payment"] = _terms(verify.get("payment"))
         rec["recorded_verify"] = verify
@@ -374,6 +453,20 @@ def _place(cand, row, rec, confirmed):
         return False
     rec["place"] = {"paid": recorded["address"], "address": recorded["address"],
                     "payment": (rec.get("recorded_verify") or {}).get("payment"), "registered_get": status}
+    return True
+
+
+def _place_found(cand, row, rec, trace):
+    """The same for what the second reviewer came across (found_resource)."""
+    found = found_resource(cand, row, rec, trace)
+    if not found:
+        return False
+    rec["found"] = found
+    if not found["address"]:
+        return False
+    rec["place"] = {"paid": found["address"], "address": found["address"], "declared": found.get("declared"),
+                    "payment": (rec.get("recorded_verify") or {}).get("payment"),
+                    "registered_get": ((rec.get("verify") or {}).get("endpoint_http") or {}).get("get")}
     return True
 
 
@@ -761,6 +854,12 @@ def decide(kind, first, second, problem, quiet=None, parked=False):
         return "unreachable"
     if sure and v2 == v1 == "not_" + kind:
         return "refuse"
+    # The first reviewer, who has no tools, could not tell; the second looked it up and is certain. On 19
+    # mornings to 2026-12-30 a person settled 34 such MCP and A2A rows and listed none. An x402 site is set
+    # aside instead: asked again in a week without the model, and it may sell by then.
+    if (sure and v2 == "not_" + kind and v1 == "undecidable" and second["confidence"] == "high"
+            and kind != "x402" and not parked):
+        return "refuse"
     # The reviewers did not settle it. When nothing answers at the address and the second reviewer did not find
     # the service there either, a person has nothing more to go on: it waits as unreachable and is looked at
     # again in a week (12-17: 19 of the day's 31 unsettled proposals on a public address, all set aside by hand,
@@ -769,7 +868,12 @@ def decide(kind, first, second, problem, quiet=None, parked=False):
     # now: a notice that the product was withdrawn beside a descriptor the site still serves, a parked domain,
     # a hosting platform's "no such app" page (12-18: 121 such rows came back for a person in one night and all
     # went back to unreachable, as 123 had on 12-10).
-    return "unreachable" if (quiet or parked) and v2 != kind else "manual"
+    # And for one that neither reviewer took for the service (2027-01-01), mostly a host that turns programs
+    # away or a site whose front page is free. Those a person did list had answered when asked again or sold at
+    # another address, and the run looks for both itself now before it sets a row aside. Where the first one
+    # did take it for the service, a person looks: of 47 such MCP rows 28 were listed.
+    unfound = {v1, v2} <= {"not_" + kind, "unreachable", "undecidable"}
+    return "unreachable" if v2 != kind and (quiet or parked or unfound) else "manual"
 
 
 # ---------------------------------------------------------------- nothing answers
@@ -779,6 +883,8 @@ GONE = (404, 410)
 STILL_SILENT = "一周后重查，地址上仍然没有服务应答（%s）；不交模型审，继续按连不上保留"
 NOTHING_THERE = "地址上没有服务应答（%s），审查也没有认定它是这类端点，按连不上保留。审查意见：%s"
 STILL_NOT_IT = "一周后重查，地址上有应答，但审查仍没有认定它是这类端点；继续按连不上保留。审查意见：%s"
+UNSETTLED = "地址上有应答，审查没有认定它是这类端点，目录再探一次也没有确认；先放着，一周后来源再报时重查。审查意见：%s"
+AGAIN_WRITE = "目录自己的探测已确认（审查之后再探的一次；第一次没有确认）"
 UNCHANGED = "一周后重查，探测看到的和上次一样；不交模型审，继续按连不上保留。上次的理由："
 _X402_NOTHING = re.compile(r"host did not resolve|no x402 evidence; network errors during probe$|"
                            r"no /\.well-known/x402 and no 402 challenge from endpoint$|"
@@ -929,14 +1035,17 @@ def _mark(conn, cand_id, state, verdict, reason, review, usage, listing_id=None)
 
 
 def write_candidate(cand_id, *, address=None, verdict=None, reason=None, review=None, usage=None,
-                    actor=ACTOR, model=None, payment=None):
+                    actor=ACTOR, model=None, payment=None, declared=None):
     """Write an approved candidate, at `address` when the review found the service there.
     Returns the listing id (None for an x402 submission, which its own approval finishes).
 
     `payment`: the terms the verifier read at the paid address. They are kept with a new x402 listing whose
     source names no payee (only one source does): the daily pass tells the same seller on a site by the payee
     stored with the listing, and until it has written one itself it took the paid address of a listing at a
-    site root for a new service and proposed it (427 such pairs by 12-19); same_business looks there too."""
+    site root for a new service and proposed it (427 such pairs by 12-19); same_business looks there too.
+
+    `declared`: how the seller's 402 says its address is called ({address: declaration}). The daily checks
+    send its example to an address that checks its input before it quotes."""
     usage = usage or {}
     sub_id = None
 
@@ -963,6 +1072,8 @@ def write_candidate(cand_id, *, address=None, verdict=None, reason=None, review=
                 row["payment"] = payment
             row["_intake_approved"] = True
             _created, listing_id = UPSERT[kind](conn, row)
+            if declared:
+                db.merge_service_declarations(conn, int(listing_id), declared, "challenge")
             for src in json.loads(cand["sources_json"] or "[]"):
                 if isinstance(src, list) and src and src[0]:
                     db._record_source(conn, kind, int(listing_id), tuple((src + [None, None])[:3]))
@@ -1084,7 +1195,8 @@ def run(limit=300, workers=4):
             count("errors")
             return None
 
-    def apply(cand, decision, verdict_obj, review, usage, address=None, payment=None, listing=None):
+    def apply(cand, decision, verdict_obj, review, usage, address=None, payment=None, listing=None,
+              declared=None):
         verdict = (verdict_obj or {}).get("verdict")
         reason = (verdict_obj or {}).get("reason")
         if not _still_pending(cand["id"]):
@@ -1097,7 +1209,7 @@ def run(limit=300, workers=4):
             elif decision == "write":
                 listing_id = write_candidate(cand["id"], address=address, verdict=verdict, reason=reason,
                                              review=review, usage=usage, model=model if usage else None,
-                                             payment=payment)
+                                             payment=payment, declared=declared)
                 if listing_id is not None:  # None: an x402 submission, probed by its own approval
                     with lock:
                         written[cand["kind"]].append(listing_id)
@@ -1110,49 +1222,61 @@ def run(limit=300, workers=4):
             decision = "error"
         count(decision)
 
+    def settle(cand, rec, payload, said=None, usage=None):
+        """Write what the directory's own probe confirmed. `said`: the reviewers' record when it was confirmed
+        only after they were asked, with the `usage` of asking them."""
+        said, usage = said or {}, usage or {}
+        confirmed = AGAIN_WRITE if said else "目录自己的探测已确认"
+        place = rec.get("place")
+        if place is None:  # MCP, A2A; an x402 submission or one that moves a listed entry
+            apply(cand, "write", {"verdict": cand["kind"], "reason": confirmed}, dict(said, evidence=payload), usage)
+            return
+        found, recorded = rec.get("found"), rec.get("recorded")
+        seen = {"FOUND": found} if found else {"RECORDED": recorded} if recorded else {}
+        with _PLACING:  # one x402 listing at a time: the next proposal is compared with what this one wrote
+            try:
+                site = site_listing(cand, place)
+                held = None if site else business_hold(cand, place)
+            except Exception as exc:  # noqa: BLE001 - retried next run
+                log.warning("intake business check failed for #%s: %s", cand["id"], type(exc).__name__)
+                count("errors")
+                return
+            if site:  # another address of a site whose seller is listed: recorded there, not listed twice
+                count("same_site")
+                seen["SITE"] = {"listing": int(site["id"]), "listed_at": site["url"], "address": place["paid"],
+                                "payment": _terms(place["payment"])}
+                apply(cand, "join", {"verdict": cand["kind"], "reason": SAME_SITE % (int(site["id"]), site["url"])},
+                      dict(said, evidence=dict(payload, **seen)), usage, address=place["paid"],
+                      listing=int(site["id"]))
+                return
+            if held:
+                seen["BUSINESS"] = dict(held, address=place["paid"], payment=_terms(place["payment"]))
+            if not (held or {}).get("same"):
+                reason = confirmed
+                if found:  # the registered address is not what is paid for; the reviewer came across what is
+                    count("found")
+                    reason = FOUND_WRITE % place["paid"]
+                elif recorded:  # the registered address did not verify, a recorded resource did
+                    count("recorded")
+                    reason = RECORDED_WRITE % place["paid"]
+                elif place["address"]:  # verified through the descriptor, and the registered address is broken
+                    count("descriptor")
+                    reason = DESCRIPTOR_WRITE % (place["registered_get"], place["paid"])
+                    seen["PLACED"] = {"address": place["paid"], "registered_get": place["registered_get"],
+                                      "payment": _terms(place["payment"])}
+                apply(cand, "write", {"verdict": cand["kind"], "reason": reason},
+                      dict(said, evidence=dict(payload, **seen)), usage, address=place["address"],
+                      payment=place["payment"], declared=place.get("declared"))
+                return
+        count("same_business")  # the same business on another host: not listed a second time
+        apply(cand, "refuse", {"verdict": SAME_BUSINESS_VERDICT, "reason": SAME_BUSINESS % (
+            held["same"], held["url"], held["how"])}, dict(said, evidence=dict(payload, **seen)), usage)
+
     def review(item):
         cand, row, rec, confirmed, payload = item
         if confirmed:
             count("confirmed")
-            place = rec.get("place")
-            if place is None:  # MCP; an x402 submission or one that moves a listed entry
-                apply(cand, "write", {"verdict": cand["kind"], "reason": "目录自己的探测已确认"}, {"evidence": payload}, {})
-                return
-            recorded = rec.get("recorded")
-            seen = {"RECORDED": recorded} if recorded else {}
-            with _PLACING:  # one x402 listing at a time: the next proposal is compared with what this one wrote
-                try:
-                    site = site_listing(cand, place)
-                    held = None if site else business_hold(cand, place)
-                except Exception as exc:  # noqa: BLE001 - retried next run
-                    log.warning("intake business check failed for #%s: %s", cand["id"], type(exc).__name__)
-                    count("errors")
-                    return
-                if site:  # another address of a site whose seller is listed: recorded there, not listed twice
-                    count("same_site")
-                    seen["SITE"] = {"listing": int(site["id"]), "listed_at": site["url"], "address": place["paid"],
-                                    "payment": _terms(place["payment"])}
-                    apply(cand, "join", {"verdict": cand["kind"], "reason": SAME_SITE % (int(site["id"]), site["url"])},
-                          {"evidence": dict(payload, **seen)}, {}, address=place["paid"], listing=int(site["id"]))
-                    return
-                if held:
-                    seen["BUSINESS"] = dict(held, address=place["paid"], payment=_terms(place["payment"]))
-                if not (held or {}).get("same"):
-                    reason = "目录自己的探测已确认"
-                    if recorded:  # the registered address did not verify, a recorded resource did
-                        count("recorded")
-                        reason = RECORDED_WRITE % place["paid"]
-                    elif place["address"]:  # verified through the descriptor, and the registered address is broken
-                        count("descriptor")
-                        reason = DESCRIPTOR_WRITE % (place["registered_get"], place["paid"])
-                        seen["PLACED"] = {"address": place["paid"], "registered_get": place["registered_get"],
-                                          "payment": _terms(place["payment"])}
-                    apply(cand, "write", {"verdict": cand["kind"], "reason": reason},
-                          {"evidence": dict(payload, **seen)}, {}, address=place["address"], payment=place["payment"])
-                    return
-            count("same_business")  # the same business on another host: not listed a second time
-            apply(cand, "refuse", {"verdict": SAME_BUSINESS_VERDICT, "reason": SAME_BUSINESS % (
-                held["same"], held["url"], held["how"])}, {"evidence": dict(payload, **seen)}, {})
+            settle(cand, rec, payload)
             return
         settled = apify_decision(cand)
         if settled:
@@ -1190,16 +1314,33 @@ def run(limit=300, workers=4):
         tokens(result["usage"])
         decision = decide(cand["kind"], result["first"], result["second"], result["problem"], quiet, parked)
         verdict_obj = result["second"]
-        if decision == "unreachable" and (verdict_obj or {}).get("verdict") != "unreachable":
-            said = (verdict_obj or {}).get("reason") or "无"
-            if _submitted(cand):
-                decision = "manual"  # someone asked for this listing: a person looks before it is set aside
-            elif quiet:  # kept under the verdict the weekly look without the model goes by (_parked)
-                verdict_obj = {"verdict": "unreachable", "reason": NOTHING_THERE % (quiet, said)}
-            else:  # looked at again and not found: it keeps the verdict it waited under
-                verdict_obj = {"verdict": cand["verdict"], "reason": STILL_NOT_IT % said}
         record = {"evidence": payload, "first": result["first"], "second": result["second"],
                   "trace": result["trace"], "problem": result["problem"]}
+        if decision != "write" and _place_found(cand, row, rec, result["trace"]):
+            settle(cand, rec, payload, record, result["usage"])
+            return
+        if decision == "manual" or decision == "unreachable" and not (quiet or parked):
+            # Asked once more, minutes after the first time, before it is set aside or left for a person: a
+            # host that was asleep, overloaded or limiting requests then is what most of them were.
+            again = probe(cand)
+            if again and again[3]:
+                count("again")
+                settle(cand, again[2], again[4], record, result["usage"])
+                return
+        if decision == "refuse" and rec.get("found"):
+            decision = "unreachable"  # it asked the reviewer for a payment, and not the verifier just now
+        unsettled = decision == "unreachable" and (verdict_obj or {}).get("verdict") != "unreachable"
+        if _submitted(cand) and (unsettled or decision == "refuse"
+                                 and (result["first"] or {}).get("verdict") != verdict_obj["verdict"]):
+            decision = "manual"  # someone asked for this listing: a person looks before it is turned down
+        elif unsettled:
+            said = (verdict_obj or {}).get("reason") or "无"
+            if quiet:  # kept under the verdict the weekly look without the model goes by (_parked)
+                verdict_obj = {"verdict": "unreachable", "reason": NOTHING_THERE % (quiet, said)}
+            elif parked:  # looked at again and not found: it keeps the verdict it waited under
+                verdict_obj = {"verdict": cand["verdict"], "reason": STILL_NOT_IT % said}
+            else:
+                verdict_obj = {"verdict": "unreachable", "reason": UNSETTLED % said}
         if decision == "unreachable" and seen is not None:
             record["seen"] = seen
         apply(cand, decision, verdict_obj, record, result["usage"])

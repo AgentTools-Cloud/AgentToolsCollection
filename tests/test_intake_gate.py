@@ -554,13 +554,12 @@ class RunTests(GateTestCase):
               patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
             result = intake_gate.run(limit=10, workers=1)
         self.assertEqual(reviewed, ["public"])
-        self.assertEqual((result["unroutable"], result["unreachable"], result["manual"], result["tokens_in"]),
-                         (1, 1, 1, 50))
+        self.assertEqual((result["unroutable"], result["unreachable"], result["tokens_in"]), (1, 2, 50))
         cands = {c["id"]: c for c in self.candidates()}
         parked = cands[ids["nullrouted"]]
         self.assertEqual((parked["state"], parked["verdict"], parked["reason"], parked["tokens_in"]),
                          ("unreachable", "unreachable", intake_gate.UNROUTABLE, 0))
-        self.assertEqual(cands[ids["public"]]["state"], "manual")
+        self.assertEqual(cands[ids["public"]]["reason"], intake_gate.UNSETTLED % "无")
 
     def test_what_a_run_writes_gets_its_first_health_probe(self):
         for label in ("ok", "also", "dead"):
@@ -669,7 +668,7 @@ class RunTests(GateTestCase):
               patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
             result = intake_gate.run(limit=10, workers=2)
         self.assertEqual(sorted(reviewed), ["elsewhere", "moved", "switched-off", "unreadable"])
-        self.assertEqual((result["apify"], result["write"], result["refuse"], result["manual"]), (2, 1, 1, 4))
+        self.assertEqual((result["apify"], result["write"], result["refuse"], result["unreachable"]), (2, 1, 1, 4))
         states = {c["address"].split("--")[-1].split(".")[0]: (c["state"], c["verdict"]) for c in self.candidates()}
         self.assertEqual(states["serves-mcp"], ("redirected", "mcp"))  # written at the declared path
         self.assertEqual(states["plain-http"], ("rejected", "not_mcp"))
@@ -768,9 +767,17 @@ class RunTests(GateTestCase):
         self.assertEqual(decide("x402", {"verdict": "x402"}, {"verdict": "x402", "confidence": "high"},
                                 "address_not_confirmed"), "manual")
         self.assertEqual(decide("mcp", {"verdict": "not_mcp"}, {"verdict": "undecidable", "confidence": "high"}, None),
-                         "manual")
+                         "unreachable")
         self.assertEqual(decide("a2a", {"verdict": "refused"}, {"verdict": "refused", "confidence": "high"}, None),
                          "manual")
+        # The first reviewer could not tell, the second looked it up (2027-01-01): certain, it counts as both.
+        unsure, no = {"verdict": "undecidable"}, {"verdict": "not_a2a", "confidence": "high"}
+        self.assertEqual(decide("a2a", unsure, no, None), "refuse")
+        self.assertEqual(decide("a2a", unsure, dict(no, confidence="medium"), None), "unreachable")
+        self.assertEqual(decide("a2a", unsure, no, None, parked=True), "unreachable")
+        self.assertEqual(decide("x402", unsure, {"verdict": "not_x402", "confidence": "high"}, None), "unreachable")
+        self.assertEqual(decide("mcp", {"verdict": "mcp"}, dict(unsure, confidence="medium"), None), "manual")
+        self.assertEqual(decide("mcp", unsure, None, None), "manual")  # the second reviewer gave no answer
 
     def test_nothing_answering_and_no_reviewer_finding_the_service_waits_as_unreachable(self):
         decide = intake_gate.decide
@@ -779,7 +786,7 @@ class RunTests(GateTestCase):
         unsure = ({"verdict": "mcp"}, {"verdict": "undecidable", "confidence": "low"})
         found = ({"verdict": "not_mcp"}, {"verdict": "mcp", "confidence": "low"})
         self.assertEqual(decide("x402", *split, None, "没有连上"), "unreachable")
-        self.assertEqual(decide("x402", *split, None, None), "manual")  # something answers: a person looks
+        self.assertEqual(decide("x402", *split, None, None), "unreachable")  # nor where something answers
         self.assertEqual(decide("mcp", *unsure, None, quiet), "unreachable")
         self.assertEqual(decide("mcp", *unsure, None, None), "manual")
         self.assertEqual(decide("mcp", *unsure, "claim_not_in_trace", quiet), "unreachable")
@@ -803,7 +810,7 @@ class RunTests(GateTestCase):
               patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
               patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
             result = intake_gate.run(limit=10, workers=1)
-        self.assertEqual((result["unreachable"], result["manual"]), (1, 2))
+        self.assertEqual((result["unreachable"], result["manual"]), (2, 1))
         cands = {c["id"]: c for c in self.candidates()}
         parked = cands[ids["split"]]
         # kept as "unreachable", the verdict the weekly look without the model goes by; the reviewer's words stay
@@ -811,8 +818,45 @@ class RunTests(GateTestCase):
         self.assertTrue(intake_gate._parked(parked))
         self.assertEqual(parked["reason"], intake_gate.NOTHING_THERE % (quiet, "its docs name another path"))
         self.assertEqual(json.loads(parked["review_json"])["second"]["verdict"], "not_mcp")
-        self.assertEqual((cands[ids["answers"]]["state"], cands[ids["answers"]]["verdict"]), ("manual", "not_mcp"))
+        answers = cands[ids["answers"]]
+        self.assertEqual((answers["state"], answers["verdict"], answers["reason"]),
+                         ("unreachable", "unreachable", intake_gate.UNSETTLED % "its docs name another path"))
         self.assertEqual(cands[ids["asked"]]["state"], "manual")  # submitted: a person looks before it is set aside
+
+    def test_it_is_asked_once_more_before_it_is_set_aside_or_left_for_a_person(self):
+        """2026-12-31: a host answering 503 or nothing at the first probe and initialize minutes later was left for a
+        person, who asked it once more and listed it."""
+        said = {"found": ({"verdict": "undecidable"}, {"verdict": "mcp", "confidence": "high"}),
+                "unsure": ({"verdict": "undecidable"}, {"verdict": "undecidable", "confidence": "medium"})}
+        for label in ("found-up", "found-silent", "unsure-up", "unsure-walled"):
+            with self.assertRaises(db.IntakeHeld):
+                self.propose("mcp", _row("mcp", label))
+        asked = []
+
+        def collect(cand):
+            row = intake_gate._review_row(cand)
+            asked.append(row["name"])
+            up = row["name"].endswith("-up") and asked.count(row["name"]) == 2
+            init = {"http": 200} if up else {"http": 403 if row["name"].startswith("unsure") else 503}
+            return row, {"id": cand["id"], "endpoint_url": cand["address"], "init": init}, up
+
+        def full_review(cand, row, rec, payload):
+            first, second = said[row["name"].split("-")[0]]
+            return {"first": first, "second": second, "trace": [], "turns": 1, "problem": None,
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+
+        with (patch.object(intake_gate, "collect", collect), patch.object(intake_gate, "full_review", full_review),
+              patch.object(intake_gate, "address_facts", return_value={"host": "x"}),
+              patch.object(intake_gate.ar, "config", return_value=("", "", "test-model"))):
+            result = intake_gate.run(limit=10, workers=1)
+        self.assertEqual({name: asked.count(name) for name in asked}, dict.fromkeys(asked, 2))
+        self.assertEqual((result["again"], result["write"], result["manual"], result["unreachable"]), (2, 2, 1, 1))
+        rows = {c["address"].split("//")[1].split(".")[0]: c for c in self.candidates()}
+        self.assertEqual({k: v["state"] for k, v in rows.items()}, {
+            "found-up": "approved", "unsure-up": "approved", "found-silent": "manual", "unsure-walled": "unreachable"})
+        self.assertEqual(rows["found-up"]["reason"], intake_gate.AGAIN_WRITE)
+        kept = json.loads(rows["found-up"]["review_json"])
+        self.assertEqual((kept["second"]["verdict"], kept["evidence"]["replies"]["S1"]["http_status"]), ("mcp", 200))
 
     def test_an_mcp_address_that_is_gone_is_not_written_on_the_model_s_word(self):
         decide = intake_gate.decide
@@ -852,7 +896,7 @@ class RecordedResourceTests(GateTestCase):
         _gate_on()
         return listing_id
 
-    def review(self, answers, said=None, workers=1, fronts=None):
+    def review(self, answers, said=None, workers=1, fronts=None, trace=()):
         asked, reviewed, self.words_asked = [], [], []
 
         def verify(url, well_known=None):
@@ -869,7 +913,7 @@ class RecordedResourceTests(GateTestCase):
         def full_review(cand, row, rec, payload):
             reviewed.append((cand["address"], rec.get("recorded"), "RECORDED" in payload))
             no = {"verdict": "not_x402", "confidence": "high"}
-            return {"first": no, "second": no, "trace": [], "turns": 1, "problem": None,
+            return {"first": no, "second": no, "trace": list(trace), "turns": 1, "problem": None,
                     "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
 
         with (patch.object(intake_gate.ar, "_verify", verify), patch.object(intake_gate, "full_review", full_review),
@@ -924,6 +968,68 @@ class RecordedResourceTests(GateTestCase):
         self.assertEqual({r[1]["address"] for r in reviewed}, {None})
         self.assertEqual((result.get("recorded", 0), result["refuse"]), (0, 2))
         self.assertEqual(self.listings("x402"), [])
+
+    def test_a_site_is_written_at_the_paid_address_the_reviewer_came_across(self):
+        """2027-01-01: 57 sites were refused although the second reviewer's own probe had read a valid 402 there."""
+        def seen(url, **result):
+            return {"id": "T1", "tool": "probe_x402", "url": url, "result": result}
+
+        paid = "https://shop.example/v1/pay"
+        trace = [seen("https://shop.example/", status="rejected"),
+                 {"id": "T2", "tool": "fetch_page", "url": "https://shop.example/docs", "result": {"status": 200}},
+                 seen("https://elsewhere.example/v1/pay", status="verified", verified_url="https://elsewhere.example/v1/pay"),
+                 seen("https://shop.example/v1/free", status="uncertain", verified_url=None),
+                 seen(paid, status="verified", verified_url=paid),
+                 seen("https://gone.example/v1/pay", status="verified", verified_url="https://gone.example/v1/pay")]
+        self.site("shop", [])
+        self.site("gone", [])   # asked again by the verifier, its address does not confirm
+        result, asked, _reviewed = self.review({paid: self.paid(paid)}, trace=trace)
+        self.assertEqual(sorted(asked), ["https://gone.example/", "https://gone.example/v1/pay", "https://shop.example/", paid])
+        self.assertEqual((result["found"], result["write"], result["unreachable"], result["tokens_in"]), (1, 1, 1, 100))
+        (listing,) = self.listings("x402")
+        cand = self.candidate("shop")
+        self.assertEqual((listing["url"], cand["state"], cand["listing_id"], cand["reason"], cand["tokens_in"]),
+                         (paid, "redirected", listing["id"], intake_gate.FOUND_WRITE % paid, 50))
+        kept = json.loads(cand["review_json"])
+        self.assertEqual((kept["second"]["verdict"], len(kept["trace"])), ("not_x402", 6))   # what was said stays on record
+        self.assertEqual(kept["evidence"]["FOUND"]["address"], paid)
+        self.assertEqual(self.candidate("gone")["state"], "unreachable")   # not turned down for good
+        # nobody is asked about it again, and a second site address is not listed beside it
+        self.assertEqual(self.propose("x402", _row("x402", "shop", "https://shop.example/", source="cdp-bazaar")),
+                         (False, listing["id"]))
+
+    def test_a_paid_address_that_checks_its_input_keeps_the_seller_s_example(self):
+        """The verifier's empty request never reaches such a 402: the reviewer's input did, and the 402 names an
+        example. It is kept with the listing, for the daily checks, when it gets a quote as well."""
+        url, example, sent = "https://shop.example/v1/scan", {"files": ["a.py"]}, []
+        terms = {"x402Version": 2, "resource": {"url": url}, "accepts": [
+            {"scheme": "exact", "network": "eip155:8453", "amount": "20000", "payTo": self.PAY_TO,
+             "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "maxTimeoutSeconds": 60}],
+            "extensions": {"bazaar": {"info": {"input": {
+                "type": "http", "method": "POST", "bodyType": "json", "body": example}}, "schema": {"type": "object"}}}}
+        quotes = [True]
+
+        def handle(request):
+            body = json.loads(request.content)
+            sent.append(body)
+            ok = body.get("files") and (quotes[0] or body != example)
+            return httpx.Response(402 if ok else 400, json=terms if ok else {"error": "files: required"}, request=request)
+
+        trace = [{"id": "T1", "tool": "probe_x402", "url": url, "body": {"files": ["x"]}, "result": {"http": 402, "x402_valid": True}}]
+        self.site("shop", [])
+        with patch.object(intake_gate.public_http, "client",
+                          side_effect=lambda **kw: httpx.Client(transport=httpx.MockTransport(handle), **kw)):
+            quotes[0] = False   # its own example is refused: the daily checks could not read the price
+            self.assertEqual(intake_gate._quoted_with_example(url, {"files": ["x"]})[0], None)
+            quotes[0] = True
+            del sent[:]
+            result, _asked, _reviewed = self.review({}, trace=trace)
+        self.assertEqual(sent, [{"files": ["x"]}, example])
+        self.assertEqual((result["found"], result["write"]), (1, 1))
+        (listing,) = self.query("SELECT url, declared, payment FROM services")
+        self.assertEqual(listing["url"], url)
+        self.assertEqual(json.loads(listing["declared"])[url]["decl"]["body"], example)
+        self.assertEqual(json.loads(listing["payment"])["pay_to"], self.PAY_TO)
 
     def test_what_is_not_asked_at_its_recorded_resources(self):
         paid = "https://%s.example/v1/pay"
