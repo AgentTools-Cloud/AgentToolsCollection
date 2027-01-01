@@ -1400,6 +1400,23 @@ class RecordedResourceTests(GateTestCase):
         self.assertEqual(self.propose("x402", dict(row)), (False, first))
         self.assertEqual((len(self.listings("x402")), len(self.candidates())), (1, 1))
 
+    def test_what_the_listing_of_the_site_does_not_say_of_itself_the_proposal_tells(self):
+        """2027-01-01: aecagents.si came first from a source that knows hosts only, then from one with its name."""
+        listed, other = "https://shop.example/v1/pay", "https://shop.example/v1/other"
+        first = self.listed("shop-listed", listed, pay_to=self.PAY_TO)
+        for name, description, want in (
+                ("shop.example", "x402 provider shop.example (discovery lead: x402lint)", ("The Shop", "Sells things.")),
+                ("Shop & Co", "Real words.", ("Shop & Co", "Real words."))):
+            with self.subTest(name=name):
+                with db.writer() as conn:
+                    conn.execute("DELETE FROM intake_candidates")
+                    conn.execute("UPDATE services SET name=?, description=? WHERE id=?", (name, description, first))
+                self.site("shop-of-%s" % name, [], root=other, name="The Shop", description="Sells things.")
+                result, _asked, _reviewed = self.review({other: self.paid(other)})
+                self.assertEqual(result["join"], 1)
+                (listing,) = self.listings("x402")
+                self.assertEqual((listing["name"], listing["description"]), want)
+
     def test_a_listed_address_under_the_other_scheme_is_not_another_listing_nor_another_resource(self):
         listed, other = "https://shop.example/v1/pay", "http://shop.example/v1/pay"
         first = self.listed("shop-listed", listed, pay_to=self.PAY_TO)

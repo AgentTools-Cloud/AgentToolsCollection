@@ -2224,6 +2224,8 @@ def upsert_service(conn: sqlite3.Connection, row: dict) -> tuple:
             row["resource_count"] = existing["resource_count"]
             row["resource_samples"] = existing["resource_samples"]
         row["quality"] = _keep_external_quality(row.get("quality"), existing["quality"])
+        for field, value in known_words(existing, row).items():
+            row[field] = value  # a source that knows only the host does not take away what another one told
         _keep_live_quote(row, existing)
         _restore_owner_edits(row, existing)
         row["slug"] = existing["slug"]  # the page keeps its address when a source renames or moves the listing
@@ -6561,6 +6563,19 @@ _GENERIC_NAMES = frozenset("a an and api apis app agent agents content data demo
 def _host_named(name, host: str) -> bool:
     bare = re.sub(r"^https?://", "", (name or "").strip().lower())
     return " " not in bare and bare.split("/")[0].removeprefix("www.") == host.removeprefix("www.")
+
+
+def known_words(known, row) -> dict:
+    """The name and description of `known` where `row`, about the same x402 address or site, has only its host for
+    a name or a filler for a description."""
+    from urllib.parse import urlsplit
+    known, row = dict(known), dict(row)
+    out, host = {}, (urlsplit(row.get("url") or "").hostname or "").lower()
+    if _NO_DESCRIPTION.match(row.get("description") or "") and not _NO_DESCRIPTION.match(known.get("description") or ""):
+        out["description"] = known["description"]
+    if _host_named(row.get("name"), host) and known.get("name") and not _host_named(known["name"], host):
+        out["name"] = known["name"]
+    return out
 
 
 def _names_a_service(name: str, host: str, resources: int) -> bool:

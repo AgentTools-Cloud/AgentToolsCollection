@@ -146,6 +146,12 @@ class Description(_TempDB):
                 self.assertEqual(self.crawl(nothing), "Read one page as Markdown")
                 self.assertEqual(self.health("Read one page as &lt;Markdown&gt;"), "Read one page as <Markdown>")
 
+    def test_a_source_that_lost_its_words_does_not_take_them_back(self):
+        self.crawl("Reads pages for agents.")
+        for nothing in (None, "", "Paid API listed on verantis", "Crypto & on-chain"):
+            self.assertEqual(self.crawl(nothing), "Reads pages for agents.")
+        self.assertEqual(self.crawl("Reads pages and PDF files."), "Reads pages and PDF files.")
+
     def test_a_real_description_stays(self):
         self.crawl("Reads pages for agents.")
         self.assertEqual(self.health("Read one page as Markdown"), "Reads pages for agents.")
@@ -196,7 +202,8 @@ class Name(_TempDB):
         want = {"api.tides.test": "Tides & Currents", "www.reader.test": "PageReader",
                 "named.test": "Named by its source", "owned.test": "owned.test"}
         self.assertEqual(self.health(stated), want)
-        self.listing("api.tides.test")   # the source crawled again knows the host only
+        for host in ("api.tides.test", "named.test"):   # a source crawled again that knows the host only
+            self.listing(host)
         self.assertEqual(self.health({}), want)
 
     def test_a_name_that_says_no_more_than_the_host_is_not_used(self):

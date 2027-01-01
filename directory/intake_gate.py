@@ -561,8 +561,12 @@ def join_candidate(cand_id, listing_id, verdict, reason, review=None, usage=None
             except ValueError:
                 official = set()
             paid = address or cand["address"]
+            row = json.loads(cand["row_json"])
+            if not listing["owner_verified"]:
+                # The source that came first may have known only the host.
+                told = db.known_words(row, listing)
+                values.update({k: v for k, v in told.items() if '"%s"' % k not in (listing["owner_edited"] or "")})
             if not listing["owner_verified"] and "resource_samples" not in official:
-                row = json.loads(cand["row_json"])
                 values["resources_text"] = db.resources_text(
                     (listing["resources_text"] or "").splitlines()
                     + [{"url": paid, "description": " ".join(
