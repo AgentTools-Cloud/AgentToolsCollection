@@ -3600,12 +3600,13 @@ def find_active_retirement(conn, kind: str, slug: str | None = None,
         "ORDER BY r.retired_at DESC" % (every_kind, marks),
         [kind, *_ADDRESS_BLOCKS_EVERY_KIND, *normalized]).fetchall()
     for retirement_id, reason_code in candidates:
-        if reason_code not in _ADDRESS_BLOCKS_EVERY_KIND:
+        if reason_code != "owner_removal_request":
             matched = [url for (url,) in conn.execute(
                 "SELECT normalized_url FROM retired_listing_urls WHERE retirement_id=? "
                 "AND normalized_url IN (%s)" % marks, [retirement_id, *normalized])]
-            # A duplicate's or superseded listing's address that a live listing
-            # still uses belongs to that listing; blocking it freezes the survivor.
+            # An address that a live listing still uses belongs to that listing: what a
+            # duplicate shared with its survivor, or a withdrawn listing with another one of
+            # its owner. Blocking it freezes that listing.
             if all(_url_in_live_use(conn, kind, url) for url in matched):
                 continue
         return conn.execute("SELECT * FROM retired_listings WHERE id=?",

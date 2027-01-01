@@ -215,12 +215,12 @@ def _operation_ready(conn, user_id, credential_id):
 
 
 def _assert_unshared_identity(conn, kind, row, active=True):
-    for value in db._retirement_urls(kind, row):
-        for other_kind, (table, columns) in db._RETIREMENT_TABLES.items():
-            other = db._find_exact_endpoint_row(conn, table, columns, value,
-                                               exclude_id=row["id"] if active and other_kind == kind else None)
-            if other is not None:
-                raise LifecycleBlocked("shared_endpoint")
+    # A withdrawal leaves an address to the other listings that use it (db.find_active_retirement), so only a restored
+    # listing needs its own address free. On 2027-01-01, 271 of 995 verified listings shared one (an x402 entry
+    # names the MCP server next to it) and their owners were refused the withdrawal.
+    if not active and db._find_exact_endpoint_row(conn, db._KIND_TABLE[kind], (db._PRIMARY_ENDPOINT[kind],),
+                                                  _address(row, kind)) is not None:
+        raise LifecycleBlocked("shared_endpoint")
     identities = _source_identities(conn, kind, row) if active else {
         (str(row["source"]), str(row["source_id"]))} if row.get("source") and row.get("source_id") else set()
     for source, identity in identities:

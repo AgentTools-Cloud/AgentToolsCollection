@@ -1412,13 +1412,46 @@ class OwnerLifecycleTests(OwnershipFixture):
             lifecycle.retire("x402", "owned-lifecycle", self.uid,
                              self.state()["version"], self.request_id)
 
-    def test_shared_endpoint_requires_staff_review(self):
+    def test_a_withdrawal_leaves_an_address_to_the_other_listings_that_use_it(self):
+        ping, mcp = "https://owned.example/ping", "https://owned.example/mcp"
+        others = ((db.upsert_mcp_server, "mcp_servers", {"endpoint_url": mcp}),
+                  (db.upsert_a2a_agent, "a2a_agents", {"endpoint_url": ping}),
+                  (db.upsert_service, "services", {"url": "https://owned.example/pong", "mcp_url": mcp}))
+
+        def read(conn, description):
+            for write, _table, addresses in others:
+                write(conn, {"slug": "other", "name": "Other", "source": "fixture", "source_id": "other",
+                             "description": description, **addresses})
+
         with db.writer() as conn:
-            db.upsert_mcp_server(conn, {"slug": "protocol-peer", "name": "Peer",
-                                       "endpoint_url": "https://owned.example/ping", "source": "fixture"})
+            conn.execute("UPDATE services SET mcp_url=? WHERE id=?", (mcp, self.lid))
+            read(conn, "First read")
+        version = self.retire_fixture()
+        with db.writer() as conn:
+            read(conn, "Read again")
+            for _write, table, _addresses in others:
+                self.assertEqual([row[0] for row in conn.execute("SELECT description FROM " + table)], ["Read again"])
+            with self.assertRaises(db.RetiredListingError):
+                db.upsert_service(conn, {"slug": "again", "name": "Again", "url": ping, "source": "later",
+                                         "source_id": "again"})
+        with patch.object(lifecycle, "observe_restore", return_value=self.restoration_observation()):
+            lifecycle.restore("x402", "owned-lifecycle", self.uid, version, "2234567890abcdef1234567890abcdef")
+        self.assertEqual(self.state()["status"], "active")
+
+    def test_an_address_nothing_else_uses_is_blocked_for_every_protocol(self):
+        self.retire_fixture()
+        with db.writer() as conn, self.assertRaises(db.RetiredListingError):
+            db.upsert_mcp_server(conn, {"slug": "later", "name": "Later", "endpoint_url": "https://owned.example/ping",
+                                        "source": "later", "source_id": "later"})
+
+    def test_a_source_entry_of_two_listings_requires_staff_review(self):
+        with db.writer() as conn:
+            _, other = db.upsert_service(conn, {"slug": "other", "name": "Other", "url": "https://owned.example/pong",
+                                                "source": "other", "source_id": "other"})
+            conn.execute("INSERT INTO listing_sources(kind,listing_id,source,source_id,first_seen,last_seen) "
+                         "VALUES('x402',?,'fixture','owned-lifecycle',1,1)", (other,))
         with self.assertRaises(lifecycle.LifecycleBlocked) as caught:
-            lifecycle.retire("x402", "owned-lifecycle", self.uid,
-                             self.state()["version"], self.request_id)
+            lifecycle.retire("x402", "owned-lifecycle", self.uid, self.state()["version"], self.request_id)
         self.assertEqual(caught.exception.code, "shared_endpoint")
 
     def test_staff_retirement_cannot_be_restored_through_owner_entry(self):
