@@ -264,7 +264,8 @@ class CrawlWithSourcesTests(_TempDB):
         self.assertTrue(meta["is_full"])
         with db.writer() as c:
             c.execute("DELETE FROM mcp_servers")
-        with patch.object(code_mcp, "fetch_all", side_effect=AssertionError("no fetch")):
+        with patch.object(code_mcp, "fetch_all", side_effect=AssertionError("no fetch")), \
+                patch("directory.code_classify.configured", return_value=False):
             jobs.cmd_crawl_code(from_file=os.path.join(d, files[0]))
         self.assertIn(("github", "acme/saved"), self._rows())
 

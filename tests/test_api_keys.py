@@ -174,6 +174,12 @@ claimed = raw().execute(
     "SELECT endpoint_url, name FROM mcp_servers WHERE owner_verified=1 LIMIT 1"
 ).fetchone()
 if claimed:
+    from directory import routes  # noqa: E402
+
+    async def not_looked_up(url):
+        return None
+
+    routes._require_public_url = not_looked_up   # it resolves the host; the release gate runs without a network
     r = c.post("/api/v1/mcp/submit",
                json={"url": claimed[0], "name": "ANONYMOUS OVERWRITE",
                      "contact": "someone@example.com"})
