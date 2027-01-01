@@ -133,6 +133,21 @@ def cover_left_address(conn, kind, listing_id, old_endpoint_url):
     return added
 
 
+def _card_holder(conn, card_url):
+    """The one listing whose agent card is the file at `card_url`; None when none or several have it."""
+    key = db._exact_endpoint(card_url or '')
+    if not key:
+        return None
+    keys = set(db._slash_variants(key))
+    clause, params = db._authority_prefix('card_url', key)
+    holders = [held for held in conn.execute(f'SELECT * FROM a2a_agents WHERE {clause} ORDER BY id', params)
+               if db._exact_endpoint(held['card_url'] or '') in keys]
+    if len(holders) != 1:
+        return None
+    db.assert_listing_not_retired(conn, 'a2a', dict(holders[0]))
+    return holders[0]
+
+
 def _card_holder_of_site_root(conn, endpoint, card_url):
     """The one listing that holds a site's own agent card, when the address reported is that site's root.
 
@@ -151,16 +166,7 @@ def _card_holder_of_site_root(conn, endpoint, card_url):
         return None
     key = db._exact_endpoint(card_url or '')
     site_card = db._exact_endpoint(urlunsplit((parts.scheme, parts.netloc, '/.well-known/agent-card.json', '', '')))
-    if not key or key != site_card:
-        return None
-    keys = set(db._slash_variants(key))
-    clause, params = db._authority_prefix('card_url', key)
-    holders = [held for held in conn.execute(f'SELECT * FROM a2a_agents WHERE {clause} ORDER BY id', params)
-               if db._exact_endpoint(held['card_url'] or '') in keys]
-    if len(holders) != 1:
-        return None
-    db.assert_listing_not_retired(conn, 'a2a', dict(holders[0]))
-    return holders[0]
+    return _card_holder(conn, key) if key and key == site_card else None
 
 
 def _reviewed_alias_target(conn, kind, table, ih, eh, legacy_eh=None):
@@ -246,6 +252,12 @@ def upsert_listing(conn, kind, row):
             target = db._find_exact_endpoint_row(conn, table, ('endpoint_url',), endpoint)
     created = False
     if target is None:
+        # wellknown.network also names agents by the address of their card file. A card is no endpoint: the row is
+        # the listing made from that card. 2027-01-01: 4 of the 6 rows held that day, two of them for a card under
+        # the agent's own path (/gridtrader/.well-known/agent-card.json), found their listing like this.
+        named = _card_holder(conn, endpoint) if kind == 'a2a' else None
+        if named is not None and all(owner['id'] == named['id'] for owner in owners):
+            return False, int(named['id'])
         # Do not let generic source/card matching silently mutate another
         # endpoint. Existing multi-endpoint entities require an explicit target.
         if owners:

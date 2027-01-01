@@ -1074,6 +1074,22 @@ class WellknownBindingTests(TemporaryDatabaseTestCase):
                                      card_url=holder["card_url"]), "wellknown_synthetic_card_collision")
         self.assertEqual(self.listings("a2a")[0]["id"], lid)
 
+    def test_a_reported_card_file_is_the_listing_made_from_that_card(self):
+        from directory.wellknown import _agent_card_url
+        cards = ("https://agent.example/.well-known/agent-card.json",
+                 "https://market.example/gridtrader/.well-known/agent-card.json")   # the host has a card of its own
+        for n, card in enumerate(cards):
+            self.seed("a2a", _row("a2a", f"agent-{n}", card.split(".well-known")[0] + "a2a", source="agenstry", card_url=card))
+        before, sources = self.listings("a2a"), self.sources()
+        rows = [_row("a2a", f"by-card-{n}", card, source="wellknown", card_url=_agent_card_url(card))
+                for n, card in enumerate(cards)]
+        self.assert_result(self.ingest_wellknown("a2a", rows), updated=2)
+        self.assertEqual((self.listings("a2a"), self.sources(), self.bindings(), self.issues()), (before, sources, [], []))
+        # An upstream agent that is listed already does not become another one by naming that one's card.
+        other = _row("a2a", "other", "https://other.example/a2a", source="wellknown", card_url="https://other.example/card.json")
+        self.bind("a2a", other)
+        self.assert_hold("a2a", dict(other, endpoint_url=cards[0], card_url=cards[0]), "wellknown_new_endpoint_requires_review")
+
     def test_missing_upstream_identity_is_rejected_without_listing_or_binding(self):
         for kind in ("mcp", "a2a"):
             with self.subTest(kind=kind):
