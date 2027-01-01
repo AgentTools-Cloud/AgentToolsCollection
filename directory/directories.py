@@ -187,11 +187,17 @@ def fetch_402index(page_size: int = 200, gap: float = 0.7) -> list:
     resources: list = []
     partial = None
     for flt in INDEX402_SLICES:
+        # By cursor: since 2026-12-31 an offset over 10,000 is refused, and a slice holds more (44,821 then).
+        at = [""]
+
+        def follow(data, _page, _n, at=at):
+            at[0] = data.get("next_cursor") or ""
+            return not at[0]
+
         try:
             rows = _paginate(
                 "402index", INDEX402_API, lambda d: d.get("services"),
-                lambda p, flt=flt: {**flt, "limit": page_size, "offset": p * page_size},
-                lambda d, p, n: (p + 1) * page_size >= (d.get("total") or 0),
+                lambda p, flt=flt, at=at: {**flt, "limit": page_size, "cursor": at[0]}, follow,
                 gap, max_pages=400)
         except PartialCrawl as e:
             rows, partial = e.items, f"{flt}: {e.reason}"

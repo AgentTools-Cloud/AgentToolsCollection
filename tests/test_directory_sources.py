@@ -94,6 +94,20 @@ class FetcherTests(OfflineCase):
         ]}])
         self.assertEqual([r["description"] for r in rows], ["Paid API listed on verantis", "Data & utilities"])
 
+    def test_402index_is_walked_by_cursor(self):
+        asked = []
+
+        def api(_client, _url, params, _gap):
+            asked.append(params)
+            n = int(params["cursor"] or 0)
+            found = [{"id": str(n), "url": "https://s%d.example/x" % n}] if params.get("source") == "self-registered" else []
+            return page("services", found, total=None, next_cursor=str(n + 1) if found and n < 2 else None)
+        with patch.object(d, "_get_json", side_effect=api), patch.object(d.time, "sleep"):
+            rows = d.fetch_402index()
+        self.assertEqual([r["url"] for r in rows], ["https://s0.example", "https://s1.example", "https://s2.example"])
+        self.assertEqual([p["cursor"] for p in asked if p.get("source") == "self-registered"], ["", "1", "2"])
+        self.assertFalse([p for p in asked if "offset" in p])   # over 10,000 it is refused
+
     def test_partial_page_failure_raises_partial(self):
         def boom(*a, **k):
             raise RuntimeError("503")
