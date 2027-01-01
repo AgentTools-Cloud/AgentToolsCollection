@@ -10,6 +10,8 @@ from contextlib import closing
 from unittest.mock import patch
 
 import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from directory import crawlers, db, jobs, listing_readiness as L  # noqa: E402
@@ -215,6 +217,43 @@ class Name(_TempDB):
             self.listing(host, **({"resource_count": 5} if host in ("maths.test", "tax-calc.test") else {}))
         self.assertEqual({host: name for host, name in self.health(stated).items() if host != name},
                          {"c.shop.test": "Pay Services", "tax-calc.test": "US Tax Calculators"})
+
+
+class Chains(_TempDB):
+    """A listing is on the chain its own payment terms are on, and its page names each chain once."""
+
+    def test_the_health_job_puts_it_on_the_chain_of_its_terms(self):
+        solana = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+        cases = {"trial.test": (["base-sepolia"], {"network": "base"}, ["base"]),
+                 "silent.test": ([], {"network": "eip155:8453"}, ["base"]),
+                 "both.test": (["eip155:8453"], {"networks": ["eip155:8453", solana]}, ["eip155:8453", "solana"]),
+                 "same.test": (["eip155:8453", "polygon"], {"network": "base"}, ["eip155:8453", "polygon"]),
+                 "testing.test": (["base"], {"network": "eip155:84532"}, ["base"])}
+        with db.writer() as c:
+            for host, (chains, payment, _) in cases.items():
+                db.upsert_service(c, {"slug": host, "name": host, "url": "https://%s/api" % host, "source": "test",
+                                      "source_id": host, "chains": chains, "payment": payment, "health": "unknown"})
+        reply = {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True}
+        with patch.object(jobs.crawlers, "probe_health", return_value=reply), \
+                patch.object(jobs, "cmd_address_check"), patch.object(jobs, "cmd_ownership_recheck"), \
+                patch.object(jobs, "cmd_rescore"), patch.object(jobs, "_maintain_down_since"):
+            jobs.cmd_health(only_unknown=True)
+        self.assertEqual({r["slug"]: json.loads(r["chains"]) for r in self.q("SELECT slug, chains FROM services")},
+                         {host: want for host, (_, _, want) in cases.items()})
+
+    def test_pages_name_each_chain_once(self):
+        from directory import routes
+        given = ["base", "eip155:8453", "solana", "solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp", "eip155:480", "aws:base"]
+        with db.writer() as c:
+            db.upsert_service(c, {"slug": "pay", "name": "Pay", "url": URL, "source": "test", "source_id": "pay",
+                                  "chains": given})
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app)
+        self.assertIn(">Base, Solana, World Chain, aws:base<", client.get("/services/pay").text)
+        card = client.get("/_partials/services").text
+        self.assertEqual([card.count(">%s<" % name) for name in ("Base", "Solana", "World Chain", "eip155:8453")],
+                         [1, 1, 1, 0])
 
 
 class Approval(_TempDB):

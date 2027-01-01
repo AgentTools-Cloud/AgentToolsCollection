@@ -31,6 +31,7 @@ from . import crawlers as directory_crawlers
 from . import jobs as directory_jobs
 from . import resources as directory_resources
 from . import reverify_x402 as directory_reverify
+from . import stats as directory_stats
 from . import mailer as directory_mailer
 from . import limits
 from . import search_terms
@@ -58,6 +59,7 @@ TEMPLATES.env.globals["host_shut_down"] = directory_jobs.host_shut_down
 TEMPLATES.env.filters["ymd"] = lambda ts: (
     time.strftime("%Y-%m-%d", time.gmtime(int(ts))) if ts else "")
 TEMPLATES.env.filters["utc_minute"] = lambda ts: time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))
+TEMPLATES.env.filters["chain_names"] = directory_stats.chain_names
 TEMPLATES.env.globals["now_ts"] = time.time
 
 router = APIRouter()

@@ -145,19 +145,54 @@ def _endpoint_key(url: str) -> str:
     return crawlers._endpoint_url_key(url)
 
 
-def _chain_from_payment(payment: dict | None) -> list:
-    if not payment:
-        return []
+def _payment_networks(payment: dict) -> list:
     networks = payment.get("networks") or payment.get("network") or []
-    if not isinstance(networks, (list, tuple)):
-        networks = [networks]
-    chains = []
-    for value in networks:
-        net = db.network_id(value)
-        chain = "solana" if net.startswith("solana:") else _NETWORKS.get(net, net)
-        if chain and chain not in chains:
-            chains.append(chain)
-    return chains
+    return list(networks) if isinstance(networks, (list, tuple)) else [networks]
+
+
+def _chain(network) -> str:
+    net = db.network_id(network)
+    return "solana" if net.startswith("solana:") else _NETWORKS.get(net, net)
+
+
+def _testnet(network) -> bool:
+    net = db.network_id(network)
+    return net in crawlers._TESTNET_CHAIN_IDS or any(w in net for w in ("sepolia", "devnet", "testnet"))
+
+
+def _chain_from_payment(payment: dict | None) -> list:
+    return list(dict.fromkeys(filter(None, map(_chain, _payment_networks(payment or {})))))
+
+
+def chains_by_terms(conn, ids=None) -> list:
+    """Put the chain an x402 listing's own payment terms are on into its chains. `ids`: only these. Returns the ids
+    changed.
+
+    A 402 stores both at once now. A row whose terms were corrected on their own, or whose source names no chain, kept
+    what it had: on 2027-01-01, 1,208 listings said Base Sepolia over terms on Base and 201 named no chain. Terms on a
+    testnet change nothing."""
+    wanted, changed = None if ids is None else {int(i) for i in ids}, []
+    for row in conn.execute("SELECT id, chains, payment, official_fields FROM services "
+                            "WHERE payment IS NOT NULL").fetchall():
+        if wanted is not None and row["id"] not in wanted:
+            continue
+        try:
+            payment, stored = json.loads(row["payment"]), json.loads(row["chains"] or "[]")
+        except ValueError:
+            continue
+        if (not isinstance(payment, dict) or not isinstance(stored, list)
+                or any(map(_testnet, _payment_networks(payment)))):
+            continue
+        known = {_chain(c) for c in stored}
+        missing = [c for c in _chain_from_payment(payment) if c not in known]
+        if not missing:
+            continue
+        kept = [] if all(map(_testnet, stored)) else stored
+        conn.execute("UPDATE services SET chains=? WHERE id=?", (json.dumps(kept + missing), row["id"]))
+        if '"payment"' in (row["official_fields"] or ""):
+            db.mark_official(conn, "services", row["id"], ("chains",))
+        changed.append(row["id"])
+    return changed
 
 
 def _endpoint_is_x402(task: dict) -> bool:

@@ -67,7 +67,7 @@
   </div>
   <div class="stat-card">
     <div class="text-xs text-slate-500 mb-1">Chains</div>
-    <div class="font-semibold mono text-sm">{{ (svc.chains or [])|join(", ") or "—" }}</div>
+    <div class="font-semibold mono text-sm">{{ svc.chains|chain_names|join(", ") or "—" }}</div>
   </div>
   <div class="stat-card">
     <div class="text-xs text-slate-500 mb-1">Price</div>

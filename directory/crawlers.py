@@ -2478,7 +2478,7 @@ _TESTNET_CHAIN_IDS = {
     "eip155:84532", "84532", "base-sepolia",
     "eip155:11155111", "11155111", "sepolia",
     "eip155:80002", "80002", "amoy",
-    "solana:devnet", "devnet",
+    "solana:devnet", "devnet", "solana:etwtrabzayq6imfeykouru166vu2xqa1",
 }
 
 

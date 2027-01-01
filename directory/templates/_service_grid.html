@@ -53,7 +53,7 @@
     <div class="mt-4 flex flex-wrap items-center gap-2 text-xs">
       {% if svc.grade %}{{ grade_badge(svc.grade) }}<span class="mono text-[11px] text-slate-400">{{ "%.1f"|format(svc.score or 0) }}</span>{% endif %}
       {% if svc.category %}<span class="badge bg-blue-50 text-blue-700 ring-1 ring-blue-100">{{ svc.category }}</span>{% endif %}
-      {% if svc.chains %}{% for chain in svc.chains %}<span class="badge bg-slate-50 text-slate-600 ring-1 ring-slate-200">{{ chain }}</span>{% endfor %}{% endif %}
+      {% for chain in svc.chains|chain_names %}<span class="badge bg-slate-50 text-slate-600 ring-1 ring-slate-200">{{ chain }}</span>{% endfor %}
       {% if svc.price_min is not none %}
         <span class="ml-auto mono text-[12px] text-slate-700 bg-slate-50 ring-1 ring-slate-200 rounded-md px-2 py-1">
           {% if svc.price_max and svc.price_max != svc.price_min %}

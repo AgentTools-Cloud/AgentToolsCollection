@@ -58,6 +58,20 @@ CHAIN_NAMES = {
     "bsc": "BNB Chain", "eip155:196": "X Layer", "xlayer": "X Layer",
     "solana": "Solana", "eip155:5042": "Arc", "eip155:4663": "Robinhood Chain",
     "stripe": "Stripe", "sui": "Sui",
+    "base-mainnet": "Base", "arc": "Arc", "sui:mainnet": "Sui", "solana:mainnet": "Solana",
+    "solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp": "Solana",
+    "eip155:480": "World Chain", "eip155:143": "Monad", "eip155:999": "HyperEVM", "eip155:42220": "Celo",
+    "celo": "Celo", "eip155:1329": "Sei", "eip155:130": "Unichain", "eip155:146": "Sonic",
+    "eip155:42793": "Etherlink", "eip155:8217": "Kaia", "eip155:3338": "peaq", "eip155:24101": "Incentiv",
+    "eip155:100": "Gnosis", "gnosis": "Gnosis",
+    "algorand": "Algorand", "algorand:wghe2pwdvd7s12bl5faop20egyesn73k": "Algorand",
+    "algorand:wghe2pwdvd7s12bl5faop20egyesn73ktic1qzkkit8=": "Algorand",
+    "xrpl": "XRP Ledger", "xrpl:0": "XRP Ledger", "stellar:pubnet": "Stellar", "near:mainnet": "NEAR",
+    "hedera:mainnet": "Hedera", "cardano:mainnet": "Cardano", "nano": "Nano", "nano:mainnet": "Nano",
+    "stacks": "Stacks", "stacks:1": "Stacks", "bsv:mainnet": "BSV", "lightning": "Lightning", "tempo": "Tempo",
+    "eip155:84532": "Base Sepolia", "base-sepolia": "Base Sepolia", "eip155:80002": "Polygon Amoy",
+    "eip155:11155111": "Ethereum Sepolia", "sepolia": "Ethereum Sepolia", "solana:devnet": "Solana Devnet",
+    "solana-devnet": "Solana Devnet", "solana:etwtrabzayq6imfeykouru166vu2xqa1": "Solana Devnet",
 }
 # Internal source ids that are our own crawls, not an outside directory.
 SOURCE_LABELS = {
@@ -66,7 +80,12 @@ SOURCE_LABELS = {
     "submission": "provider submissions",
 }
 TESTNETS = {"eip155:84532", "base-sepolia", "eip155:11155111", "sepolia",
-            "eip155:80002", "solana:devnet", "solana-devnet"}
+            "eip155:80002", "solana:devnet", "solana-devnet", "solana:etwtrabzayq6imfeykouru166vu2xqa1"}
+
+
+def chain_names(chains) -> list[str]:
+    """A listing's networks by name, each once. One that has no name here stays as it was given."""
+    return list(dict.fromkeys(CHAIN_NAMES.get(str(c).strip().lower(), str(c)) for c in chains or []))
 
 
 def _q(conn, sql, args=()):

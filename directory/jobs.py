@@ -1123,6 +1123,16 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
     except Exception as e:  # noqa: BLE001 - the health job goes on without it
         log.warning("naming by the 402 failed: %r", e)
 
+    def _chains():
+        from . import reverify_x402
+        with db.writer() as c:
+            db.set_change_source(c, "official:x402-probe")
+            return len(reverify_x402.chains_by_terms(c, ids=[r["id"] for r in rows]))
+    try:
+        log.info("health: %d listing(s) put on the chain of their own payment terms", db.with_retry(_chains))
+    except Exception as e:  # noqa: BLE001 - the health job goes on without it
+        log.warning("chains by the payment terms failed: %r", e)
+
     # What the probes above leave open about the listing address itself (an MCP handshake at another
     # address, an answer to HEAD): ask it the way the call example does.
     try:
