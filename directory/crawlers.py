@@ -4298,10 +4298,14 @@ def _summarize_tools(tools: list) -> list:
     return out
 
 
-# What is said to the model and not of the server: an order, or how to pay.
+# What is said to the model and not of the server: an order, or how to pay. The directory hands descriptions on to
+# other agents, so an order must not pass for one.
 _TO_THE_MODEL = re.compile(
     r"(?i)\W*(?:(?:you|your|always|never|important|critical|note|warning|do not|don't|please|when|if|before|after|first"
     r"|start|begin|call|ignore|prefer|send|answer|authenticate|authorization|(?:paid|all|every|each) tools?"
+    r"|be (?:terse|concise|brief|direct|careful|sure)|treat|respond|reply|cite|mention|provide|write the|choose the tool"
+    r"|(?:tell|ask|show|inform|remind) (?:the |your )?users?|default:? for|no \S+ (?:api )?key was sent"
+    r"|(?:the|this) (?:assistant|model|agent) (?:should|must)"
     r"|tools advertise|tools?/(?:list|call)|to (?:use|start|begin|preserve)|read /"
     r"|use (?:these|this|it|a tool|tools?|get|post|[a-z0-9]+(?:_[a-z0-9]+)+))\b"
     r"|for [^,.]{1,40}, call\b|系统角色|你|请|务必|必须|始终|当用户)")

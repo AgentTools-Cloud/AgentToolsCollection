@@ -1951,14 +1951,16 @@ def _apply_mcp_official(c, official, now) -> None:
         values = {k: v for k, v in fields.items() if k != "about" and k not in edited}
         text = {k: db.plain_text(v) if k in db.PLAIN_TEXT_FIELDS else v
                 for k, v in values.items() if k in ("name", "description", "homepage_url")}
-        if fields.get("about") and "description" not in edited:
+        if "description" not in fields and "description" not in edited:
             shown = (row["description"] or "").strip()
             try:
                 before = json.loads(row["server_info"] or "{}").get("about")
             except (AttributeError, TypeError, ValueError):
                 before = None
-            if not shown or (before and shown == db.plain_text(before)):
-                text["description"] = db.plain_text(fields["about"])
+            ours = bool(before) and shown == db.plain_text(before)
+            if ours or (fields.get("about") and not shown):
+                # None when the server no longer opens with words that describe it
+                text["description"] = db.plain_text(fields.get("about"))
         if text:
             c.execute("UPDATE mcp_servers SET " + ", ".join(k + "=?" for k in text)
                       + " WHERE id=?", [*text.values(), sid])
