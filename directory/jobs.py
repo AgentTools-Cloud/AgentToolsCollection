@@ -38,7 +38,7 @@ from . import directories as directories_mod
 from . import prowl as prowl_mod
 from . import wellknown as wellknown_mod
 from . import peers as peers_mod
-from . import mcp_auth_discovery, mcp_safety
+from . import mcp_auth_discovery, mcp_safety, mcp_server_card
 
 # agenstry.com reverse-crawl. Its MCP servers come from the export feed
 # ("agenstry-feed"). The anonymous /api/mcp-servers window (50 rows, 48 of
@@ -2013,6 +2013,19 @@ def _record_tool_changes(c, tool_sets, now) -> None:
                       (sid, digest(row["tools_text"]), digest(text), now))
 
 
+def _read_server_card(r, disc: dict, sole: bool, now: int) -> tuple:
+    """(server_card_json, card_tools) to store with a fresh authorization discovery;
+    (None, None) keeps what is stored, when the card could not be read this time."""
+    card = {}
+    if all(disc.get(k) for k in ("challenge", "resource_metadata", "server_metadata")):
+        card = mcp_server_card.read(r["endpoint_url"], sole=sole)
+        if card is None:
+            if not mcp_server_card.moved(r["server_card_json"], r["endpoint_url"]):
+                return None, None
+            card = {}
+    return json.dumps(dict(card, read_at=now), ensure_ascii=False), mcp_server_card.described(card)
+
+
 def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
                    ids=None) -> int:
     """Liveness-probe indexed MCP servers via an `initialize` request.
@@ -2021,7 +2034,8 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
     """
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     sql = ("SELECT id, endpoint_url, name, description, tools_text, tool_count, auth_discovery_checked, "
-           "protocol_version, down_since FROM mcp_servers WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
+           "protocol_version, down_since, server_card_json FROM mcp_servers "
+           "WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
     params: list = []
     if ids is not None:
         ids = [int(i) for i in ids]
@@ -2035,8 +2049,14 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
         sql += f" AND (down_since IS NULL OR down_since > {_qc})"
         if only_unknown:
             sql += " AND (health IS NULL OR health='' OR health='unknown')"
+    by_host: dict[str, set] = {}
     with db.connect(read_only=True) as c:
         rows = list(c.execute(sql, params).fetchall())
+        if rows:
+            for (url,) in c.execute("SELECT endpoint_url FROM mcp_servers WHERE endpoint_url != ''"):
+                at = mcp_server_card.address(url)
+                if at:
+                    by_host.setdefault(at[1], set()).add(at)
     if not rows:
         return 0
     rows = _interleave_by_host(rows)
@@ -2066,32 +2086,39 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
         else:
             tools_json = None
             tools_text = None
+        # Behind a 401 an anonymous client can still read the authorization
+        # discovery and the server card; re-read weekly, and when the listing
+        # has moved; the last result is kept in between.
+        disc = disc_at = card = card_tools = None
+        if res["http_status"] == 401 and (
+                mcp_auth_discovery.due(r["auth_discovery_checked"], r["id"], now)
+                or mcp_server_card.moved(r["server_card_json"], r["endpoint_url"])):
+            try:
+                _wait_for_host(r["endpoint_url"])
+                found = mcp_auth_discovery.check(
+                    r["endpoint_url"], res.get("www_authenticate"), 401)
+                at = mcp_server_card.address(r["endpoint_url"])
+                card, card_tools = _read_server_card(
+                    r, found, bool(at) and len(by_host.get(at[1], ())) == 1, now)
+                disc, disc_at = json.dumps(found), now
+            except Exception:  # noqa: BLE001 - never stop the health run
+                log.exception("mcp auth discovery failed for id=%s", r["id"])
         # Static malware/abuse scan over advertised metadata (no network, no
         # exec). Scan the freshest tools_text we have (this probe's, else the
-        # stored one) together with name+description.
+        # stored one) together with name+description and the declared tools.
         scan = mcp_safety.scan_mcp(
             name=r["name"] or "",
             description=r["description"] or "",
-            tools_text=(tools_text if tools_text is not None else (r["tools_text"] or "")),
+            tools_text=" ".join(x for x in (
+                tools_text if tools_text is not None else r["tools_text"],
+                mcp_server_card.text(card or r["server_card_json"])) if x),
         )
         safety_reasons = json.dumps(scan.to_dict()["reasons"], ensure_ascii=False)
-        # Behind a 401 an anonymous client can still read the authorization
-        # discovery; re-read weekly, the last result is kept in between.
-        disc = disc_at = None
-        if res["http_status"] == 401 and mcp_auth_discovery.due(
-                r["auth_discovery_checked"], r["id"], now):
-            try:
-                _wait_for_host(r["endpoint_url"])
-                disc = json.dumps(mcp_auth_discovery.check(
-                    r["endpoint_url"], res.get("www_authenticate"), 401))
-                disc_at = now
-            except Exception:  # noqa: BLE001 - never stop the health run
-                log.exception("mcp auth discovery failed for id=%s", r["id"])
         info = res.get("server_info")
         upd = (h, now, res["latency_ms"], res["http_status"],
                conf, res.get("tool_count"), tools_json, tools_text,
                scan.verdict, scan.score, safety_reasons,
-               _protocol_version(res, r["protocol_version"]), last_ok, disc, disc_at,
+               _protocol_version(res, r["protocol_version"]), last_ok, disc, disc_at, card, card_tools,
                json.dumps(info, ensure_ascii=False, sort_keys=True)[:2000] if info else None,
                r["id"])
         names = sorted({str(t.get("name") or "") for t in tools if isinstance(t, dict)}) \
@@ -2144,6 +2171,8 @@ def cmd_health_mcp(only_unknown: bool = False, quarantined_only: bool = False,
                     "last_success_at=COALESCE(?, last_success_at), "
                     "auth_discovery_json=COALESCE(?, auth_discovery_json), "
                     "auth_discovery_checked=COALESCE(?, auth_discovery_checked), "
+                    "server_card_json=COALESCE(?, server_card_json), "
+                    "card_tools=COALESCE(?, card_tools), "
                     "server_info=COALESCE(?, server_info) WHERE id=?",
                     updates,
                 )

@@ -80,18 +80,27 @@
 
 {{ measured_section(m.measured) }}
 
-{% if m.measured and m.measured.tools %}
-<section class="svc-card p-6 mb-6" id="tools">
-  <h2 class="text-base font-semibold mb-1">Tools ({{ m.measured.tools_total|num }})</h2>
-  <p class="text-xs text-slate-500 mb-4">As returned by the server's own <span class="mono">tools/list</span> when we called it{% if m.measured.tools_total > m.measured.tools|length %}; first {{ m.measured.tools|length }} shown{% endif %}.</p>
+{% macro tool_list(tools) %}
   <dl class="divide-y divide-slate-100 text-sm">
-    {% for t in m.measured.tools %}
+    {% for t in tools %}
     <div class="py-2 sm:grid sm:grid-cols-3 sm:gap-4">
       <dt class="mono text-slate-900 break-all">{{ t.name }}</dt>
       <dd class="text-slate-600 sm:col-span-2 mt-0.5 sm:mt-0">{{ t.description or "—" }}</dd>
     </div>
     {% endfor %}
   </dl>
+{% endmacro %}
+{% if m.measured and m.measured.tools %}
+<section class="svc-card p-6 mb-6" id="tools">
+  <h2 class="text-base font-semibold mb-1">Tools ({{ m.measured.tools_total|num }})</h2>
+  <p class="text-xs text-slate-500 mb-4">As returned by the server's own <span class="mono">tools/list</span> when we called it{% if m.measured.tools_total > m.measured.tools|length %}; first {{ m.measured.tools|length }} shown{% endif %}.</p>
+  {{ tool_list(m.measured.tools) }}
+</section>
+{% elif m.server_card %}
+<section class="svc-card p-6 mb-6" id="tools">
+  <h2 class="text-base font-semibold mb-1">Tools declared by the publisher ({{ m.server_card.tool_count|num }})</h2>
+  <p class="text-xs text-slate-500 mb-4">From the <a href="{{ m.server_card.url }}" rel="nofollow noopener" class="underline">server card</a> its operator publishes, read on {{ m.server_card.read_at|ymd }}. Not measured: the server requires sign-in, so we could not call <span class="mono">tools/list</span>{% if m.server_card.tool_count > 60 %}; first {{ [m.server_card.tools|length, 60]|min }} shown{% endif %}.</p>
+  {{ tool_list(m.server_card.tools[:60]) }}
 </section>
 {% endif %}
 

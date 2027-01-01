@@ -23,7 +23,7 @@ class DetailNoindexTests(unittest.TestCase):
         cols = "id INTEGER PRIMARY KEY, health TEXT, readiness_grade TEXT, quality_score REAL"
         self.c.executescript(
             f"CREATE TABLE services({cols}, url TEXT);"
-            f"CREATE TABLE mcp_servers({cols}, endpoint_url TEXT);"
+            f"CREATE TABLE mcp_servers({cols}, endpoint_url TEXT, http_status INT, card_tools INT);"
             f"CREATE TABLE a2a_agents({cols}, endpoint_url TEXT, card_url TEXT);")
         self.c.executemany(
             "INSERT INTO mcp_servers(id, health, readiness_grade, quality_score, endpoint_url) "

@@ -85,6 +85,11 @@ def build() -> dict:
                                   "without credentials, for its MCP authorization discovery: the "
                                   "Bearer challenge, protected-resource metadata and "
                                   "authorization-server metadata (GET requests only).",
+            "mcp_server_card": "When that discovery is complete we also read the server card at "
+                               "/.well-known/mcp/server-card.json. If it lists tools and names this "
+                               "endpoint (or no address, on a host with one MCP endpoint), the listing "
+                               "shows them as declared by the publisher and search engines may index "
+                               "the page. They add no readiness points.",
             "refused_probes": "Probes a host refused (HTTP 429, or a 403 that kept us out) are left "
                               "out of uptime.",
             "history_days": {"x402": 90, "mcp": 30, "a2a": 120},

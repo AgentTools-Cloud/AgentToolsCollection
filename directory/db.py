@@ -1018,6 +1018,9 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             # Anonymous MCP authorization discovery of 401 servers (weekly).
             "ALTER TABLE mcp_servers ADD COLUMN auth_discovery_json TEXT",
             "ALTER TABLE mcp_servers ADD COLUMN auth_discovery_checked INTEGER",
+            # Tools the operator declares in its server card, read with it (mcp_server_card).
+            "ALTER TABLE mcp_servers ADD COLUMN server_card_json TEXT",
+            "ALTER TABLE mcp_servers ADD COLUMN card_tools INTEGER",
             # What the endpoint's own 402 challenge states (daily health probe).
             "ALTER TABLE services ADD COLUMN x402_version INTEGER",
             "ALTER TABLE services ADD COLUMN challenge_description TEXT",
@@ -4622,10 +4625,12 @@ def mcp_row_to_dict(row) -> dict:
             d["tools"] = json.loads(d["tools_json"])
         except (TypeError, json.JSONDecodeError):
             pass
-    _sf = _safety_mark(d.get("name"), d.get("description"), d.get("tools_text"))
+    from . import mcp_server_card
+    d.pop("card_tools", None)
+    _sf = _safety_mark(d.get("name"), d.get("description"), " ".join(
+        x for x in (d.pop("tools_text", None), mcp_server_card.text(d.pop("server_card_json", None))) if x))
     if _sf:
         d["safety"] = _sf
-    d.pop("tools_text", None)
     if "auth_discovery_json" in d:
         raw = d.pop("auth_discovery_json")
         try:
@@ -5071,7 +5076,9 @@ def get_mcp_by_slug(conn, slug):
     row = conn.execute("SELECT * FROM mcp_servers WHERE slug=?", (slug,)).fetchone()
     if not row:
         return None
+    from . import mcp_server_card
     out = mcp_row_to_dict(row)
+    out["server_card"] = mcp_server_card.shown(row)
     out["known_listings"] = known_listings(conn, "mcp", int(out["id"]))
     if not _is_code_only(out):
         _attach_readiness(conn, "mcp", out)
@@ -6287,7 +6294,8 @@ _MEASURED_RESET = {
     "mcp": ("health", "health_checked", "latency_ms", "http_status", "tool_count",
             "tools_json", "tools_text", "latency_p95_ms", "quality_score",
             "conformance", "down_since", "last_success_at", "safety_verdict",
-        "safety_score", "safety_reasons", "x402_supported"),
+        "safety_score", "safety_reasons", "x402_supported", "auth_discovery_json",
+            "auth_discovery_checked", "server_card_json", "card_tools"),
     "a2a": ("health", "health_checked", "latency_ms", "conformance",
         "quality_score", "down_since", "last_success_at",
         "x402_supported"),

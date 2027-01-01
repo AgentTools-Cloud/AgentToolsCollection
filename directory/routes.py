@@ -354,8 +354,20 @@ def _retired_response(request: Request, kind: str, slug: str):
     )
 
 
+# What makes a reachable listing worth a search engine's time, in SQL. Our anonymous
+# probe measures neither initialize nor tools/list on an MCP server that always needs
+# sign-in, which caps it at 68 points (C): it also qualifies when its authorization
+# discovery is complete and its own server card describes its tools (card_tools, stored
+# by jobs.cmd_health_mcp).
+_INDEX_READY = {
+    "x402": "readiness_grade IN ('A','B')",
+    "mcp": "(readiness_grade IN ('A','B') OR (http_status=401 AND card_tools>0))",
+    "a2a": "readiness_grade IN ('A','B')",
+}
+
+
 # Detail pages offered to search engines are exactly the sitemap set: reachable,
-# readiness A or B, and the best-scored listing for its endpoint. Every other
+# _INDEX_READY, and the best-scored listing for its endpoint. Every other
 # detail page stays reachable and linkable but asks not to be indexed, so the
 # thin and duplicate pages do not drag down the ones worth indexing.
 _DETAIL_INDEX_SQL = {
@@ -368,14 +380,15 @@ _DETAIL_INDEX_SQL = {
 
 def _detail_noindex(kind: str, listing_id) -> bool:
     table, endpoint, match = _DETAIL_INDEX_SQL[kind]
+    ready = _INDEX_READY[kind]
     try:
         with _conn() as c:
             row = c.execute(
-                f"SELECT health, readiness_grade, COALESCE(quality_score, 0) q, "
+                f"SELECT health, {ready} ready, COALESCE(quality_score, 0) q, "
                 f"{endpoint} ep FROM {table} WHERE id=?", (listing_id,)).fetchone()
             if row is None:
                 return True
-            if row["health"] != "ok" or row["readiness_grade"] not in ("A", "B"):
+            if row["health"] != "ok" or not row["ready"]:
                 return True
             if not row["ep"]:
                 return False
@@ -383,7 +396,7 @@ def _detail_noindex(kind: str, listing_id) -> bool:
             variants = (base, base + "/") * match.count("IN (?, ?)")
             better = c.execute(
                 f"SELECT 1 FROM {table} WHERE {match} AND id != ? AND health='ok' "
-                "AND readiness_grade IN ('A','B') AND (COALESCE(quality_score, 0) > ? "
+                f"AND {ready} AND (COALESCE(quality_score, 0) > ? "
                 "OR (COALESCE(quality_score, 0) = ? AND id < ?)) LIMIT 1",
                 (*variants, listing_id, row["q"], row["q"], listing_id)).fetchone()
             return better is not None
@@ -2891,7 +2904,7 @@ def _sitemap_listing_sql(kind: str) -> str:
         f" SELECT id, slug, updated_at, ROW_NUMBER() OVER ("
         f"  PARTITION BY lower(rtrim(COALESCE({endpoint}, slug), '/'))"
         "   ORDER BY COALESCE(quality_score, 0) DESC, id) AS rn"
-        f" FROM {table} WHERE health='ok' AND readiness_grade IN ('A','B')"
+        f" FROM {table} WHERE health='ok' AND {_INDEX_READY[kind]}"
         ") WHERE rn=1 ORDER BY id")
 
 

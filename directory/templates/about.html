@@ -304,7 +304,10 @@
       scaled to 100. For an MCP server that requires sign-in we check weekly, without
       credentials, what the MCP authorization spec lets any client see; initialize, the
       protocol revision and tools need credentials, so the page marks them as not measured
-      and they score 0. Each page also states the latency band and, for paid listings, the
+      and they score 0. Its operator can still publish the tools in a server card at
+      <span class="mono">/.well-known/mcp/server-card.json</span>: once the authorization
+      discovery passes, the page lists them as declared by the publisher, without points, and
+      search engines may index it. Each page also states the latency band and, for paid listings, the
       <b>payment evidence</b> &mdash; how we learned it accepts payment, strongest first:
       <span class="mono">x402_challenge</span>, <span class="mono">x402_manifest</span>,
       <span class="mono">agent_card</span>, <span class="mono">bazaar_feed</span>,

@@ -16,7 +16,8 @@ class SitemapIndexTests(unittest.TestCase):
         cols = "id INTEGER PRIMARY KEY, slug TEXT, updated_at INT, health TEXT, readiness_grade TEXT, quality_score REAL"
         self.c.executescript(
             f"CREATE TABLE services({cols}, url TEXT);"
-            f"CREATE TABLE mcp_servers({cols}, endpoint_url TEXT, description TEXT, github_stars INT);"
+            f"CREATE TABLE mcp_servers({cols}, endpoint_url TEXT, description TEXT, github_stars INT,"
+            " http_status INT, card_tools INT);"
             f"CREATE TABLE a2a_agents({cols}, endpoint_url TEXT, card_url TEXT);")
         rows = [  # slug, health, grade, quality, url
             ("ok-a", "ok", "A", 80, "https://a.example/x"),
