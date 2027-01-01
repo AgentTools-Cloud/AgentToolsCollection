@@ -1071,12 +1071,17 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
             with db.writer() as c:
                 db.set_change_source(c, "official:x402-probe")
                 accepted = set()
+                described = []
                 snapshots = {row['id']: row for row in batch_rows}
                 for update in updates:
                     listing_id = update[-1]
-                    current = c.execute('SELECT url,call_info FROM services WHERE id=?', (listing_id,)).fetchone()
+                    current = c.execute(
+                        'SELECT id,url,call_info,description,challenge_description,owner_edited,official_fields '
+                        'FROM services WHERE id=?', (listing_id,)).fetchone()
                     if _health_snapshot_matches(snapshots[listing_id], current):
                         accepted.add(listing_id)
+                        if update[-2]:
+                            described.append((current, update[-2]))
                 c.executemany(
                     "UPDATE services SET health=?, health_checked=?, latency_ms=?, "
                     "http_status=?, x402_ok=max(COALESCE(x402_ok,0), ?), "
@@ -1085,6 +1090,8 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
                     "challenge_description=COALESCE(?, challenge_description) WHERE id=?",
                     [update for update in updates if update[-1] in accepted],
                 )
+                for current, text in described:
+                    db.describe_by_challenge(c, current, text)
                 _record_failures(c, "services", accepted, now)
                 c.executemany(
                     "INSERT INTO health_history "

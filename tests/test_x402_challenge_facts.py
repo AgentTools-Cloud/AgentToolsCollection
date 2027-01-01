@@ -108,6 +108,54 @@ class HealthJob(_TempDB):
                          (2, "Read one page as Markdown"))
 
 
+class Description(_TempDB):
+    """A listing that says nothing of what it sells is described by its own 402."""
+
+    def crawl(self, description):
+        with db.writer() as c:
+            db.upsert_service(c, {"slug": "pay", "name": "Pay", "url": URL, "description": description,
+                                  "source": "test", "source_id": "pay"})
+        return self.description()
+
+    def description(self):
+        return self.q("SELECT description FROM services WHERE slug='pay'")[0]["description"]
+
+    def health(self, text):
+        with db.writer() as c:
+            c.execute("UPDATE services SET health='unknown' WHERE slug='pay'")
+        result = {"status": "ok", "latency_ms": 1, "http_status": 402, "x402": True, "x402_version": 2,
+                  "description": text}
+        with patch.object(jobs.crawlers, "probe_health", return_value=result), \
+                patch.object(jobs, "cmd_ownership_recheck"), patch.object(jobs, "cmd_rescore"), \
+                patch.object(jobs, "_maintain_down_since"):
+            jobs.cmd_health(only_unknown=True)
+        return self.description()
+
+    def test_a_directory_that_knows_none_is_filled_in_and_does_not_take_it_back(self):
+        for nothing in (None, "Paid API listed on verantis", "Data & utilities",
+                        "x402 provider pay.example.test (discovery lead: x402lint)"):
+            with self.subTest(nothing=nothing):
+                with db.writer() as c:
+                    c.execute("DELETE FROM services")
+                self.crawl(nothing)
+                self.assertEqual(self.health("Read one page as Markdown"), "Read one page as Markdown")
+                self.assertEqual(self.crawl(nothing), "Read one page as Markdown")
+                self.assertEqual(self.health("Read one page as &lt;Markdown&gt;"), "Read one page as <Markdown>")
+
+    def test_a_real_description_stays(self):
+        self.crawl("Reads pages for agents.")
+        self.assertEqual(self.health("Read one page as Markdown"), "Reads pages for agents.")
+        with db.writer() as c:
+            c.execute("UPDATE services SET description='', owner_edited='[\"description\"]'")
+        self.assertEqual(self.health("Read one page as Markdown"), "")
+
+    def test_a_402_that_describes_the_payment_only_is_no_description(self):
+        self.crawl("Data & utilities")
+        for text in ("Payment of 0.005000 USDC on Base to 0x" + "ab" * 20, "Paid resource", "GET /v1/agent-repos",
+                     "Route"):
+            self.assertEqual(self.health(text), "Data & utilities")
+
+
 class Approval(_TempDB):
     """A listing starts with what its approval saw. 2026-12-22: only the verdict of the probe made
     at approval was kept, so the page of a listing that had just passed verification said "we have

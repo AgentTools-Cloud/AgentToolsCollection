@@ -6516,6 +6516,42 @@ def mark_official(conn: sqlite3.Connection, table: str, listing_id: int, fields)
 _SLUG_TABLES = frozenset({"services", "mcp_servers", "a2a_agents"})
 
 
+# What a directory writes where it knows no description: its own name, a category, how it read the price, and
+# the notice page of a tunnel.
+_NO_DESCRIPTION = re.compile(
+    r"\s*(?:$|Paid API listed on |\d+ paid API services listed on |x402 provider |Answers 402 via |conformance: "
+    r"|Indexed from the CDP x402 Bazaar on |ngrok is the fastest way "
+    r"|(?:Data & utilities|Crypto & on-chain|Markets & finance|AI, search & intelligence|Web & scraping)\s*$)")
+# A 402 that describes the payment, or repeats the route, and not what is sold.
+_PAYMENT_ONLY = re.compile(r"(?i)\s*(?:payment (?:of|for|required)\b|paid (?:resource|endpoint|api|content|access)\W*$"
+                           r"|(?:GET|POST) /\S*\s*$)")
+_DESCRIPTION_MIN = 12
+
+
+def describe_by_challenge(conn: sqlite3.Connection, existing, text: str | None) -> bool:
+    """Give an x402 listing that has no description the one its own 402 states.
+
+    `existing` is the row before this reading: id, description, challenge_description, owner_edited and
+    official_fields. A description taken from the 402 follows it when the seller changes it. 2027-01-01: 1,238
+    listings said nothing about what they sell, and the 402 on file of 885 of them did.
+    """
+    text = (plain_text(text) or "").strip()
+    if len(text) < _DESCRIPTION_MIN or _PAYMENT_ONLY.match(text):
+        return False
+    try:
+        edited = json.loads(existing["owner_edited"] or "[]")
+        official = json.loads(existing["official_fields"] or "[]")
+    except (TypeError, ValueError):
+        return False
+    current = existing["description"] or ""
+    ours = "description" in official and current == (plain_text(existing["challenge_description"]) or "").strip()
+    if "description" in edited or current == text or not (ours or _NO_DESCRIPTION.match(current)):
+        return False
+    conn.execute("UPDATE services SET description=? WHERE id=?", (text, existing["id"]))
+    mark_official(conn, "services", existing["id"], ("description",))
+    return True
+
+
 def apply_listing_edits(conn: sqlite3.Connection, kind: str, listing_id: int,
                         user_id: int, ownership_id: int,
                         changes: dict,
