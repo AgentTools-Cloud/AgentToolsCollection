@@ -1009,10 +1009,11 @@ def cmd_health(only_unknown: bool = False, quarantined_only: bool = False, ids=N
             method_hint=method_hint,
             **options,
         )
-        if res["status"] != "ok" and res["http_status"] in (400, 403, 404, 405, 422):
+        if res["status"] != "ok" and res["http_status"] in (400, 401, 403, 404, 405, 422):
             # The example or the method on file may be what is refused (a placeholder id, a field renamed
             # since) while the bare request quotes, as the daily x402 pass asks it. That pass reads healthy
-            # listings only, so 22 listings stayed degraded with their old prices (2026-12-28).
+            # listings only, so 22 listings stayed degraded with their old prices (2026-12-28), and 13 more
+            # that answer 401 to GET and quote on POST (2027-01-01).
             for method in ("POST", "GET"):
                 bare = crawlers.probe_health(r["url"], None, method_hint=method)
                 if bare["status"] == "ok" and bare["x402"]:

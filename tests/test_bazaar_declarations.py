@@ -364,15 +364,16 @@ class HealthJobTests(_DbCase):
             listing = self.add(slug, url)
             with db.writer() as conn:
                 db.merge_service_declarations(conn, listing, {bazaar.key(url): bazaar.extract(ext)}, "cdp-bazaar")
-        self.add("input", "https://input.example.test/q")
-        self.add("broken", "https://broken.example.test/q")
+        login = "https://login.example.test/q"   # 401 to GET, a quote to POST
+        for slug in ("login", "input", "broken"):
+            self.add(slug, "https://%s.example.test/q" % slug)
         asked = []
 
         def probe(url, _well_known, inspect_payment=True, method_hint=None, post_body=None):
             asked.append((url, method_hint, post_body))
-            quotes = url in (ENDPOINT, get_url) and method_hint == "POST" and post_body is None
+            quotes = url in (ENDPOINT, get_url, login) and method_hint == "POST" and post_body is None
             return {"status": "ok" if quotes else "degraded", "latency_ms": 1, "x402": quotes,
-                    "http_status": 402 if quotes else 500 if "broken" in url else 400}
+                    "http_status": 402 if quotes else 500 if "broken" in url else 401 if url == login else 400}
 
         with (
             patch.object(jobs.crawlers, "probe_health", side_effect=probe),
@@ -384,7 +385,7 @@ class HealthJobTests(_DbCase):
             self.assertEqual(jobs.cmd_health(only_unknown=True), 0)
         with db.connect(read_only=True) as conn:
             found = {r["slug"]: (r["health"], r["http_status"]) for r in conn.execute("SELECT * FROM services")}
-        self.assertEqual(found, {"example": ("ok", 402), "method": ("ok", 402),
+        self.assertEqual(found, {"example": ("ok", 402), "method": ("ok", 402), "login": ("ok", 402),
                                  "input": ("degraded", 400), "broken": ("degraded", 500)})
         self.assertEqual([a[1:] for a in asked if a[0] == ENDPOINT],
                          [("POST", {"query": "weather in Paris", "limit": 3}), ("POST", None)])
