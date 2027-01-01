@@ -337,6 +337,7 @@ def _ingest_rows(kind, source, items, upsert, batch_size=100):
             result = db.with_retry(op)
         except Exception as exc:
             # Do not advance incremental watermarks after an uncommitted batch.
+            log.warning('%s %s: a batch was not written and the crawl stops here', kind, source, exc_info=True)
             total['errors'].append('batch failed: ' + type(exc).__name__)
             break
         for key in ('added', 'updated', 'rejected'):

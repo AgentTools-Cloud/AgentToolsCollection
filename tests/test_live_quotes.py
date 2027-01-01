@@ -815,6 +815,8 @@ class OwnQuotePriceTests(TemporaryDatabaseTestCase):
         unasked = {"price_min": 0.15, "price_max": 0.15, "resource_count": 47, "resource_samples": [other]}
         for copy, span in ((priced, (0.005, 0.1)), (unasked, (0.1, 0.15)),
                            ({**unasked, "price_min": None, "price_max": None}, (0.1, 0.1)),
+                           # awesome-x402 states no prices: on 2026-12-31 its crawl ended at the first such row
+                           ({k: v for k, v in unasked.items() if "price" not in k}, (0.1, 0.1)),
                            ({**priced, "source_updated_at": 2 ** 33}, (0.005, 0.1))):
             with self.subTest(copy=copy):
                 self._list(**copy)

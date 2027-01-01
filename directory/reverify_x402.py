@@ -105,14 +105,15 @@ def _own_quote_span(row, endpoint, live):
 def span_in_directory_copy(row, existing):
     """(min, max) for `row`, what a directory is about to write over a listing whose own address we asked and
     whose other resources only directories price: its span with our quote in it, worked out as the daily pass
-    does. None where our quote has no USD price."""
+    does. None where our quote has no USD price. A directory that states no prices leaves them out of its rows
+    (awesome-x402, paygent, x402lint): what is left is our quote."""
     try:
         payment = json.loads(existing["payment"] or "{}")
     except (TypeError, ValueError):
         return None
     live = _live_span([{"pay_to": payment.get("pay_to"), "accepts": (payment.get("accepts") or [])[:5],
                         "amount_usdc": payment.get("max_amount_usdc")}], payment.get("pay_to"))
-    return _own_quote_span(row, existing["url"], live)[0] if live else None
+    return _own_quote_span({"price_min": None, "price_max": None, **row}, existing["url"], live)[0] if live else None
 
 
 def _price_span(samples):
