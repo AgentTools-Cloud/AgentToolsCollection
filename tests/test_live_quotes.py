@@ -324,6 +324,35 @@ class VerifyLiveQuotesTests(unittest.TestCase):
             self.assertEqual((verdict["status"], [p for m, p in seen if m == "POST"]),
                              ("verified" if asked else "rejected", asked))
 
+    def test_an_address_that_refuses_get_is_asked_by_post(self):
+        """2027-01-01: 38 listings wanted a login or an input on GET, or answered it with a 402 without terms, and quoted on POST."""
+        terms = {"x402Version": 2, "resource": {"url": ORIGIN + "/task"}, "accepts": [
+            {"scheme": "exact", "network": "eip155:8453", "amount": "5000", "asset": ASSET, "payTo": PAY_TO, "maxTimeoutSeconds": 60}]}
+
+        def site(get, post, posts, headers=None):
+            def handle(request):
+                if request.url.path != "/task":
+                    return httpx.Response(404)
+                if request.method == "POST":
+                    posts.append(request.content)
+                    return httpx.Response(post, json=terms if post == 402 else {"error": "no"})
+                return httpx.Response(get, json={"error": "Use POST /task"}, headers=headers)
+            return handle
+
+        for get in (400, 401, 402, 403, 422):
+            with self.subTest(get=get):
+                posts = []
+                out = _verify(site(get, 402, posts))
+                self.assertEqual((out["status"], out["verified_url"], out["endpoint_http"], out["payment"]["method"], posts),
+                                 ("verified", ORIGIN + "/task", {"get": get, "post": 402}, "POST", [b"{}"]))
+                # What POST is refused as well says nothing new: the finding is the one it was.
+                with _online(site(get, 401, posts)):
+                    asked, unasked = (crawlers.verify_x402(ORIGIN + "/task", ask_post=ask) for ask in (True, False))
+                self.assertEqual((asked, len(posts)), (unasked, 2))
+        posts = []   # a hosting platform's notice that the site is switched off is not a refusal of GET
+        _verify(site(402, 402, posts, {"x-vercel-error": "DEPLOYMENT_DISABLED"}))
+        self.assertEqual(posts, [])
+
     def test_a_bare_address_also_listed_with_its_method_is_not_asked_twice(self):
         seen = []
         entries = [ORIGIN + "/plan", {"url": ORIGIN + "/plan", "method": "POST"}]

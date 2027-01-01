@@ -3188,7 +3188,7 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
     do not always carry the status ("no 402 challenge from endpoint").
 
     `ask_post`: whether `url` is asked by POST as well when it answers GET with
-    a page or a description and nothing has quoted. Off for the MCP and A2A
+    a page, a description or a refusal and nothing has quoted. Off for the MCP and A2A
     endpoints of the daily pass: 87,000 addresses that are not paid resources.
 
     `live_quotes`: what the advertised resources and `url` itself ask for now;
@@ -3457,7 +3457,7 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
         # GET first. A paid resource that takes only POST answers GET with
         # 404/405 or with a free description of itself, so the registered URL
         # (never the origin) then gets one unpaid POST with an empty JSON body:
-        # no input, so no work is done. After a description only a 402 counts
+        # no input, so no work is done. After a description or a refusal only a 402 counts
         # (2026-12-29: 26 listings that are up and two refused submissions
         # charged on POST alone and were never seen asking for payment).
         # Only the registered URL itself is refused for leading off the site. A
@@ -3480,7 +3480,13 @@ def verify_x402(url: str, well_known: str | None = None, *, ask_post: bool = Tru
                 continue
             if target == url:
                 endpoint_http["get"] = r.status_code
-            described = ask_post and verified_url is None and 200 <= r.status_code < 300
+            # GET alone says nothing of a route that is paid by POST: it may describe itself, want a login or an
+            # input, or answer 402 without terms ("Use POST ..."). 2027-01-01: 38 listings quoted on POST only
+            # after such a refusal and had never been seen asking for payment.
+            described = ask_post and verified_url is None and (
+                200 <= r.status_code < 300 or r.status_code in (400, 401, 403, 422)
+                or r.status_code == 402 and not hosting_suspended(r)
+                and not _valid_payment(_challenge_payment(r, url)))
             if target == url and (described or r.status_code in (404, 405, 501)) and not any(
                     t[0] == url and t[1] == "POST" for t in advertised_targets[:LIVE_QUOTE_MAX]):
                 try:
