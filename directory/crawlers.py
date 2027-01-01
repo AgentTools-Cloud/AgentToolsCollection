@@ -4300,8 +4300,11 @@ def _summarize_tools(tools: list) -> list:
 
 # What is said to the model and not of the server: an order, or how to pay.
 _TO_THE_MODEL = re.compile(
-    r"(?i)\W*(?:you|your|always|never|important|critical|note|warning|do not|don't|please|when|if|before|after|first"
-    r"|start|begin|call|ignore|prefer|send|answer|paid tools|all tools|use (?:these|this|it|tools?)|tools?/(?:list|call))\b")
+    r"(?i)\W*(?:(?:you|your|always|never|important|critical|note|warning|do not|don't|please|when|if|before|after|first"
+    r"|start|begin|call|ignore|prefer|send|answer|authenticate|authorization|(?:paid|all|every|each) tools?"
+    r"|tools advertise|tools?/(?:list|call)|to (?:use|start|begin|preserve)|read /"
+    r"|use (?:these|this|it|a tool|tools?|get|post|[a-z0-9]+(?:_[a-z0-9]+)+))\b"
+    r"|for [^,.]{1,40}, call\b|系统角色|你|请|务必|必须|始终|当用户)")
 _GREETING = re.compile(r"(?i)\W*(?:welcome|hello|hi)\b")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[^a-z\s])|(?<=[。！？])")
 _ABOUT_MIN, _ABOUT_MAX = 60, 300

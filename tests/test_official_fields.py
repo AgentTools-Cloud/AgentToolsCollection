@@ -67,6 +67,11 @@ class McpOfficialTests(TemporaryDatabaseTestCase):
                 ("Welcome, agent. Reads public tide tables for 3,000 ports.", "Reads public tide tables for 3,000 ports."),
                 ("Paid tools via x402. tools/list is free.", None), ("You are SharkAI, a research assistant.", None),
                 ("Call check_page with a public https page URL.", None), ("Use these tools only when asked.", None),
+                ("For a free first check, call free_trial_status, then free_trial.", None),
+                ("Use check_domain for a fast verdict and investigate_domain for reasons.", None),
+                ("Authenticate with a property-scoped API key.", None), ("系统角色 你是一个安全分析助手，能够通过调用工具获取数据。", None),
+                ("Use Agentalog to find MCP servers, skills and plugins by task.",
+                 "Use Agentalog to find MCP servers, skills and plugins by task."),
                 ("", None), (None, None), (["x"], None)):
             with self.subTest(text=text):
                 self.assertEqual(crawlers.instructions_about(text), about)
