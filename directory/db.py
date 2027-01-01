@@ -4817,8 +4817,9 @@ def upsert_mcp_server(conn: sqlite3.Connection, row: dict) -> tuple:
         for field in _MCP_COLS:
             if field not in identity_fields and row.get(field) is None:
                 row[field] = existing[field]
+    # Nor does a source without a description take away the one there is (the server's own words, jobs._apply_mcp_official).
     for _keep in ("health", "health_checked", "last_success_at",
-                  "latency_ms", "http_status"):
+                  "latency_ms", "http_status", "description"):
         if row.get(_keep) is None:
             row[_keep] = existing[_keep]
     if row.get("quality") is None:

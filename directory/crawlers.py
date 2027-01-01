@@ -4294,6 +4294,37 @@ def _summarize_tools(tools: list) -> list:
     return out
 
 
+# What is said to the model and not of the server: an order, or how to pay.
+_TO_THE_MODEL = re.compile(
+    r"(?i)\W*(?:you|your|always|never|important|critical|note|warning|do not|don't|please|when|if|before|after|first"
+    r"|start|begin|call|ignore|prefer|send|answer|paid tools|all tools|use (?:these|this|it|tools?)|tools?/(?:list|call))\b")
+_GREETING = re.compile(r"(?i)\W*(?:welcome|hello|hi)\b")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[^a-z\s])|(?<=[。！？])")
+_ABOUT_MIN, _ABOUT_MAX = 60, 300
+
+
+def instructions_about(text) -> str | None:
+    """The sentences an MCP server's `instructions` open with, as a description of the server. None when they
+    open with an order to the model or with how to pay, which is not one."""
+    if not isinstance(text, str):
+        return None
+    text = re.sub(r"\A\s*\S+=\S{20,}\s+", "", text)  # the token some directories have a server publish
+    opening = re.split(r"\n\s*\n|\n\s*(?=[-*#•\d])", text.strip().lstrip("#").strip(), maxsplit=1)[0]
+    opening = " ".join(re.sub(r"[*`]+|(?<!\w)_|_(?!\w)", "", opening).split())
+    about = ""
+    for sentence in _SENTENCE_END.split(opening):
+        if not about and _GREETING.match(sentence):
+            continue
+        if _TO_THE_MODEL.match(sentence) or (about and len(about) + 1 + len(sentence) > _ABOUT_MAX):
+            break
+        about = (about + " " + sentence).strip()
+        if len(about) >= _ABOUT_MIN:
+            break
+    if len(about) > _ABOUT_MAX:
+        about = about[:_ABOUT_MAX].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+    return about if len(about) >= (25 if about.isascii() else 12) else None
+
+
 # tools/list may come in pages (nextCursor). These only stop a list that never ends: of the 48,000 servers
 # that answered on 2026-12-23 the longest took 107 pages and 33 seconds, and 32 pages took over a minute
 # from a server that was busy.
@@ -4523,6 +4554,9 @@ def probe_mcp_health(endpoint: str, discover_modern: bool = False) -> dict:
                                                   "websiteUrl")
                             if isinstance(info.get(k), str) and info[k].strip()}
                            if isinstance(info, dict) else None)
+            about = instructions_about(_result.get("instructions")) if isinstance(_result, dict) else None
+            if about:
+                server_info = {**(server_info or {}), "about": about}
             return {"status": "ok", "latency_ms": dt, "http_status": sc,
                     "conformance": conformance, "tool_count": tool_count,
                     "tools": tool_list, "tools_complete": complete, "tools_first_page": first_page,

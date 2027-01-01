@@ -4,7 +4,9 @@ import json
 from contextlib import closing
 from unittest.mock import patch
 
-from directory import db, jobs, routes
+import httpx
+
+from directory import crawlers, db, jobs, routes
 from test_ingestion_pipeline import TemporaryDatabaseTestCase
 
 
@@ -49,6 +51,62 @@ class McpOfficialTests(TemporaryDatabaseTestCase):
         self.add(name="weather-mcp", description="Directory copy again.")
         row = self.row(sid)
         self.assertEqual((row["name"], row["description"]), ("Weather Now", "Live forecasts."))
+
+    def test_instructions_open_with_a_description_or_with_an_order(self):
+        for text, about in (
+                ("Shop Nobi searches the product catalogs of about 1,700 US online stores. It covers US stores only.\n\n"
+                 "search_products returns catalog products.",
+                 "Shop Nobi searches the product catalogs of about 1,700 US online stores."),
+                ("Las Vegas Events (https://vegas.example). Las Vegas Valley events (dance, AI, music). Filter with category.",
+                 "Las Vegas Events (https://vegas.example). Las Vegas Valley events (dance, AI, music)."),
+                ("# Weather\n- call get_forecast", None),
+                ("Routes *priced* freight between US ZIP codes.\n1. Call quote first.", "Routes priced freight between US ZIP codes."),
+                ("somewhere-key=" + "Eq" * 20 + " Deterministic JSON Schema validator for brick.", "Deterministic JSON Schema "
+                 "validator for brick."),
+                ("查询三千个港口的公开潮汐表。\n\n1. 先调用 list_ports", "查询三千个港口的公开潮汐表。"),
+                ("Welcome, agent. Reads public tide tables for 3,000 ports.", "Reads public tide tables for 3,000 ports."),
+                ("Paid tools via x402. tools/list is free.", None), ("You are SharkAI, a research assistant.", None),
+                ("Call check_page with a public https page URL.", None), ("Use these tools only when asked.", None),
+                ("", None), (None, None), (["x"], None)):
+            with self.subTest(text=text):
+                self.assertEqual(crawlers.instructions_about(text), about)
+        long = crawlers.instructions_about("Searches " + "one more registry, " * 40)
+        self.assertTrue(250 < len(long) <= 301 and long.endswith("one…"), long)
+
+    def test_the_probe_reads_what_the_instructions_open_with(self):
+        def answer(request):
+            method = json.loads(request.content or b"{}").get("method")
+            result = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "w"},
+                                     "instructions": "Reads public tide tables for 3,000 ports."},
+                      "tools/list": {"tools": [{"name": "tide"}]}}.get(method, {})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+        with patch.object(crawlers.public_http, "client",
+                          side_effect=lambda **kw: httpx.Client(transport=httpx.MockTransport(answer), **kw)):
+            res = crawlers.probe_mcp_health("https://mcp.tides.example/mcp")
+        self.assertEqual(res["server_info"], {"name": "w", "about": "Reads public tide tables for 3,000 ports."})
+        self.assertEqual(jobs._mcp_official(res)["about"], "Reads public tide tables for 3,000 ports.")
+        self.assertNotIn("about", jobs._mcp_official(_probe(about="Live tides.", description="Tides.")))
+
+    def test_the_opening_of_its_instructions_fills_an_empty_description(self):
+        def probed(sid, about):
+            with db.writer() as c:
+                off = jobs._mcp_official(_probe(about=about))
+                jobs._apply_mcp_official(c, [(sid, off)], 0)
+                c.execute("UPDATE mcp_servers SET server_info=? WHERE id=?", (json.dumps({"about": about}), sid))
+            row = self.row(sid)
+            self.assertNotIn("description", json.loads(row["official_fields"]))
+            return row["description"]
+
+        sid = self.add(description=None)
+        self.assertEqual(probed(sid, "Reads public tide tables."), "Reads public tide tables.")
+        self.add(description=None)     # the source crawled again still has none
+        self.assertEqual(probed(sid, "Reads tide tables &amp; currents."), "Reads tide tables & currents.")
+        self.add(description="Tides for sailors.")
+        self.assertEqual(probed(sid, "Reads public tide tables."), "Tides for sailors.")
+        with db.writer() as c:
+            c.execute("UPDATE mcp_servers SET description='', owner_edited='[\"description\"]' WHERE id=?", (sid,))
+        self.assertEqual(probed(sid, "Reads public tide tables."), "")
 
     def test_owner_edits_beat_the_handshake(self):
         sid = self.add()

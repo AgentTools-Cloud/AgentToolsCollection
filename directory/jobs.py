@@ -1894,7 +1894,8 @@ _GENERIC_MCP_TITLES = {"mcp", "mcp server", "server", "fastmcp", "my mcp server"
 def _mcp_official(res: dict) -> dict:
     """What the server itself states in this probe: initialize serverInfo
     (title, description, websiteUrl) plus the measured tool count and protocol
-    revision. Only fields it actually stated are returned."""
+    revision. Only fields it actually stated are returned. "about" is the opening
+    of its instructions, for a listing that has no description."""
     if res.get("status") != "ok":
         return {}
     out = {}
@@ -1905,6 +1906,8 @@ def _mcp_official(res: dict) -> dict:
     desc = (info.get("description") or "").strip()
     if 0 < len(desc) <= 2000:
         out["description"] = desc
+    elif info.get("about") and mcp_safety.scan_mcp("", info["about"], "").verdict == "clean":
+        out["about"] = info["about"]
     site = (info.get("websiteUrl") or "").strip()
     if site.startswith(("https://", "http://")) and len(site) <= 500:
         out["homepage_url"] = site
@@ -1916,18 +1919,31 @@ def _mcp_official(res: dict) -> dict:
 
 
 def _apply_mcp_official(c, official, now) -> None:
-    """Write stated fields (owner edits win) and mark them official."""
+    """Write stated fields (owner edits win) and mark them official.
+
+    Instructions are written for the model that calls the server, so their opening is no official description:
+    it fills an empty one, follows the server while it is the one shown, and gives way to a directory's.
+    2027-01-01: 3,610 servers in service with tools had no description; 110 of 157 asked open that way."""
     for sid, fields in official:
-        row = c.execute("SELECT owner_edited FROM mcp_servers WHERE id=?", (sid,)).fetchone()
+        row = c.execute("SELECT owner_edited, description, server_info FROM mcp_servers WHERE id=?",
+                        (sid,)).fetchone()
         if row is None:
             continue
         try:
             edited = set(json.loads(row["owner_edited"] or "[]"))
         except (TypeError, ValueError):
             continue
-        values = {k: v for k, v in fields.items() if k not in edited}
+        values = {k: v for k, v in fields.items() if k != "about" and k not in edited}
         text = {k: db.plain_text(v) if k in db.PLAIN_TEXT_FIELDS else v
                 for k, v in values.items() if k in ("name", "description", "homepage_url")}
+        if fields.get("about") and "description" not in edited:
+            shown = (row["description"] or "").strip()
+            try:
+                before = json.loads(row["server_info"] or "{}").get("about")
+            except (AttributeError, TypeError, ValueError):
+                before = None
+            if not shown or (before and shown == db.plain_text(before)):
+                text["description"] = db.plain_text(fields["about"])
         if text:
             c.execute("UPDATE mcp_servers SET " + ", ".join(k + "=?" for k in text)
                       + " WHERE id=?", [*text.values(), sid])
