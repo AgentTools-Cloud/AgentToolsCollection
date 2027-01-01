@@ -69,6 +69,7 @@ CHAIN_NAMES = {
     "xrpl": "XRP Ledger", "xrpl:0": "XRP Ledger", "stellar:pubnet": "Stellar", "near:mainnet": "NEAR",
     "hedera:mainnet": "Hedera", "cardano:mainnet": "Cardano", "nano": "Nano", "nano:mainnet": "Nano",
     "stacks": "Stacks", "stacks:1": "Stacks", "bsv:mainnet": "BSV", "lightning": "Lightning", "tempo": "Tempo",
+    "eip155:4217": "Tempo",
     "eip155:84532": "Base Sepolia", "base-sepolia": "Base Sepolia", "eip155:80002": "Polygon Amoy",
     "eip155:11155111": "Ethereum Sepolia", "sepolia": "Ethereum Sepolia", "solana:devnet": "Solana Devnet",
     "solana-devnet": "Solana Devnet", "solana:etwtrabzayq6imfeykouru166vu2xqa1": "Solana Devnet",
