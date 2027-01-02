@@ -1922,7 +1922,9 @@ _PUBLISH_HINT = {
     "wellknown_file": "Serve the token as the whole body of "
                       "https://{host}/.well-known/agent-tools-verify.txt",
     "descriptor": "Add an agentToolsVerify field holding the token to the JSON "
-                  "at https://{host}/.well-known/x402 or your agent card",
+                  "at https://{host}/.well-known/x402 or your agent card. If a marketplace "
+                  "writes your agent card, put atc-verify=<token> in your agent's "
+                  "description there instead",
     "dns_txt": "Publish a TXT record at _agent-tools.{host} with the value "
                "atc-verify=<token>",
 }

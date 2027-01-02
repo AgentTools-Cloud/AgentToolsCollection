@@ -55,11 +55,11 @@ TOKEN_FIELD = "agentToolsVerify"
 # Documents an operator already publishes; accepting the token here means the
 # 96.1% of x402 services and 95.8% of A2A agents that have one add a field
 # instead of a file.
-DESCRIPTOR_PATHS = (
-    "/.well-known/x402",
+AGENT_CARD_PATHS = (
     "/.well-known/agent-card.json",
     "/.well-known/agent.json",
 )
+DESCRIPTOR_PATHS = ("/.well-known/x402", *AGENT_CARD_PATHS)
 
 METHODS = ("descriptor", "wellknown_file", "dns_txt")
 
@@ -147,6 +147,8 @@ def token_hash(token: str) -> str:
 # --------------------------------------------------------------- probing
 
 _TOKEN_SHAPE = re.compile(r"atc_[A-Za-z0-9_-]{32}")
+# The token written into a text, as in the DNS record; what shows such a text leaves it out.
+TOKEN_IN_TEXT = re.compile(r"\s*" + DNS_MARKER + r"(atc_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])")
 
 # Automatic checks of pending claims: dense while the owner is probably still
 # publishing, then sparse; the window bounds the total, a match or a new token
@@ -509,6 +511,16 @@ def _get(host: str, path: str, accept: str) -> _FetchResponse | None:
         return None
 
 
+def _token_in_description(card: Any, token: "str | HashedToken") -> bool:
+    """`atc-verify=<token>` in the description of an agent card. Where a marketplace writes the card, the
+    description is the one part of it that the agent's operator, and nobody else, can change (NEAR's
+    market, 2027-01-02: none of the other methods was open to the 40 agents listed from there)."""
+    text = card.get("description") if isinstance(card, dict) else None
+    if not isinstance(text, str):
+        return False
+    return any(_token_equal(match.group(1), token) for match in TOKEN_IN_TEXT.finditer(text))
+
+
 def check_descriptor(host: str, token: str) -> tuple[bool, str]:
     for path in DESCRIPTOR_PATHS:
         response = _get(host, path, "application/json")
@@ -516,7 +528,8 @@ def check_descriptor(host: str, token: str) -> tuple[bool, str]:
             continue
         try:
             body = response.body.decode("utf-8", "replace")
-            if _find_token(json.loads(body), token):
+            document = json.loads(body)
+            if _find_token(document, token) or (path in AGENT_CARD_PATHS and _token_in_description(document, token)):
                 return True, path
         except ValueError:
             continue

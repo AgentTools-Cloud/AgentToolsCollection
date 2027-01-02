@@ -39,11 +39,11 @@
   <div id="whole-host">
     <h2 class="text-lg font-semibold text-slate-900 mb-2">Claim a whole host</h2>
     <p class="text-sm">Use this only when you control the entire host. Verification covers its listings across x402, MCP and A2A.
-      Your own subdomain on a hosting platform, such as <span class="mono">your-app.vercel.app</span>, counts as a whole host.</p>
+      Your own subdomain on a hosting platform or a marketplace, such as <span class="mono">your-app.vercel.app</span> or <span class="mono">your-agent.market.near.ai</span>, counts as a whole host.</p>
     <table class="w-full text-sm mt-3">
       <thead><tr class="text-left"><th class="py-2 pr-4">Method</th><th class="py-2">Publish the proof</th></tr></thead>
       <tbody>
-        <tr class="border-t"><td class="py-2 pr-4">Descriptor</td><td>x402: add <span class="mono">agentToolsVerify</span> to <span class="mono">/.well-known/x402</span>. A2A: add it to <span class="mono">/.well-known/agent-card.json</span> or <span class="mono">/.well-known/agent.json</span>.</td></tr>
+        <tr class="border-t"><td class="py-2 pr-4">Descriptor</td><td>x402: add <span class="mono">agentToolsVerify</span> to <span class="mono">/.well-known/x402</span>. A2A: add it to <span class="mono">/.well-known/agent-card.json</span> or <span class="mono">/.well-known/agent.json</span>. If a marketplace writes your agent card, put <span class="mono">atc-verify=&lt;TOKEN&gt;</span> at the end of your agent's description there instead.</td></tr>
         <tr class="border-t"><td class="py-2 pr-4">File</td><td>Serve the token at <span class="mono">/.well-known/agent-tools-verify.txt</span>. Recommended for MCP servers, which do not need an x402 or A2A descriptor.</td></tr>
         <tr class="border-t"><td class="py-2 pr-4">DNS TXT</td><td>Set <span class="mono">_agent-tools.&lt;HOST&gt;</span> to <span class="mono">atc-verify=&lt;TOKEN&gt;</span>.</td></tr>
       </tbody>

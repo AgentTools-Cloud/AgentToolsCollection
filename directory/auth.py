@@ -430,7 +430,9 @@ _DESCRIPTOR_INSTRUCTIONS = {
     "a2a": (
         "Add a top-level field to your agent card at "
         "/.well-known/agent-card.json (or /.well-known/agent.json): "
-        '"agentToolsVerify": "<the token above>"'
+        '"agentToolsVerify": "<the token above>". '
+        "If a marketplace writes your agent card, put atc-verify=<the token above> at the end of "
+        "your agent's description there instead."
     ),
 }
 

@@ -25,7 +25,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from . import a2a_research, crawlers, db, public_http
+from . import a2a_research, crawlers, db, ownership, public_http
 
 log = logging.getLogger("directory.a2a")
 
@@ -606,6 +606,11 @@ def _card_transport(card: dict) -> str | None:
     return None
 
 
+def _without_token(text):
+    """A claim token kept in an agent's description (ownership.py) is not part of what the agent says."""
+    return ownership.TOKEN_IN_TEXT.sub("", text) if isinstance(text, str) else text
+
+
 def card_to_row(card: dict, card_url: str, source: str = "manual",
                 source_id: str | None = None, slug: str | None = None) -> dict:
     """Normalise an A2A Agent Card into an a2a_agents row dict."""
@@ -615,7 +620,8 @@ def card_to_row(card: dict, card_url: str, source: str = "manual",
     if not isinstance(provider, dict):
         provider = {}
     x402_supported, payto = _detect_x402(card)
-    skills = card.get("skills") if isinstance(card.get("skills"), list) else []
+    skills = [{**s, "description": _without_token(s["description"])} if isinstance(s, dict) and "description" in s else s
+              for s in card["skills"]] if isinstance(card.get("skills"), list) else []
     caps = card.get("capabilities") if isinstance(card.get("capabilities"), dict) else {}
 
     if not slug:
@@ -626,7 +632,7 @@ def card_to_row(card: dict, card_url: str, source: str = "manual",
     row = {
         "slug": slug,
         "name": name,
-        "description": _text(card.get("description")),
+        "description": _text(_without_token(card.get("description"))),
         "provider_name": _text(provider.get("organization")) or _text(provider.get("name")),
         "provider_url": _text(provider.get("url")),
         "card_url": card_url,
