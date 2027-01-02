@@ -26,12 +26,25 @@ def repos() -> tuple[str, ...]:
     return tuple(r.strip() for r in value.split(",") if r.strip()) or DEFAULT_REPOS
 
 
+def _get(client: httpx.Client, url: str, params: dict) -> httpx.Response:
+    """Without credentials GitHub answers 60 requests an hour for the whole host. When others here used them up
+    (2027-01-02: nine of 17 repositories went unread), ask again once the next hour's begin."""
+    r = client.get(url, params=params)
+    if r.status_code in (403, 429) and r.headers.get("x-ratelimit-remaining") == "0":
+        wait = int(r.headers.get("x-ratelimit-reset") or 0) - time.time() + 5
+        if 0 < wait <= 3700:
+            log.info("github watch: out of requests, going on in %d s", wait)
+            time.sleep(wait)
+            r = client.get(url, params=params)
+    return r
+
+
 def fetch(repo: str, client: httpx.Client, now: int) -> list[dict]:
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                           time.gmtime(now - notices.RETENTION_DAYS * 86400))
     items: list[dict] = []
     for page in range(1, MAX_PAGES + 1):
-        r = client.get(API.format(repo=repo), params={
+        r = _get(client, API.format(repo=repo), {
             "state": "all", "since": since, "per_page": 100, "page": page,
             "sort": "updated", "direction": "desc"})
         r.raise_for_status()

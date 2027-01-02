@@ -2,10 +2,13 @@
 
 import os
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import httpx
 
 from directory import db, github_watch, notices
 
@@ -53,6 +56,21 @@ class GithubWatchTests(unittest.TestCase):
     def feed(self):
         with closing(db.connect(read_only=True)) as conn:
             return [n for n in notices.export_feed(conn)["notices"] if n["category"] == "github"]
+
+    def test_it_waits_for_the_next_hour_when_the_host_is_out_of_requests(self):
+        def refused(**headers):
+            return httpx.Response(403, headers=headers, request=httpx.Request("GET", "https://api.github.com"))
+
+        reset = str(int(time.time()) + 600)
+        answer = httpx.Response(200, json=[_issue(7)], request=httpx.Request("GET", "https://api.github.com"))
+        spent = refused(**{"x-ratelimit-remaining": "0", "x-ratelimit-reset": reset})
+        with patch.object(github_watch.time, "sleep") as sleep:
+            stats = github_watch.run(client=MagicMock(get=MagicMock(side_effect=[spent, answer])))
+            self.assertEqual((stats["items"], stats["errors"]), (1, 0))
+            self.assertAlmostEqual(sleep.call_args.args[0], 605, delta=5)
+            sleep.reset_mock()      # a refusal that is not about the allowance is not waited out
+            self.assertEqual(github_watch.run(client=MagicMock(get=MagicMock(side_effect=[refused()])))["errors"], 1)
+            sleep.assert_not_called()
 
     def test_open_items_are_active_and_closed_ones_resolve(self):
         stats = github_watch.run(client=self.client([_issue(7), _issue(8, pr=True)]))
