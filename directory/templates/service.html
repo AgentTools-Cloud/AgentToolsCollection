@@ -372,7 +372,7 @@
   </div>
 </section>
 
-{% with links=svc.links %}{% include "_links.html" %}{% endwith %}
+{% with links=svc.links, claimed=svc.owner_verified %}{% include "_links.html" %}{% endwith %}
 {% with listings=svc.known_listings %}{% include "_known_listings.html" %}{% endwith %}
 {% include "_changes.html" %}
 {% endblock %}

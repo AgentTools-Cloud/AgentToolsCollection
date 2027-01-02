@@ -141,7 +141,7 @@
   </div>
 </section>
 
-{% with links=a.links %}{% include "_links.html" %}{% endwith %}
+{% with links=a.links, claimed=a.owner_verified %}{% include "_links.html" %}{% endwith %}
 {% with listings=a.known_listings %}{% include "_known_listings.html" %}{% endwith %}
 {% include "_changes.html" %}
 {% endblock %}
