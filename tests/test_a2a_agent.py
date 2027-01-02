@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -45,6 +46,23 @@ class Base(unittest.TestCase):
         for p in self.p:
             p.stop()
         self.tmp.cleanup()
+
+
+class GatewayTests(unittest.TestCase):
+    def test_a_call_turned_away_for_a_moment_is_made_again(self):
+        def replies(*statuses):
+            return [httpx.Response(s, json=_final("ok"), request=httpx.Request("POST", "https://gw.example")) for s in statuses]
+
+        with mock.patch.object(ag, "_backend", return_value=("https://gw.example", "k", "m")), \
+                mock.patch.object(ag.time, "sleep") as sleep, mock.patch.object(ag.httpx, "post") as post:
+            post.side_effect = replies(429, 200)
+            self.assertIn("choices", ag._chat([], 10, deadline=time.time() + 60))
+            self.assertEqual(sleep.call_count, 1)
+            for statuses, deadline in (((400,), 60), ((429,), 5), ((429, 503, 429), 60)):
+                post.side_effect = replies(*statuses)
+                with self.assertRaises(httpx.HTTPStatusError):
+                    ag._chat([], 10, deadline=time.time() + deadline)
+                self.assertRaises(StopIteration, next, post.side_effect)   # asked that many times, and no more
 
 
 class LoopTests(Base):

@@ -570,9 +570,14 @@ def _chat(messages, max_tokens, tools=True, deadline=None):
     body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.2}
     if tools:
         body["tools"] = TOOLS
-    read = 60.0 if deadline is None else max(5.0, deadline - time.time())
-    r = httpx.post(base + "/v1/chat/completions", json=body, timeout=httpx.Timeout(read, connect=5.0),
-                   headers={"Authorization": f"Bearer {key}", "User-Agent": "agent-tools-a2a"})
+    for wait in (2, 5, None):   # turned away for a moment: 2 of the 81 questions of 2027-01-02 failed on one 429
+        read = 60.0 if deadline is None else max(5.0, deadline - time.time())
+        r = httpx.post(base + "/v1/chat/completions", json=body, timeout=httpx.Timeout(read, connect=5.0),
+                       headers={"Authorization": f"Bearer {key}", "User-Agent": "agent-tools-a2a"})
+        if (r.status_code not in (429, 502, 503, 504) or wait is None
+                or deadline is not None and time.time() + wait > deadline - 10):
+            break
+        time.sleep(wait)
     r.raise_for_status()
     return r.json()
 
