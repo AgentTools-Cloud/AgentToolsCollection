@@ -742,6 +742,54 @@ class ReverifyOwnWordsTests(TemporaryDatabaseTestCase):
                              ["seller-scan"])
 
 
+class SitePriceTests(TemporaryDatabaseTestCase):
+    """A listing at a free address of its site costs what the site's own menu says, not what a directory said."""
+    FORMER, PARTNER = "0x" + "cd" * 20, "0x" + "ab" * 20
+
+    def copy(self, path):
+        """A directory's copy of the listing at `path`."""
+        return {"slug": "seller" + path.replace("/", "-"), "name": "Seller", "url": ORIGIN + path, "source": "x402scan",
+                "source_id": path, "price_min": 0.25, "price_max": 0.25,
+                "payment": {"pay_to": self.FORMER, "network": "eip155:8453", "max_amount_usdc": 0.25}}
+
+    def after_the_pass(self, paths, payees=(PAY_TO, PAY_TO)):
+        menu = {"/a": ("10000", payees[0]), "/b": ("50000", payees[1])}
+
+        def handle(request):
+            if request.url.path == "/.well-known/x402":
+                return httpx.Response(200, json={"x402Version": 2, "resources": [ORIGIN + p for p in menu]})
+            if request.url.path not in menu:
+                return httpx.Response(200, json={"name": "free"})
+            amount, payee = menu[request.url.path]
+            return httpx.Response(402, json={"x402Version": 2, "accepts": [_accept(amount, payTo=payee)]})
+
+        with db.writer() as c:
+            for path in paths:
+                db.upsert_service(c, self.copy(path))
+            c.execute("UPDATE services SET health='ok'")
+        with _online(handle):
+            reverify_x402.reverify(targets=("services",), workers=1)
+        with db.writer() as c:
+            for path in paths:      # the directory's next nightly copy
+                db.upsert_service(c, self.copy(path))
+            rows = {r["url"][len(ORIGIN):]: (r["price_min"], r["price_max"], json.loads(r["payment"])["pay_to"])
+                    for r in c.execute("SELECT * FROM services")}
+        return {path: rows[path] for path in paths}
+
+    def test_the_home_page_and_the_only_listing_of_a_site_follow_its_menu(self):
+        self.assertEqual(self.after_the_pass(["/"]), {"/": (0.01, 0.05, PAY_TO)})
+        with db.writer() as c:
+            c.execute("DELETE FROM services")
+        self.assertEqual(self.after_the_pass(["/docs"]), {"/docs": (0.01, 0.05, PAY_TO)})
+
+    def test_one_of_several_listings_of_a_site_does_not(self):
+        self.assertEqual(self.after_the_pass(["/", "/docs"]),
+                         {"/": (0.01, 0.05, PAY_TO), "/docs": (0.25, 0.25, self.FORMER)})
+
+    def test_a_menu_that_pays_several_sellers_sets_the_price_only(self):
+        self.assertEqual(self.after_the_pass(["/"], payees=(PAY_TO, self.PARTNER)), {"/": (0.01, 0.05, self.FORMER)})
+
+
 def _accept(amount, **over):
     return {"scheme": "exact", "network": "eip155:8453", "amount": str(amount), "asset": ASSET,
             "payTo": PAY_TO, "maxTimeoutSeconds": 60, **over}

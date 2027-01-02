@@ -2333,7 +2333,7 @@ def _apply_resource_prices(d: dict) -> None:
     to every child resource. Each sample now carries ``price_usd`` read from its
     own accepts[], and price_min/price_max are widened (never narrowed: the
     sample list is capped and can miss the dearest tier) to include them.
-    Owner-verified listings keep the price their owner declared.
+    A listing whose owner declared the interface keeps the price of that declaration.
 
     An amount asked under the x402 ``upto`` scheme is the most one call can
     cost, not what a call costs: the client authorises that much and the seller
@@ -2384,7 +2384,8 @@ def _apply_resource_prices(d: dict) -> None:
             ceilings = [all(_is_upto(acc) for acc in named)]
     if any(ceilings):
         d["price_upto"] = "all" if all(ceilings) else "some"
-    if not prices or int(d.get("owner_verified") or 0):
+    from .owner_declarations import has_verified_interface
+    if not prices or has_verified_interface(d):
         return
     lo, hi = min(prices), max(prices)
     cur_lo, cur_hi = d.get("price_min"), d.get("price_max")

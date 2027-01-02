@@ -19,6 +19,7 @@ import argparse
 import re as _re
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit, urlparse
 
@@ -59,13 +60,12 @@ _NETWORKS = {
 _DESCRIPTOR_TTL = int(os.environ.get("AGENT_TOOLS_DESCRIPTOR_TTL", 20 * 3600))
 
 
-def _live_span(quotes, pay_to):
-    """(min, max) USD of the live 402 quotes paying `pay_to`; None if none. One 402 may sell a call
-    in several sizes (a subscription at 50, 100 or 300): each of its accepts counts."""
-    target = str(pay_to or "").lower()
+def _live_span(quotes, pay_to=None):
+    """(min, max) USD of the live 402 quotes, those paying `pay_to` when given; None if none. One 402 may sell a
+    call in several sizes (a subscription at 50, 100 or 300): each of its accepts counts."""
     amounts = []
     for q in quotes or []:
-        if not isinstance(q, dict) or str(q.get("pay_to") or "").lower() != target:
+        if not isinstance(q, dict) or pay_to and str(q.get("pay_to") or "").lower() != str(pay_to).lower():
             continue
         stated = [crawlers._bazaar_price_usd(a) for a in q.get("accepts") or [] if isinstance(a, dict)]
         for amount in [a for a in stated if a] or [q.get("amount_usdc")]:
@@ -76,6 +76,37 @@ def _live_span(quotes, pay_to):
             if amount > 0:
                 amounts.append(amount)
     return (min(amounts), max(amounts)) if amounts else None
+
+
+def _site_terms(verdict, resources):
+    """(payment or None, lowest, highest, currency) of what the site of a listing sells, from its descriptor and the
+    402s its resources answered today; None where the descriptor was not read or nothing has a dollar price. The
+    payment terms only when everything there pays one address: a gateway's menu names several sellers."""
+    if not resources.get("descriptor_observed"):
+        return None
+    quotes, payment = verdict.get("live_quotes") or [], verdict.get("payment") or {}
+    lo, hi = resources.get("price_min"), resources.get("price_max")
+    live = _live_span(quotes)
+    if live and verdict.get("live_quotes_complete"):
+        lo, hi = live
+    elif live:      # part of the menu did not quote: widen, never narrow, what the descriptor says
+        lo, hi = min(x for x in (live[0], lo) if x is not None), max(x for x in (live[1], hi) if x is not None)
+    if lo is None:
+        return None
+    chain = _chain(payment.get("network"))
+    menu = {str(a.get("payTo") or a.get("pay_to")).lower() for s in resources.get("resource_samples") or []
+            for a in s.get("accepts") or [] if isinstance(a, dict) and _chain(a.get("network")) == chain
+            and (a.get("payTo") or a.get("pay_to"))}
+    asked = {str(q.get("pay_to")).lower() for q in quotes if q.get("pay_to") and _chain(q.get("network")) == chain}
+    return (payment if len(menu) <= 1 and len(asked) == 1 else None), lo, hi, payment.get("currency")
+
+
+def _stands_for_site(conn, endpoint, on_site) -> bool:
+    """A listing at a home page, or the only one on its site (`on_site`: listings per origin)."""
+    parts = urlsplit(endpoint)
+    if parts.path in ("", "/") and not parts.query:
+        return True
+    return on_site[db._endpoint_authority(endpoint)] == 1 and not db.is_shared_host(conn, parts.hostname)
 
 
 def _own_quote_span(row, endpoint, live):
@@ -942,6 +973,7 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
     service_ok_rows = []  # (id, probed endpoint) proven this pass
     service_payments = []  # payment/chains/resource metadata for native rows
     service_resources = []  # descriptor metadata regardless of payment
+    service_sites = []      # what a site sells, for the listing at a free address of it
     service_declared = []   # how to call each resource, as its own 402 declares it
     service_texts = []      # descriptor name/description for the listing it pays
     done = 0
@@ -977,6 +1009,9 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                     service_declared.append((t["id"], t["endpoint"],
                                              json.dumps(found, ensure_ascii=False)))
                 if is_ver and not same_endpoint and t["verdict"].get("verified_url"):
+                    terms = _site_terms(t["verdict"], _res)
+                    if terms:
+                        service_sites.append((*terms, int(time.time()), t["id"], t["endpoint"]))
                     verified.append({**t, "delivery": "x402"})
                     n_ver += 1
                     continue
@@ -1161,6 +1196,32 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
     if service_payments:
         print(f"[reverify] payment metadata recorded: "
               f"{len(service_payments)}", flush=True)
+
+    # 1c1. A listing at the home page of a site, or the only one on it, stands for all the site sells, and is free
+    # itself. Its price and payee stayed what a directory had said: on 2027-01-02, 109 pages showed a price the
+    # seller's menu does not have, 736 rows held another span than the menu, and 19 named a former payee.
+    with db.connect(read_only=True) as c:
+        on_site = Counter(db._endpoint_authority(r[0] or "") for r in c.execute("SELECT url FROM services"))
+        service_sites = [s for s in service_sites if _stands_for_site(c, s[-1], on_site)]
+    for chunk in db.write_batches(service_sites, 500):
+
+        def op(chunk=chunk):
+            with db.writer() as c:
+                db.set_change_source(c, "official:x402-descriptor")
+                for payment, lo, hi, currency, updated, _id, _endpoint in chunk:
+                    if _owner_interface_current(c, _id, _endpoint):
+                        continue
+                    written = c.execute(
+                        "UPDATE services SET payment=COALESCE(?, payment), price_min=?, price_max=?, "
+                        "currency=COALESCE(?, currency), updated_at=? WHERE id=? AND url=?",
+                        (json.dumps(payment, ensure_ascii=False) if payment else None, lo, hi, currency, updated,
+                         _id, _endpoint)).rowcount
+                    if written:
+                        db.mark_official(c, "services", _id, ("price_min", "price_max", "currency",
+                                                              *(("payment",) if payment else ())))
+        db.with_retry(op)
+    if service_sites:
+        print(f"[reverify] listings priced from their site's menu: {len(service_sites)}", flush=True)
 
     # 1c2. how to call each resource, as its own 402 declares it today. Only the
     # listing's own address was kept (by the health job), so a resource's example

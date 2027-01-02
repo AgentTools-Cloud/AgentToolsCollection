@@ -43,11 +43,15 @@ class ResourcePriceTests(unittest.TestCase):
         db._apply_resource_prices(row)
         self.assertEqual((row["price_min"], row["price_max"]), (0.5, 9.0))
 
-    def test_owner_verified_price_is_kept(self):
-        row = _row(owner_verified=1)
-        db._apply_resource_prices(row)
-        self.assertEqual((row["price_min"], row["price_max"]), (1.0, 1.0))
-        self.assertEqual(row["resource_samples"][3]["price_usd"], 5.0)
+    def test_a_price_the_owner_declared_is_kept_and_a_claim_alone_keeps_none(self):
+        address = "https://example.test/a"
+        declared = {"owner_declaration": {"version": 1, "primary_url": address, "fields": {}},
+                    "call_info": {"primary_url": address, "owner_declaration_revision": "0" * 32}}
+        for extra, dearest in ((declared, 1.0), ({}, 5.0)):
+            row = _row(owner_verified=1, **extra)
+            db._apply_resource_prices(row)
+            self.assertEqual((row["price_min"], row["price_max"]), (1.0, dearest))
+            self.assertEqual(row["resource_samples"][3]["price_usd"], 5.0)
 
     def test_unpriced_samples_leave_row_alone(self):
         row = _row(resource_samples=[{"url": "https://example.test/a"}])
