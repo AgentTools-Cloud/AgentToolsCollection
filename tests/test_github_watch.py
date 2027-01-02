@@ -103,6 +103,15 @@ class GithubWatchTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "active")
         self.assertEqual(rows[0]["occurrences"], 2)
 
+    def test_a_failed_check_is_over_once_the_repository_is_read_again(self):
+        down = MagicMock()
+        down.get.side_effect = RuntimeError("down")
+        github_watch.run(client=down, now=int(time.time()) - 86400)
+        with patch.dict(os.environ, {"AGENT_TOOLS_GITHUB_WATCH_REPOS": "Org/Other"}):
+            github_watch.run(client=down)
+        github_watch.run(client=self.client([]))
+        self.assertEqual([r["summary"].split("：")[0] for r in self.feed()], ["Org/Other"])
+
 
 if __name__ == "__main__":
     unittest.main()

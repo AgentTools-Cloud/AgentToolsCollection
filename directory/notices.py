@@ -158,6 +158,18 @@ def store(category, severity, title, summary, *, event_key=None, listing_kind=No
         return False  # Never fall back to email on a storage failure.
 
 
+def withdraw(event_keys):
+    """What these notices reported is over: they leave the active list."""
+    keys = [hashlib.sha256(key.encode('utf-8')).hexdigest() for key in event_keys]
+    marks = ','.join('?' * len(keys))
+
+    def write():
+        with db.writer(immediate=True) as conn:
+            return conn.execute(f'DELETE FROM internal_notices WHERE event_key IN ({marks})', keys).rowcount
+
+    return db.with_retry(write) if keys else 0
+
+
 def publish_admin(kind, title, verdict, fields):
     mapping = {'x402 submission': ('x402', 'x402 提交验证'),
                'MCP submission': ('mcp', 'MCP 提交'),

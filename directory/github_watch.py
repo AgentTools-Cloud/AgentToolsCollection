@@ -87,6 +87,7 @@ def run(now: int | None = None, client: httpx.Client | None = None) -> dict:
         "User-Agent": UA, "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28"})
     stats = {"repos": 0, "items": 0, "open": 0, "stored": 0, "errors": 0}
+    read = []
     try:
         for repo in repos():
             try:
@@ -99,6 +100,7 @@ def run(now: int | None = None, client: httpx.Client | None = None) -> dict:
                               event_key=notices.routine_day_key(f"github-fail:{repo}", now))
                 continue
             stats["repos"] += 1
+            read.append(repo)
             for item in items:
                 if not isinstance(item, dict) or "number" not in item:
                     continue
@@ -111,5 +113,8 @@ def run(now: int | None = None, client: httpx.Client | None = None) -> dict:
     finally:
         if own:
             client.close()
+    # A failed check stays active for two days; once the repository has been read again it is over.
+    notices.withdraw([notices.routine_day_key(f"github-fail:{repo}", now - days * 86400)
+                      for repo in read for days in range(3)])
     log.info("github watch: %s", stats)
     return stats
