@@ -822,7 +822,7 @@ async def search_a2a_agents(
     Args:
         intent: Natural-language description of the task to delegate.
         top_k: Max agents to return (1-20).
-        x402_only: When true, only return agents that advertise x402 payment.
+        x402_only: When true, only return agents that asked for an x402 payment when called without one.
     """
     top_k = max(1, min(20, top_k))
     with _open() as conn:

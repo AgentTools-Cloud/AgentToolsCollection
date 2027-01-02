@@ -3,7 +3,8 @@
 Instead of flagging x402 support by string-matching "x402" in metadata, this
 module probes each endpoint with crawlers.verify_x402() and:
     * sets mcp_servers.x402_supported / a2a_agents.x402_supported only when that
-        protocol endpoint itself answers with x402 payment requirements
+        protocol endpoint itself answers with x402 payment requirements: here to a
+        GET, or to the unpaid message the health job sends an A2A agent
     * mirrors every separately verified paid resource into the services table,
     de-duplicated by normalized URL, tagged with its delivery channel
     (mcp / a2a) so the catalog can surface "agent-ready" x402 services.
@@ -726,7 +727,7 @@ def _gather(conn, targets, limit, only_unverified):
             })
     if "a2a" in targets:
         sql = ("SELECT id, slug, name, description, endpoint_url, homepage_url, "
-               "card_url, source, source_id, x402_supported FROM a2a_agents "
+               "card_url, source, source_id, x402_supported, x402_quote FROM a2a_agents "
                "WHERE endpoint_url IS NOT NULL AND endpoint_url != ''")
         if only_unverified:
             sql += " AND COALESCE(x402_supported,0)=0"
@@ -737,6 +738,7 @@ def _gather(conn, targets, limit, only_unverified):
                 "endpoint": r["endpoint_url"], "homepage": r["homepage_url"],
                 "source": r["source"], "source_id": r["source_id"],
                 "delivery": "a2a", "was": r["x402_supported"] or 0,
+                "quotes_messages": bool(r["x402_quote"]),
             })
     if "services" in targets:
         # updated_at moves on every crawl upsert, so it cannot tell when the
@@ -1058,8 +1060,10 @@ def reverify(targets=("mcp", "a2a"), workers=24, limit=None,
                         int(time.time()) if live else None,
                         t["id"], t["endpoint"]))
             else:
+                # An agent that charges for its messages has nothing to quote to the GET sent here; what it asked
+                # for when the health job sent it a message (a2a_payment.py) stands.
                 flag_updates[t["table"]].append((
-                    1 if _endpoint_is_x402(t) else 0,
+                    1 if _endpoint_is_x402(t) or t.get("quotes_messages") else 0,
                     t["id"],
                     t["endpoint"],
                 ))

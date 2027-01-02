@@ -189,6 +189,31 @@ def test_a2a_submission_lists_agent_when_paid_target_is_owner_locked(
             _assert_owned_paid_listing_untouched(conn, service_id)
 
 
+def test_a2a_submission_keeps_the_x402_flag_of_an_agent_that_charges_for_messages(
+        tmp_path, monkeypatch):
+    database = tmp_path / "directory.db"
+    endpoint = "https://paid.example.test/a2a"
+    card_url = "https://paid.example.test/.well-known/agent-card.json"
+    row = {"slug": "paid-agent", "name": "Paid", "endpoint_url": endpoint, "card_url": card_url,
+           "source": "submission", "source_id": card_url}
+    with _route_database(monkeypatch, database) as real_connect:
+        with routes.db.writer(immediate=True) as conn:
+            _, agent_id = db.upsert_a2a_agent(conn, dict(row))
+            conn.execute("UPDATE a2a_agents SET x402_supported=1, x402_quote='{\"usd\": 6.0}' WHERE id=?", (agent_id,))
+        _mock_mcp_submission(monkeypatch)
+        monkeypatch.setattr(routes, "_enforce_submit_limit", lambda *_args: None)
+        monkeypatch.setattr(routes.directory_crawlers, "verify_x402",
+                            lambda *_args, **_kwargs: {"status": "rejected", "evidence": [], "payment": None})
+        monkeypatch.setattr(routes.directory_a2a, "fetch_agent_card", lambda *_args: ({"name": "Paid"}, card_url))
+        monkeypatch.setattr(routes.directory_a2a, "card_to_row", lambda *_args, **_kwargs: dict(row))
+
+        response = _client().post("/api/v1/a2a/submit", json={"url": endpoint, "contact": "operator@example.test"})
+
+        assert response.status_code == 200, response.text
+        with closing(real_connect(str(database), read_only=True)) as conn:
+            assert conn.execute("SELECT x402_supported FROM a2a_agents WHERE id=?", (agent_id,)).fetchone()[0] == 1
+
+
 def test_mcp_submission_still_refuses_an_owner_verified_server(
         tmp_path, monkeypatch):
     database = tmp_path / "directory.db"

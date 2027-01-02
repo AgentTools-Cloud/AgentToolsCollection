@@ -687,7 +687,8 @@ def _card_declares_payment(card: Any) -> bool:
 def assess(card: Any, card_url: str | None, *, rpc: dict | None, uptime_ok: int,
            uptime_total: int, owner_verified: bool,
            x402_supported: bool, fetch_json: Callable[[str], Any] | None = None,
-           now: int | None = None, sources=()) -> dict:
+           now: int | None = None, sources=(), quoted: bool = False) -> dict:
+    """`quoted`: the agent named its price when it was sent a message (a2a_payment.py)."""
     from . import listing_readiness as L
     now = int(now or time.time())
     criteria = [
@@ -705,8 +706,8 @@ def assess(card: Any, card_url: str | None, *, rpc: dict | None, uptime_ok: int,
     rpc_status = (rpc or {}).get("http_status")
     declared = _card_declares_payment(card)
     evidence = None
-    if x402_supported or declared or rpc_status == 402:
-        evidence = L.payment_evidence(challenge=rpc_status == 402, declared=declared,
+    if x402_supported or quoted or declared or rpc_status == 402:
+        evidence = L.payment_evidence(challenge=quoted or rpc_status == 402, declared=declared,
                                       sources=L.source_names(sources))
     latency = (rpc or {}).get("latency_ms")
     return {"version": VERSION, "kind": "a2a", "score": score, "grade": grade(score),

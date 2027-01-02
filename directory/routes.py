@@ -882,9 +882,10 @@ def bot_page(request: Request):
         (a2a.UA, "Reads A2A agent cards and checks the endpoint they declare: a task lookup for a "
          "random task id and, when that gets no A2A answer, an empty message/send (or SendMessage) "
          "that carries no message, which an A2A agent rejects as invalid without doing any work. "
-         "One check does send a real message: an agent whose card declares a credential but does "
-         "not require one gets a single message without credentials about once a week, to see "
-         "whether it answers without a key."),
+         "Two checks do send a real message, one at a time. An agent whose card declares a credential "
+         "but does not require one gets a message without credentials about once a week, to see "
+         "whether it answers without a key. An agent whose card mentions x402 gets one without a payment, "
+         "to see whether it asks for one: about once a week if it does, once a month if not."),
         (ownership.UA, "Reads the verification token an owner publishes while "
          "claiming a listing (see /docs/claim)."),
         (claim_invites.CONTACT_UA, "Reads a listed service's public contact page "
@@ -1322,7 +1323,9 @@ def api_a2a_search(
     request: Request,
     q: str | None = Query(default=None, max_length=800, description=SEARCH_Q_DOC),
     health: str | None = Query(default=None, description=HEALTH_DOC),
-    x402_only: bool = Query(default=False),
+    x402_only: bool = Query(default=False, description=(
+        "Only agents that asked for an x402 payment when we called them without one. `x402_quote` holds the "
+        "terms they named for a plain message.")),
     sort: str = Query(default="default", pattern=SEARCH_SORT_PATTERN,
                       description=SEARCH_SORT_DOC),
     limit: int = Query(default=50, ge=1, le=100),
@@ -2612,7 +2615,7 @@ async def api_submit_a2a(request: Request, payload: A2ASubmissionPayload):
                 "message": "The verified paid resource conflicts with an existing identity.",
             })
         conn.execute(
-            "UPDATE a2a_agents SET x402_supported=? WHERE id=?",
+            "UPDATE a2a_agents SET x402_supported=(? OR x402_quote IS NOT NULL) WHERE id=?",
             (1 if x402.get("x402") else 0, agent_id),
         )
         return created, x402

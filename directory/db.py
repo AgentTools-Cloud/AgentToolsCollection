@@ -1034,6 +1034,11 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             "ALTER TABLE a2a_agents ADD COLUMN anon_access TEXT",
             "ALTER TABLE a2a_agents ADD COLUMN anon_access_checked INTEGER",
             "ALTER TABLE a2a_agents ADD COLUMN anon_access_detail TEXT",
+            # What the agent asks for a message (a2a_payment.py): when it was last asked, how it answered,
+            # and the x402 terms it named.
+            "ALTER TABLE a2a_agents ADD COLUMN x402_asked INTEGER",
+            "ALTER TABLE a2a_agents ADD COLUMN x402_answer TEXT",
+            "ALTER TABLE a2a_agents ADD COLUMN x402_quote TEXT",
         ):
             try:
                 c.execute(ddl)
@@ -4092,6 +4097,8 @@ def a2a_row_to_dict(row) -> dict:
                 pass
     if "links" in d:
         d["links"] = stored_links(d["links"])
+    if isinstance(d.get("x402_quote"), str):
+        d["x402_quote"] = json.loads(d["x402_quote"])
     _sf = _safety_mark(d.get("name"), d.get("description"), d.get("skill_names"))
     if _sf:
         d["safety"] = _sf
@@ -4237,7 +4244,7 @@ def follow_card_address(conn, listing_id: int, stored: str, new: str, now: int |
              reason, row["id"], note, int(row["created_at"] or now), now, now))
     conn.executemany("UPDATE intake_candidates SET state='approved', listing_id=?, reason=?, reviewed_at=? WHERE id=?",
                      [(row["id"], reason, now, c["id"]) for c in at_new])
-    conn.execute("UPDATE a2a_agents SET endpoint_url=?, updated_at=? WHERE id=?", (key, now, row["id"]))
+    conn.execute("UPDATE a2a_agents SET endpoint_url=?, updated_at=?, x402_asked=NULL WHERE id=?", (key, now, row["id"]))
     from . import wellknown_binding  # it imports this module
     wellknown_binding.cover_left_address(conn, "a2a", row["id"], stored)
     return "moved"
@@ -6300,7 +6307,7 @@ _MEASURED_RESET = {
             "auth_discovery_checked", "server_card_json", "card_tools"),
     "a2a": ("health", "health_checked", "latency_ms", "conformance",
         "quality_score", "down_since", "last_success_at",
-        "x402_supported"),
+        "x402_supported", "x402_asked", "x402_answer", "x402_quote", "price_hint_usd", "payto"),
 }
 _KIND_TABLE = {"x402": "services", "mcp": "mcp_servers", "a2a": "a2a_agents"}
 # Only the field the measurements were taken against invalidates them. An x402

@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import a2a as a2a_mod
-from . import a2a_access, a2a_readiness, listing_readiness
+from . import a2a_access, a2a_payment, a2a_readiness, listing_readiness
 from . import crawlers, db, listing_folds, mailer, public_http
 from . import ownership as ownership_mod
 from . import agenstry as agenstry_mod
@@ -1489,7 +1489,8 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
     `ids`: only these listings, whatever their quarantine state."""
     _qc = int(time.time()) - QUARANTINE_DAYS * 86400
     cols = ("SELECT id, card_url, endpoint_url, owner_verified, last_seen, "
-            "x402_supported, anon_access, anon_access_checked, health, down_since, latency_ms "
+            "x402_supported, anon_access, anon_access_checked, health, down_since, latency_ms, "
+            "x402_asked, x402_answer, x402_quote "
             "FROM a2a_agents ")
     owned_cols = ("id", "endpoint_url", "owner_edited") + db.OWNED_CARD_FIELDS
     if ids is not None:
@@ -1535,6 +1536,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
     readiness_rows = []
     history_rows = []
     access_rows = []
+    payment_asks: dict[int, tuple] = {}  # listing id -> (answer, quote to store); once in a pass, however often it is probed
 
     n_conf = 0
     jwks_cache: dict = {}
@@ -1625,6 +1627,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                 h = "down"
         last_ok = now if h == "ok" else None
         access = _access_check(r, parsed, rpc, res.get("card_url"))
+        quote = _payment_check(r, parsed, rpc, res.get("card_url"))
         ok_prev, n_prev = history.get(r["id"], (0, 0))
         counted = not listing_readiness.is_refused(h, res.get("http_status"))
         report = a2a_readiness.assess(
@@ -1633,7 +1636,7 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
             uptime_total=(n_prev or 0) + counted,
             owner_verified=bool(r["owner_verified"]),
             x402_supported=bool(r["x402_supported"]), fetch_json=_fetch_json, now=now,
-            sources=a2a_sources.get(r["id"], ()))
+            sources=a2a_sources.get(r["id"], ()), quoted=bool(quote))
         readiness = (report["score"], report["grade"],
                      json.dumps(report, ensure_ascii=False, separators=(",", ":")),
                      now, r["id"])
@@ -1665,6 +1668,26 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                 and now - int(r["anon_access_checked"] or 0) < 30 * 86400):
             value = r["anon_access"]  # one failed check does not undo a recent answer
         return (value, now, str(got.get("detail") or "")[:200], r["id"])
+
+    def _payment_check(r, parsed, rpc, card_url):
+        """The payment terms the agent states for a message (a2a_payment.py), asked for when due; None when none."""
+        if r["id"] in payment_asks:
+            return payment_asks[r["id"]][1]
+        stored = r["x402_quote"]
+        if (not (stored or a2a_payment.speaks_of_x402(parsed)) or (rpc or {}).get("state") in (None, "unreachable")
+                or not a2a_payment.due(r["x402_asked"], r["x402_answer"], stored, now)
+                or (ids is None and len(payment_asks) >= a2a_payment.PER_PASS)):
+            return stored
+        endpoint, flavour = a2a_readiness.preferred_rpc(parsed, card_url)
+        try:
+            with public_http.client(timeout=httpx.Timeout(a2a_payment.TIMEOUT), follow_redirects=False,
+                                    headers={"User-Agent": a2a_mod.UA}) as hc:
+                got = a2a_payment.ask(hc, endpoint, flavour, parsed)
+        except Exception as exc:  # noqa: BLE001 -- unsafe/invalid URL
+            got = {"payment": None, "answer": "no answer: " + type(exc).__name__, "free": False}
+        quote = a2a_payment.quote_after(stored, got, now)
+        payment_asks[r["id"]] = (got["answer"], quote)
+        return quote
 
     # 2026-12-22: latency is measured one listing at a time. The whole probe used to run inside the pool and
     # the latencies seen there were stored. With 32 workers on two cores, cards that take 256 ms when asked
@@ -1825,6 +1848,16 @@ def cmd_health_a2a(only_unknown: bool = False, quarantined_only: bool = False, i
                   for k in ("open", "key", "unknown", None)}
         log.info("a2a unsigned-message check: open=%d key=%d unknown=%d cleared=%d",
                  counts["open"], counts["key"], counts["unknown"], counts[None])
+    for asked in db.write_batches(list(payment_asks), 200):
+        def op(asked=asked):
+            with db.writer() as c:
+                db.set_change_source(c, "official:x402-probe")
+                for listing_id in asked:
+                    a2a_payment.store(c, listing_id, *payment_asks[listing_id], now)
+        db.with_retry(op)
+    if payment_asks:
+        log.info("a2a payment check: asked=%d, %d named a price", len(payment_asks),
+                 sum(answer in a2a_payment.PAID for answer, _ in payment_asks.values()))
     db.delete_older("a2a_health_history", "checked_at", now - 120 * 86400)
     log.info("a2a readiness: scored=%d", len(readiness_rows))
     _maintain_down_since("a2a_agents")
